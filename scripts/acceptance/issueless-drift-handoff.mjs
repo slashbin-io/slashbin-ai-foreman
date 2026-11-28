@@ -40,6 +40,9 @@ const SCENARIOS = {
   S3: { files: 3, issues: [{ ...HANDOFF, labels: ["blocked"] }] },
   S4: { files: 0, issues: [{ ...HANDOFF, labels: ["pr approved"] }] },
   S5: { files: 0, issues: [{ ...HANDOFF, labels: ["ready for prod release"] }] },
+  // A Foreman issue at `pr merged` carries the drift (Slashbin-console#1868 / #1870, 2026-11-28).
+  S6: { files: 3, issues: [{ number: 7, title: "Some Foreman work", labels: ["pr merged"] }] },
+  S7: { files: 3, issues: [{ number: 7, title: "Some Foreman work", labels: ["pr merged"] }, { ...HANDOFF, labels: ["pr approved"] }] },
 };
 
 // ───────────────────────────── child: one scenario ─────────────────────────────
@@ -149,6 +152,11 @@ async function parent() {
   check("S4 files===0, handoff at `pr approved` -> one comment, then closed once",
     ok(r.S4) && r.S4.comments.length === 1 && r.S4.comments[0].n === 50 && r.S4.closes === 1, show(r.S4));
   check("S5 files===0, handoff at `ready for prod release` -> not closed", ok(r.S5) && r.S5.closes === 0 && r.S5.comments.length === 0, show(r.S5));
+  check("S6 another issue at `pr merged` names the work -> zero creates",
+    ok(r.S6) && r.S6.creates.length === 0, show(r.S6));
+  check("S7 stale handoff + `pr merged` issue -> one comment naming #7, closed once, zero creates",
+    ok(r.S7) && r.S7.creates.length === 0 && r.S7.closes === 1 && r.S7.comments.length === 1 &&
+    r.S7.comments[0].n === 50 && r.S7.comments[0].body.includes("#7") && r.S7.comments[0].body.includes("carried by"), show(r.S7));
 
   console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
   process.exit(failed ? 1 : 0);
