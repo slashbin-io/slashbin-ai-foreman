@@ -13,7 +13,7 @@ import { REVIEW_MILESTONES, ReviewProgressRelay } from "../review-progress.js";
 import { isUpstreamBlocked } from "../upstream-backoff.js";
 import { BackoffTracker, formatWait } from "../backoff.js";
 import { prepareReviewCheckout, releaseReviewCheckout } from "../review-checkout.js";
-import { CycleEvent, activeRuns, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason } from "./common.js";
+import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason } from "./common.js";
 import { reconcileReviewOutcomeLabels } from "./reconcile.js";
 import { tryQaBeforeMerge } from "./qa-before-merge.js";
 import { qaBeforeMergeApplies } from "../qa-report.js";
@@ -50,7 +50,8 @@ export async function tryReview(
     if (waiting === "waiting") return false;
   }
   const reviewed = await reviewPass(rt, repoConfig, config, logger, cycleNumber, events, qaFirst);
-  if (reviewed && qaFirst) await tryQaBeforeMerge(rt, repoConfig, config, logger, cycleNumber, events);
+  // The QA session that follows an approval is a new session: not started once a shutdown is under way (#462).
+  if (reviewed && qaFirst && !isShutdownRequested()) await tryQaBeforeMerge(rt, repoConfig, config, logger, cycleNumber, events);
   return reviewed;
 }
 

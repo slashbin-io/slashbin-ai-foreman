@@ -12,6 +12,7 @@ import type { PreflightOutcome } from "../plugins/contract.js";
 import { codeHost, qaFor } from "../plugins/registry.js";
 import { revisePRFeedback } from "./revise-workflow.js";
 import type { ClaudeTrust } from "../claude-trust.js";
+import { isShutdownRequested } from "./common.js";
 
 /** The heading the comment opens with. */
 export const PREFLIGHT_HEADING = "## Builder preflight";
@@ -29,6 +30,8 @@ export type PreflightGateStatus =
   | "could-not-run";
 
 export interface PreflightGateDeps {
+  /** True once a shutdown is under way: no new preflight run or fix session starts (#462). Default: the process-wide flag. */
+  shutdownRequested?(): boolean;
   covers(): Promise<boolean | "unknown">;
   /** The branch's pushed head sha, or null when unreadable. */
   headSha(): Promise<string | null>;
@@ -52,9 +55,13 @@ export async function runPreflightGate(deps: PreflightGateDeps): Promise<{ statu
   try {
     if ((await deps.covers()) !== true) return { status: "not-covered", rounds: 0 };
     let rounds = 0;
+    const draining = () => (deps.shutdownRequested ?? isShutdownRequested)();
     for (;;) {
+      // A running session finishes; a new one is not started during the drain. No comment: nothing was found unresolved.
+      if (draining()) { deps.log("builder preflight: shutdown requested; no further preflight session", "warn"); return { status: "could-not-run", rounds }; }
       const sha = await deps.headSha();
       if (!sha) { deps.log("builder preflight: the branch head could not be read; not run", "warn"); return { status: "could-not-run", rounds }; }
+      if (draining()) { deps.log("builder preflight: shutdown requested; no further preflight session", "warn"); return { status: "could-not-run", rounds }; }
       const out = await deps.run(sha, rounds);
       if (out === null) return { status: "not-covered", rounds };
       if (out.kind === "clean") {
@@ -69,6 +76,7 @@ export async function runPreflightGate(deps: PreflightGateDeps): Promise<{ statu
         await deps.comment(preflightComment("unresolved", rounds, out.summary, sha));
         return { status: "unresolved", rounds };
       }
+      if (draining()) { deps.log("builder preflight: shutdown requested; no fix session started", "warn"); return { status: "could-not-run", rounds }; }
       rounds += 1;
       deps.log(`builder preflight: findings on ${sha.slice(0, 8)}; fix round ${rounds}`);
       if (!(await deps.fix(out.summary))) {
