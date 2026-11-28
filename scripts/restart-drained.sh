@@ -49,6 +49,11 @@ fi
 if ! npx --no-install tsc --noEmit -p . >/dev/null 2>&1; then
   echo "refused: the source does not type-check against node_modules (npx tsc --noEmit); run npm ci && npm run build"; exit 1
 fi
+# A headless caller (the EM seat, a cron) has no login session, so neither variable is
+# set and `set -u` killed the script here before the restart (2026-11-28 2:50 pm).
+# Both have one standard value for this user; default to it.
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 since=$(date "+%Y-%m-%d %H:%M:%S")
 env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
   systemctl --user --no-block restart "$UNIT" || { echo "restart failed"; exit 1; }
