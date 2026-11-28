@@ -45,7 +45,7 @@ import { releaseIssues } from "../release-tracker.js";
 import type { IssueRecord, PredeployStop, ProdRelease, ReleaseReadHold } from "../issue-records.js";
 import { fieldTable } from "../issue-records.js";
 import { BackoffTracker, backoffDelay, formatWait } from "../backoff.js";
-import { asActiveRun, itemOf } from "./common.js";
+import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
 import { epicChildClosedAlert, type UnstickKind } from "../unstick.js";
 import { verifyHoldPlan } from "./verify.js";
 import { followRelease } from "./promote.js";
@@ -1591,6 +1591,8 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   }
   await codeHost().syncSignoff(repoConfig, pr.number, pr.headSha, [], logger, [], [...dark.keys()]);
 
+  // A shutdown under way starts no new session; the release stays as it is for the next daemon (#462).
+  if (isShutdownRequested()) return false;
   const approvePath = transcript(repoConfig, `approve-pr${pr.number}`, cycleNumber);
   const approval = await asRun(repoConfig, (signal) =>
     roleFor("reviewer", config)?.approvePromotion(repoConfig, config, pr.number, pr.headSha, logger, signal, approvePath) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));
@@ -1604,6 +1606,12 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
     return true;
   }
 
+  // The approval finished while a shutdown began: no deploy starts. Nothing is recorded, so the next daemon approves again
+  // (an approval of the same head is read back) and deploys. A deploy already running is never cut short here.
+  if (isShutdownRequested()) {
+    logger.info(`Release PR #${pr.number}: Tech Lead approved; shutdown requested, the SRE deploy is left for the next daemon`);
+    return true;
+  }
   const t = iso(now());
   const rel: ProdRelease = { pr: pr.number, url: pr.url, headSha: pr.headSha, issues: pending, phase: "deploying", attempts: 0, since: t,
     ...(dark.size > 0 ? { dark: Object.fromEntries(dark) } : {}) };

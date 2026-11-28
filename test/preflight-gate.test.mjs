@@ -136,3 +136,16 @@ test("plugin preflight: argv is `preflight --local` with the ref, no PR, and the
 test("plugin preflight: a missing runner is could-not-run, never a throw", async () => {
   assert.equal((await pf({ ...config, qaSecretsRunner: undefined })).kind, "could-not-run");
 });
+
+test("shutdown requested during a preflight run: no fix session starts (#462)", async () => {
+  let down = false, fixes = 0;
+  const deps = {
+    shutdownRequested: () => down,
+    covers: async () => true, headSha: async () => "abc12345",
+    run: async () => { down = true; return { kind: "findings", summary: "bad" }; },
+    fix: async () => { fixes++; return true; }, comment: async () => {}, log() {},
+  };
+  const r = await runPreflightGate(deps);
+  assert.equal(fixes, 0);
+  assert.equal(r.status, "could-not-run");
+});

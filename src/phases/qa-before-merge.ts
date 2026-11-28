@@ -14,7 +14,7 @@ import { qaBeforeMergeApplies, qaFailStandsBody, realQaLocalDeps, runQaBeforeMer
 import { isToolingHold } from "./verify.js";
 import { isUpstreamBlocked } from "../upstream-backoff.js";
 import { BackoffTracker, backoffSettings, formatWait } from "../backoff.js";
-import { CycleEvent, activeRuns, itemOf, pausedByBlockedLabel, stoppedReason } from "./common.js";
+import { CycleEvent, activeRuns, isShutdownRequested, itemOf, pausedByBlockedLabel, stoppedReason } from "./common.js";
 import { settleReviewOutcome } from "./review.js";
 import { resolve } from "node:path";
 import { codeHost } from "../plugins/registry.js";
@@ -79,6 +79,8 @@ export async function tryQaBeforeMerge(
     return "handled";
   }
 
+  // Every awaited read above may have outlasted the signal: a shutdown under way starts no QA session (#462).
+  if (isShutdownRequested()) return "waiting";
   const items = issueNumbers.map((n) => itemOf(repoConfig, n));
   const session: Omit<SessionEvent, "status" | "at"> = { phase: "review", repo: repoConfig.githubRepo, pr: prNumber, items, reviewer: "QA", runId: newRunId() };
   // The QA check runs inside the review run above: its own run, parented, so the time is never counted twice.
