@@ -138,21 +138,29 @@ async function fileDriftHandoff(repoConfig: RepoConfig, open: readonly { number:
   else logger.warn(`Could not file a drift handoff for ${repoConfig.githubRepo}`);
 }
 
-/** The drift is gone: an open handoff still at `pr approved` (never released, never carried) gets one comment, then closes. */
-async function closeDriftHandoff(rt: ForemanRuntime, repoConfig: RepoConfig, logger: Logger): Promise<void> {
+/**
+ * An open handoff still at `pr approved` (never released) gets one comment, then closes. Either the drift is gone, or
+ * (`carriedBy` non-empty) open Foreman issues already carry it and run their own dev verification and release.
+ */
+async function closeDriftHandoff(rt: ForemanRuntime, repoConfig: RepoConfig, logger: Logger, carriedBy: readonly number[] = []): Promise<number | null> {
   const { prApproved, readyForProd, releasePending } = repoConfig.lifecycleLabels;
   const open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
   const h = open.find((i) => i.title.startsWith(DRIFT_HANDOFF_TITLE) && codeHost().hasLabel(i, prApproved) &&
     !codeHost().hasLabel(i, readyForProd) && !codeHost().hasLabel(i, releasePending));
-  if (!h) return;
+  if (!h) return null;
+  const why = carriedBy.length > 0
+    ? `\`${repoConfig.baseBranch}\`'s changes are carried by ${carriedBy.map((n) => `#${n}`).join(", ")}, which runs its own dev verification and release. Closing this handoff.`
+    : `\`${repoConfig.baseBranch}\` no longer carries production files that are not on \`${repoConfig.productionBranch}\`: nothing is left to release. Closing this handoff.`;
   try {
-    await codeHost().commentOnIssue(repoConfig, h.number,
-      `\`${repoConfig.baseBranch}\` no longer carries production files that are not on \`${repoConfig.productionBranch}\`: nothing is left to release. Closing this handoff.`);
+    await codeHost().commentOnIssue(repoConfig, h.number, why);
   } catch (err) {
     logger.warn(`Drift handoff #${h.number}: could not comment, so not closing it this pass: ${err instanceof Error ? err.message : String(err)}`);
-    return;
+    return h.number;
   }
-  if (await advance(rt, itemOf(repoConfig, h.number), "closedNoRelease", repoConfig, logger)) logger.info(`Closed drift handoff #${h.number}: no drift remains`);
+  if (await advance(rt, itemOf(repoConfig, h.number), "closedNoRelease", repoConfig, logger)) {
+    logger.info(`Closed drift handoff #${h.number}: ${carriedBy.length > 0 ? `carried by ${carriedBy.map((n) => `#${n}`).join(", ")}` : "no drift remains"}`);
+  }
+  return h.number;
 }
 
 /** Marks the promote stage's one stall comment on an issue. */
@@ -166,8 +174,17 @@ const STALL_MARK = "<!-- foreman:promotion-stall -->";
  * so a later stall comments again. With nobody to comment on, a handoff issue is filed.
  */
 async function noteStall(rt: ForemanRuntime, repoConfig: RepoConfig, files: number, ahead: number, logger: Logger, held: number[] = []): Promise<void> {
-  const { prApproved, readyForProd } = repoConfig.lifecycleLabels;
-  const open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
+  const { prApproved, prMerged, readyForProd } = repoConfig.lifecycleLabels;
+  let open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
+  // An open issue that is not the handoff, at `pr merged` (awaiting dev verification) or `pr approved`, names the work:
+  // no handoff is filed, and a stale one closes (2026-11-28).
+  const carriers = open
+    .filter((i) => !i.title.startsWith(DRIFT_HANDOFF_TITLE) && (codeHost().hasLabel(i, prMerged) || codeHost().hasLabel(i, prApproved)))
+    .map((i) => i.number);
+  if (carriers.length > 0) {
+    const closed = await closeDriftHandoff(rt, repoConfig, logger, carriers);
+    if (closed !== null) open = open.filter((i) => i.number !== closed);
+  }
   const waiting = open
     // A shipped-dark issue's code is released; what waits is its enablement, which its own comment names (SLA-5216).
     .filter((i) => codeHost().hasLabel(i, prApproved) && !codeHost().hasLabel(i, repoConfig.github.blockedLabel) && !codeHost().hasLabel(i, repoConfig.github.shippedDarkLabel))
@@ -177,7 +194,7 @@ async function noteStall(rt: ForemanRuntime, repoConfig: RepoConfig, files: numb
   const noted = new Set(waiting.filter((n) => loaded.records.get(n)?.promotionStallNoted === true));
   const fresh = waiting.filter((n) => loaded.records.has(n) && !noted.has(n));
   // A held release names the work: `noteHeldRelease` already said whose it is.
-  if (waiting.length === 0 && held.length === 0) await fileDriftHandoff(repoConfig, open, files, ahead, logger);
+  if (waiting.length === 0 && held.length === 0 && carriers.length === 0) await fileDriftHandoff(repoConfig, open, files, ahead, logger);
   for (const n of fresh) {
     try {
       await codeHost().commentOnIssue(repoConfig, n, [
