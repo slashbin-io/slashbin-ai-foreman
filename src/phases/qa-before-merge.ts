@@ -10,7 +10,7 @@ import type { SessionEvent } from "../adapters.js";
 import { emit, advance } from "../work-source.js";
 import { HEAD_MOVED_HOLD, NOT_APPROVED_HOLD } from "../session/protocol.js";
 import { roleFor } from "../plugins/registry.js";
-import { qaBeforeMergeApplies, qaFailStandsBody, realQaLocalDeps, runQaBeforeMerge, type QaDeps, type QaPreMergeDecision } from "../qa-report.js";
+import { qaBeforeMergeApplies, qaFailStandsBody, realQaLocalDeps, runQaBeforeMerge, SHUTDOWN_HOLD, type QaDeps, type QaPreMergeDecision } from "../qa-report.js";
 import { isToolingHold } from "./verify.js";
 import { isUpstreamBlocked } from "../upstream-backoff.js";
 import { BackoffTracker, backoffSettings, formatWait } from "../backoff.js";
@@ -95,10 +95,17 @@ export async function tryQaBeforeMerge(
     await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp() } }, null, qlog);
     await emit(rt, { kind: "session", session: { ...qaSession, status: "started", at: stamp() } }, null, qlog);
     const qaDeps = deps ?? realQaLocalDeps(repoConfig, config, qlog);
-    const decision: QaPreMergeDecision = await runQaBeforeMerge(repoConfig.githubRepo, prNumber, headSha, qaDeps, qlog);
+    const decision: QaPreMergeDecision = await runQaBeforeMerge(repoConfig.githubRepo, prNumber, headSha, { ...qaDeps, shutdownRequested: qaDeps.shutdownRequested ?? isShutdownRequested }, qlog);
     // A verdict read back off the PR launched no agent: no fresh run, so nothing to bill.
     const reused = decision.kind !== "hold" && decision.reused;
     await emit(rt, { kind: "session", session: { ...qaSession, status: decision.kind === "pass" ? "finished" : "failed", outcome: decision.kind === "hold" ? "failed" : reused ? "noWork" : "completed", workedItems: reused ? [] : items, at: stamp(), detail: decision.kind } }, null, qlog);
+
+    if (decision.kind === "hold" && decision.reason === SHUTDOWN_HOLD) {
+      // Draining: no QA ran, nothing is blamed or posted; the next daemon asks again.
+      ended = { status: "finished", outcome: "noWork", detail: `QA for PR #${prNumber} left for the next daemon (shutdown)` };
+      workedItems = [];
+      return "waiting";
+    }
 
     if (decision.kind === "fail") {
       for (const n of issueNumbers) await advance(rt, itemOf(repoConfig, n), "changesRequested", repoConfig, qlog);

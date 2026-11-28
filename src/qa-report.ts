@@ -61,6 +61,8 @@ export interface QaDeps {
   comments?(pr: number): Promise<PrComment[]>;
   /** The paths the PR changed; empty when unreadable. */
   changedFiles?(pr: number): Promise<string[]>;
+  /** True once the daemon is draining: no fresh QA runner starts (a reused verdict still answers). */
+  shutdownRequested?(): boolean;
 }
 
 const NOT_A_GATE =
@@ -375,6 +377,9 @@ export function qaFailStandsBody(sha: string): string {
 }
 
 /** What the review phase acts on after QA looked at an approved head. */
+/** The hold reason for a QA run not started because the daemon is draining; not a QA failure. */
+export const SHUTDOWN_HOLD = "shutdown-drain";
+
 export type QaPreMergeDecision =
   /** QA passed this exact head: the Tech Lead may merge. `reused`: a report for it was already on the PR. */
   | { kind: "pass"; reused: boolean }
@@ -414,6 +419,8 @@ export async function runQaBeforeMerge(repo: string, pr: number, headSha: string
   } catch (e) {
     logger.warn(`QA: PR #${pr} marker lookup failed (${String(e).slice(0, 200)}); running QA`);
   }
+  // Shutdown can arrive during the awaited marker reads above: a verdict is reused, but no fresh runner starts (foreman#462).
+  if (deps.shutdownRequested?.()) return { kind: "hold", reason: SHUTDOWN_HOLD, summary: "shutdown requested; QA is left for the next daemon" };
   const outcome = await executeQa(repo, pr, deps);
   const changed = await changedOf(pr, deps);
   const decision = decideQaBeforeMerge(outcome, headSha, changed);

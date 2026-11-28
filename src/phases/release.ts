@@ -1622,6 +1622,12 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
     logger.warn(`Release PR #${pr.number}: not deploying; retry in ${formatWait(ms)}`);
     return true;
   }
+  // Shutdown during the save: the SRE is not started; the record is dropped so the next daemon approves and deploys.
+  if (isShutdownRequested()) {
+    await dropRelease(rt, repoConfig, pr.number, logger);
+    logger.info(`Release PR #${pr.number}: shutdown requested while recording the release; the SRE deploy is left for the next daemon`);
+    return true;
+  }
   // A recorded predeploy-stop is re-checked with the Foreman's own `blocked` lifted: the SRE would not validate a release
   // whose issue carries it. It is put back below on every outcome but a merge.
   if (recheck && !(await liftForRecheck(repoConfig, pr.number, stopped, logger))) {

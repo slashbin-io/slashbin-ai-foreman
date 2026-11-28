@@ -61,6 +61,7 @@ export async function runPreflightGate(deps: PreflightGateDeps): Promise<{ statu
       if (draining()) { deps.log("builder preflight: shutdown requested; no further preflight session", "warn"); return { status: "could-not-run", rounds }; }
       const sha = await deps.headSha();
       if (!sha) { deps.log("builder preflight: the branch head could not be read; not run", "warn"); return { status: "could-not-run", rounds }; }
+      if (draining()) { deps.log("builder preflight: shutdown requested; no further preflight session", "warn"); return { status: "could-not-run", rounds }; }
       const out = await deps.run(sha, rounds);
       if (out === null) return { status: "not-covered", rounds };
       if (out.kind === "clean") {
