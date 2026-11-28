@@ -178,6 +178,16 @@ export async function notifyRepoOnce(rt: ForemanRuntime, kind: string, repoConfi
 // not repo: a repo's lanes run side by side (see lanes.ts), so one repo can have
 // a build, a review and a release in flight at once, and a repo key would let
 // the first to finish erase the others from the shutdown drain.
+/** Process-wide: one SIGTERM stops every lane pass in the process. Set once a shutdown starts (see `orchestrator.ts`);
+ *  a stage entry and each later session of a multi-session pass check it before starting a NEW session. */
+let shutdownRequested = false;
+export function requestShutdown(): void {
+  shutdownRequested = true;
+}
+export function isShutdownRequested(): boolean {
+  return shutdownRequested;
+}
+
 /** Process-wide: the shutdown drain aborts every run in the process, whichever runtime started it. */
 export const activeRuns = new Map<AbortController, string>();
 

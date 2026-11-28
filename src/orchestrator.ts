@@ -6,7 +6,11 @@ import { publishSnapshot, wantsSnapshot, workSourceFor } from "./work-source.js"
 import { type ImplementationResult } from "./session/protocol.js";
 import { dispatchStages, hasStage, isCustomStage, type StageEntry, type StageResult } from "./stages.js";
 import { getQueuedSessionCount, lanesFor, setSessionLimit, stageNeedsCheckout, stageSpawnsSession, withCheckoutLock, withLaneLock, withSessionSlot, type Lane } from "./lanes.js";
-import { CycleEvent, activeRuns } from "./phases/common.js";
+import { CycleEvent, activeRuns, isShutdownRequested, requestShutdown } from "./phases/common.js";
+
+// The flag lives in phases/common.ts so a phase that starts several sessions in one pass can read it
+// without importing the orchestrator; it is re-exported here for the daemon and the tests.
+export { isShutdownRequested, requestShutdown };
 import { tryCustomStage } from "./phases/custom.js";
 import { tryBatchImplementation } from "./phases/implement.js";
 import { trySkillDeliver } from "./phases/skill-deliver.js";
@@ -91,15 +95,6 @@ export function getActiveLanePassCount(): number {
  * start an implement session in the same pass — work begun inside the drain
  * window and then cut off when the window elapsed, leaving a half-built branch.
  */
-/** Process-wide: one SIGTERM stops every lane pass in the process. */
-let shutdownRequested = false;
-export function requestShutdown(): void {
-  shutdownRequested = true;
-}
-export function isShutdownRequested(): boolean {
-  return shutdownRequested;
-}
-
 /** Abort every in-flight run. Only for a shutdown whose drain window elapsed —
  *  this destroys work in progress. */
 export function abortAllRuns(): void {
@@ -274,7 +269,7 @@ async function runLaneCycle(
     // not START once a shutdown is under way — see `shutdownRequested`. The
     // release lane's deploy must never be cut off half-way; the drain waits for
     // every lane pass already running.
-    if (stageSpawnsSession(stage) && shutdownRequested) return { outcome: "stop", reason: "shutdown requested" };
+    if (stageSpawnsSession(stage) && isShutdownRequested()) return { outcome: "stop", reason: "shutdown requested" };
     const run = () => runStage(rt, stage, repoConfig, config, base, cycleNumber, events);
     // Lock first, then the session slot: a stage waiting for the checkout never
     // holds a slot another repo could use.
@@ -314,7 +309,7 @@ async function runStage(
   let processed = 0;
   let lastImplementation: ImplementationResult | undefined;
   // A shutdown can begin while this stage waited for the checkout or a slot.
-  if (stageSpawnsSession(stage) && shutdownRequested) return { result: { outcome: "stop", reason: "shutdown requested" }, processed };
+  if (stageSpawnsSession(stage) && isShutdownRequested()) return { result: { outcome: "stop", reason: "shutdown requested" }, processed };
 
   if (isCustomStage(stage)) {
     const r = await tryCustomStage(rt, repoConfig, stage, base, events);

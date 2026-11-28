@@ -32,7 +32,7 @@ import { fieldTable, type IssueRecord, type IssueRecords, type RepoRecord } from
 import { isUpstreamBlocked, reportRunResult, tryAcquire } from "../upstream-backoff.js";
 import { backoffDelay } from "../backoff.js";
 import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
-import { asActiveRun, itemOf } from "./common.js";
+import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
 import { report as reportStall, resolve as resolveStall, sweep as sweepStalls, unresolvedStalls, stallClockEnabled } from "../stall-clock.js";
 import { isDeployFailureHold, devVerifyHolding } from "./verify.js";
 import { unlinkedFixPremise } from "./implement.js";
@@ -396,7 +396,7 @@ export async function tryUnstick(
   config: AgentConfig,
   base: Logger,
   cycleNumber: number,
-  deps: { comment?: CodeHost["commentOnIssue"] } = {},
+  deps: { comment?: CodeHost["commentOnIssue"]; shutdownRequested?: () => boolean } = {},
 ): Promise<number> {
   const unsticker = roleFor("unstick", config);
   if (!unsticker) return 0;
@@ -560,6 +560,12 @@ export async function tryUnstick(
       if (step === "give-up") {
         await giveUpHandoff(rt, where, config, log, c, key, entry, deps, known);
         continue;
+      }
+      // A shutdown is under way: no new EM session. The candidates not asked stay in the entry table for the next daemon,
+      // so the drain waits for at most the call already running (#462).
+      if ((deps.shutdownRequested ?? isShutdownRequested)()) {
+        log.info("Shutdown requested: no further EM unstick calls this pass");
+        break;
       }
       // The EM's runner is paused by a refusal (this pass, an earlier one, another repo's): no call until it lifts.
       if (!tryAcquire(EM_UPSTREAM)) continue;
