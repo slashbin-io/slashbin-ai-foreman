@@ -40,7 +40,7 @@ const SCENARIOS = {
   S3: { files: 3, issues: [{ ...HANDOFF, labels: ["blocked"] }] },
   S4: { files: 0, issues: [{ ...HANDOFF, labels: ["pr approved"] }] },
   S5: { files: 0, issues: [{ ...HANDOFF, labels: ["ready for prod release"] }] },
-  // A Foreman issue at `pr merged` carries the drift (Slashbin-console#1868 / #1870, 2026-11-28).
+  // A Foreman issue at `pr merged` carries the drift (2026-11-28).
   S6: { files: 3, issues: [{ number: 7, title: "Some Foreman work", labels: ["pr merged"] }] },
   S7: { files: 3, issues: [{ number: 7, title: "Some Foreman work", labels: ["pr merged"] }, { ...HANDOFF, labels: ["pr approved"] }] },
 };

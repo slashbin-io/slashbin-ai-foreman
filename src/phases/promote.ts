@@ -177,7 +177,7 @@ async function noteStall(rt: ForemanRuntime, repoConfig: RepoConfig, files: numb
   const { prApproved, prMerged, readyForProd } = repoConfig.lifecycleLabels;
   let open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
   // An open issue that is not the handoff, at `pr merged` (awaiting dev verification) or `pr approved`, names the work:
-  // no handoff is filed, and a stale one closes (Slashbin-console#1868 / #1870, 2026-11-28).
+  // no handoff is filed, and a stale one closes (2026-11-28).
   const carriers = open
     .filter((i) => !i.title.startsWith(DRIFT_HANDOFF_TITLE) && (codeHost().hasLabel(i, prMerged) || codeHost().hasLabel(i, prApproved)))
     .map((i) => i.number);
