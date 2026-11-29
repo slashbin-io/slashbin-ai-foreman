@@ -129,6 +129,8 @@ export interface Reviewer {
     repo: RepoConfig, config: AgentConfig, pr: number, logger: Logger,
     abortSignal?: AbortSignal, transcriptPath?: string, onProgress?: (m: ReviewMilestone) => void,
     noMerge?: boolean, mergeApprovedSha?: string,
+    /** `--rejudge`: judge a head the reviewer's own CHANGES_REQUESTED already sits on (returned to review with no new commit). */
+    rejudge?: boolean,
   ): Promise<ReviewResult | ReviewFallback>;
   /** Approve release PR `pr` at exactly `sha`; the deployer refuses one without it. */
   approvePromotion(
