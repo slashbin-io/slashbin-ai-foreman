@@ -1,5 +1,6 @@
 // Dark issues and the corrective-chain breaker (slashbin-ai-foreman#353). Origin: a service repo's feature,
 // whose nine correctives held its release out of production. A fake `gh` plays GitHub.
+import { scratchDir } from "./scratch-dir.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
@@ -46,7 +47,7 @@ test("darkFlag: none, n/a, outside the Pre-Flight, or inside a fence names no fl
 
 /** A fake gh: body_N.txt, blocked_by_N.json, merged_N.txt (a PR's merged_at). `failBlockers` fails the blocked_by read. */
 function fakeGh(files = {}, { failBlockers = false } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "foreman-dark-"));
+  const dir = scratchDir("foreman-dark-");
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
   writeFileSync(join(dir, "gh"), `#!/bin/sh
 d="${dir}"
@@ -91,7 +92,7 @@ test("darkIssues: only issues whose Pre-Flight names a flag; an unreadable body 
 });
 
 test("darkIssues with a shipped head: dark only once that code names the flag; an unreadable tree is not dark", async () => {
-  const repo = mkdtempSync(join(tmpdir(), "foreman-dark-git-"));
+  const repo = scratchDir("foreman-dark-git-");
   const g = (...a) => execFileSync("git", a, { cwd: repo, stdio: "pipe" });
   g("init", "-q", "-b", "develop");
   writeFileSync(join(repo, "flags.ts"), "export const on = process.env.X_ENABLED === '1';\n");
