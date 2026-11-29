@@ -109,13 +109,20 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
     logger,
   });
 
-  // One info line per hour: spawned gh calls by quota bucket and subcommand.
-  // statePoints: what the fleet state's bulk queries actually cost, as GitHub reported it.
-  configureGhUsage({ intervalMs: 3_600_000, logger, extra: () => host.takeStateUsage() });
   // Lanes and stages that ask GitHub the same question within one pass share one answer (src/read-memo.ts); half
   // a poll interval at most, so a change is still read by the next pass.
   configureReadMemo(Math.min(30_000, Math.floor(config.pollIntervalMs / 2)));
   const budget = new BudgetGuard(logger);
+  // Read the quota once a minute even while every lane is busy, so the GraphQL points metered below miss little.
+  budget.startSampling();
+
+  // One info line per hour: spawned gh calls by quota bucket and subcommand.
+  // statePoints: what the fleet state's bulk queries actually cost, as GitHub reported it.
+  // graphqlPoints: what the token's GraphQL bucket actually spent over the hour, from rate_limit readings.
+  configureGhUsage({
+    intervalMs: 3_600_000, logger,
+    extra: async () => ({ ...host.takeStateUsage(), ...(await budget.takeGraphqlUsage()) }),
+  });
 
   // A TTL at or above the poll interval means a cycle can be served entirely
   // from the previous cycle's snapshot, so an externally-applied `approved`
