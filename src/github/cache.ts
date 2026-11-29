@@ -112,8 +112,14 @@ export function isGhRead(args: string[]): boolean {
   return !fields;
 }
 
-/** `gh pr`/`gh issue` options whose value is free text, so it may itself start with `-R` or read `--repo`. */
-const GH_TEXT_VALUE_FLAGS = new Set(["--title", "-t", "--body", "-b", "--subject", "--message", "-m", "--comment", "--body-file", "-F", "--jq", "-q", "--template", "-T", "--search", "-S"]);
+/**
+ * `gh pr`/`gh issue` options whose value is free text, so it may itself start with `-R` or read `--repo`. Only flags
+ * that take a value on every subcommand that has them (`gh help pr merge`: `-m` is the boolean `--merge`, so it is out).
+ */
+const GH_TEXT_VALUE_FLAGS = new Set(["--title", "-t", "--body", "-b", "--subject", "--body-file", "-F", "--jq", "-q", "--template", "-T", "--search", "-S"]);
+/** `--comment`/`-c` is a closing comment's text on `pr close` and `issue close`, but the boolean "comment" verdict on `pr review`. */
+const takesValue = (args: string[], flag: string): boolean =>
+  GH_TEXT_VALUE_FLAGS.has(flag) || ((flag === "--comment" || flag === "-c") && !(args[0] === "pr" && args[1] === "review"));
 
 /**
  * The repo a `gh` subcommand targets, in every spelling gh accepts: `--repo o/r`, `--repo=o/r`, `-R o/r`, `-Ro/r`,
@@ -124,7 +130,7 @@ const GH_TEXT_VALUE_FLAGS = new Set(["--title", "-t", "--body", "-b", "--subject
 export function ghRepoArg(args: string[]): string | undefined {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (GH_TEXT_VALUE_FLAGS.has(a)) { i++; continue; }
+    if (takesValue(args, a)) { i++; continue; }
     if (a === "--repo" || a === "-R") return args[i + 1];
     if (a.startsWith("--repo=")) return a.slice(7);
     const attached = /^-R=?([^\s/=-][^\s/]*\/[^\s/]+)$/.exec(a);

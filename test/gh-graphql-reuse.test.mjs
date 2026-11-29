@@ -254,3 +254,16 @@ test("repo selector: a free-text value that starts with -R or reads --repo is no
   invalidateSnapshotIfMutating(["pr", "edit", "7", "--title", "-Release fixes", "--repo", "a/x"]);
   assert.deepEqual(kept(), ["b/y@develop"], "a/x's sweeps dropped, b/y kept");
 });
+
+// Tech Lead S3 on #473: a boolean flag must not swallow the selector after it (`gh help pr review`, `gh help pr merge`).
+test("repo selector: boolean flags (pr review --comment/-c, pr merge -m) do not swallow the selector", () => {
+  assert.equal(ghRepoArg(["pr", "review", "7", "--comment", "--repo", "a/x", "--body", "ok"]), "a/x");
+  assert.equal(ghRepoArg(["pr", "review", "7", "-c", "-R", "a/x"]), "a/x");
+  assert.equal(ghRepoArg(["pr", "merge", "7", "-m", "-R", "a/x"]), "a/x");
+  assert.equal(ghRepoArg(["pr", "close", "7", "--comment", "-Rsoon/x", "--repo", "a/x"]), "a/x", "close: --comment carries text");
+  assert.equal(ghRepoArg(["issue", "close", "7", "-c", "--repo", "--repo", "a/x"]), "a/x");
+  setup();
+  seedSweeps();
+  invalidateSnapshotIfMutating(["pr", "review", "7", "--comment", "--repo", "a/x", "--body", "ok"]);
+  assert.deepEqual(kept(), ["b/y@develop"], "a/x's sweeps dropped, b/y kept");
+});
