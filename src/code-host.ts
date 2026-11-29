@@ -169,6 +169,14 @@ export interface ReviewCandidate {
    * caller reports them `inReview → changesRequested` instead of reviewing.
    */
   stranded?: boolean;
+  /**
+   * True when the issues were returned to review after a CHANGES_REQUESTED verdict
+   * with no new commit (a no-commit revision, then an EM ruling). The Tech Lead never
+   * re-judges a head its own block sits on unless told `--rejudge`; without it the
+   * run writes nothing and the PR holds at the same head forever
+   * (a service PR held three rulings deep, 2026-11-29).
+   */
+  rejudge?: boolean;
 }
 
 /** An approved, unmerged feature PR whose head QA has yet to pass (config.qaBeforeMerge). */

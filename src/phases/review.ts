@@ -17,7 +17,7 @@ import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, paused
 import { reconcileReviewOutcomeLabels } from "./reconcile.js";
 import { tryQaBeforeMerge } from "./qa-before-merge.js";
 import { qaBeforeMergeApplies } from "../qa-report.js";
-import { MAX_REVIEW_ATTEMPTS_PER_HEAD } from "../step-attempts.js";
+import { MAX_REVIEW_ATTEMPTS_PER_HEAD, reviewAttemptStep } from "../step-attempts.js";
 import { rulingAnswersStalemate } from "../no-commit-streak.js";
 import { codeHost } from "../plugins/registry.js";
 import type { ForemanRuntime } from "../runtime.js";
@@ -178,7 +178,11 @@ async function reviewPass(
   // No step runs twice on the same input (src/step-attempts.ts): a review of this head is admitted a bounded number
   // of times, recorded before it starts. A PR that has used them all is held for the EM, never offered again;
   // a push (new head) or an EM scope ruling posted after the last attempt resumes it.
-  const admission = await rt.attempts.admit(repoConfig, candidate.prNumber, "review", head, MAX_REVIEW_ATTEMPTS_PER_HEAD,
+  // A forced re-judge (a PR returned with no new commit) is counted on its own ledger: the attempts the Tech Lead
+  // answered "already blocked" without judging never spent a judgment, so they must not hold the first real one,
+  // and the re-judge is still bounded at the same cap per head.
+  const attemptStep = reviewAttemptStep(candidate.rejudge === true);
+  const admission = await rt.attempts.admit(repoConfig, candidate.prNumber, attemptStep, head, MAX_REVIEW_ATTEMPTS_PER_HEAD,
     async (since) => rulingAnswersStalemate((await codeHost().readRulingState(repoConfig.githubRepo, candidate.prNumber, repoConfig.repoPath, reviewLogger)).rulingAt, since));
   if (admission.status === "unavailable") {
     reviewLogger.info(`PR #${candidate.prNumber}: its review attempts cannot be recorded in the work source — no review this pass`);
@@ -197,7 +201,7 @@ async function reviewPass(
     }
     return false;
   }
-  const refund = () => rt.attempts.refund(repoConfig, candidate.prNumber, "review", head);
+  const refund = () => rt.attempts.refund(repoConfig, candidate.prNumber, attemptStep, head);
 
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   const transcriptPath = resolve(process.cwd(), "logs", "review", `${repoName}-cycle${cycleNumber}-${ts}.log`);
@@ -242,7 +246,7 @@ async function reviewPass(
     await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp(), reviewer } }, null, reviewLogger);
     // The reviewer's "wrote nothing" exit (its engine unavailable) is a wait,
     // never a hand-off: no failure is charged and the repo asks again after a backoff.agentUnavailable wait.
-    let result = await agent.reviewPr(repoConfig, config, candidate.prNumber, reviewLogger, runAbort.signal, transcriptPath, onProgress, noMerge)
+    let result = await agent.reviewPr(repoConfig, config, candidate.prNumber, reviewLogger, runAbort.signal, transcriptPath, onProgress, noMerge, undefined, candidate.rejudge === true)
       .catch((e: unknown): ReviewFallback => ({ fallback: true, reason: `Tech Lead launch threw: ${String(e)}` }));
     // The empty-POST defer is bounded: once it has spent repoFailure.maxFailures waits in a row, the review fails as
     // any other (charged, the existing failure handling) instead of deferring forever.

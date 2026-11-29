@@ -87,13 +87,15 @@ export async function reviewViaTechLead(
   noMerge = false,
   /** `--merge-approved <sha>`: merge only this exact head, on the Tech Lead's own APPROVE of it; never judges (qaBeforeMerge). */
   mergeApprovedSha?: string,
+  /** `--rejudge`: the PR was returned to review at the head the Tech Lead already blocked; without it the run writes nothing. */
+  rejudge = false,
 ): Promise<ReviewResult | ReviewFallback> {
   const techLead = agentConfig.techLeadPath;
   if (!techLead) return { fallback: true, reason: "techLeadPath not configured" };
   if (!process.env.TECHLEAD_GITHUB_KEY) {
     return { success: false, error: "TECHLEAD_GITHUB_KEY not set — refusing to run review without Tech Lead attribution" };
   }
-  const args = ["review-pr", "--repo", repoConfig.githubRepo, "--pr", String(prNumber), ...(noMerge ? ["--no-merge"] : []), ...(mergeApprovedSha ? ["--merge-approved", mergeApprovedSha] : [])];
+  const args = ["review-pr", "--repo", repoConfig.githubRepo, "--pr", String(prNumber), ...(noMerge ? ["--no-merge"] : []), ...(mergeApprovedSha ? ["--merge-approved", mergeApprovedSha] : []), ...(rejudge ? ["--rejudge"] : [])];
   logger.info(`Offering PR #${prNumber} on ${repoConfig.githubRepo} to the Tech Lead`);
 
   const milestones = onProgress ? milestoneReader(onProgress) : null;

@@ -208,6 +208,7 @@ export async function findPRsNeedingReview(
         return null;
       }
       logger.info(`${config.name}: PR #${pr.number} was returned to review after its last verdict with no new commit — re-reviewing`);
+      return { prNumber: pr.number, prUrl: pr.url, issueNumbers: reviewable.map((i) => i.number), adopted: [], rejudge: true };
     }
 
     logger.info(
