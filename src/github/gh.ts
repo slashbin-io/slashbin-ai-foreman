@@ -124,6 +124,8 @@ export async function runGhAsync(args: string[], cwd: string, token: string): Pr
 export async function ghAsync(args: string[], cwd: string): Promise<string> {
   const foremanToken = process.env.FOREMAN_GITHUB_TOKEN;
   if (!foremanToken) throw new Error("FOREMAN_GITHUB_TOKEN not set — cannot operate as Foreman");
+  // A call the back-off refuses writes nothing, so it must not throw away what the caches hold.
+  if (isUpstreamBlocked("github")) throw new UpstreamBackoffError("GitHub back-off active");
   invalidateSnapshotIfMutating(args);
   return runGhAsync(args, cwd, foremanToken);
 }
@@ -140,6 +142,8 @@ export async function ghAsync(args: string[], cwd: string): Promise<string> {
 export async function ghAsTechLeadAsync(args: string[], cwd: string): Promise<string> {
   const token = process.env.TECHLEAD_GITHUB_KEY;
   if (!token) throw new Error("TECHLEAD_GITHUB_KEY not set — cannot approve or merge a sync PR");
+  // A call the back-off refuses writes nothing, so it must not throw away what the caches hold.
+  if (isUpstreamBlocked("github")) throw new UpstreamBackoffError("GitHub back-off active");
   invalidateSnapshotIfMutating(args);
   return runGhAsync(args, cwd, token);
 }

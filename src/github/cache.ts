@@ -6,6 +6,7 @@ import { fleetState } from "../github-state.js";
 import { ghAsync } from "./gh.js";
 import { isForemanFeatureHead } from "../foreman-branch.js";
 import { clearReadMemo } from "../read-memo.js";
+import { apiEndpoint } from "../gh-usage.js";
 import type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 export type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 
@@ -68,7 +69,7 @@ class ReadCache {
    * cycle re-read the reviews of every open feature PR waiting on a human.
    */
   readonly freshReviews = new Map<string, { key: string; fresh: boolean }>();
-  /** `sweepOpenPrStates` results per repo and base branch, replayed while nothing they depend on moved. Cleared by any write to the repo. */
+  /** `sweepOpenPrStates` results per repo and base branch, replayed while nothing they depend on moved. Cleared by a write to the repo that can change PR state (`sweepEvictionFor`). */
   readonly sweeps = new Map<string, { key: string; at: number; prs: { number: number; headRefName: string; isDraft: boolean; mergeStateStatus: string }[] }>();
 }
 export const reads = new ReadCache();
@@ -110,6 +111,36 @@ export function isGhRead(args: string[]): boolean {
 }
 
 /**
+ * REST writes that cannot change an open PR's merge state, its base or the open-PR set: comments (the record
+ * store's marker comments are most of them), a new issue, a label definition. Anything else under `repos/:repo/`
+ * may (a merge, a ref, a status, an issue PATCH that closes a PR by number, a label a CI workflow keys on).
+ */
+const SWEEP_NEUTRAL_REST = /^repos\/[^/]+\/[^/]+\/(?:issues\/\d+\/comments|issues\/comments\/\d+|issues|labels(?:\/[^/]+)?)$/;
+/** `gh` subcommands that write only a comment, an issue or a label definition. */
+const SWEEP_NEUTRAL_CLI = new Set(["issue comment", "issue create", "pr comment", "label create", "label edit"]);
+
+/**
+ * Which replayable sweep results (`sweepOpenPrStates`) a gh write can make stale: none (`null`, a read or a
+ * comment-only write), one repo's, or every repo's when the write names no repo (a GraphQL mutation).
+ * 2026-11-29: every explicit-method `gh api` write cleared every repo's sweep, so ~146 record-comment PATCHes an
+ * hour kept the replay cold fleet-wide and `pr list` from the sweep stayed the top GraphQL caller (681/h). What the
+ * fleet state and the base gate already watch (a PR's update time, the base head) still re-reads on its own.
+ */
+export function sweepEvictionFor(args: string[]): string | "all" | null {
+  if (isGhRead(args)) return null;
+  if (args[0] === "api") {
+    const path = apiEndpoint(args.slice(1))?.replace(/^\//, "").split("?")[0] ?? "";
+    if (SWEEP_NEUTRAL_REST.test(path)) return null;
+    const m = /^repos\/([^/]+\/[^/]+)(?:\/|$)/.exec(path);
+    return m ? m[1] : "all";
+  }
+  if (SWEEP_NEUTRAL_CLI.has(`${args[0]} ${args[1]}`)) return null;
+  const repoIdx = args.indexOf("--repo");
+  const repo = repoIdx >= 0 ? args[repoIdx + 1] : undefined;
+  return repo ?? "all";
+}
+
+/**
  * Drop a repo's cached snapshot when a command mutates issue state, so a later
  * phase re-reads what this cycle just wrote. Keyed off the `--repo` argument;
  * `list`/`view` are reads and left alone.
@@ -122,13 +153,16 @@ export function invalidateSnapshotIfMutating(args: string[]): void {
 
   // `gh api --method POST/PATCH/PUT/DELETE` can label, merge, or retarget
   // anything, and the URL shape varies too much to attribute reliably. Clear
-  // everything — conservative, and a cache miss only costs one request.
-  const methodIdx = args.findIndex((a) => a === "--method" || a === "-X");
-  if (args[0] === "api" && methodIdx >= 0 && args[methodIdx + 1]?.toUpperCase() !== "GET") {
+  // the issue and PR snapshots everywhere — conservative, and a cache miss only
+  // costs one request. The sweep replay is scoped (`sweepEvictionFor`): it is
+  // the expensive read, and the record store PATCHes a comment ~150 times an hour.
+  if (args[0] === "api" && !isGhRead(args)) {
     reads.issues.clear();
     reads.prs.clear();
-    reads.sweeps.clear();
-    const m = /^repos\/([^/]+\/[^/]+)\//.exec(args.find((a) => a.startsWith("repos/")) ?? "");
+    const target = sweepEvictionFor(args);
+    if (target === "all") reads.sweeps.clear();
+    else if (target) dropSweeps(target);
+    const m = /^repos\/([^/]+\/[^/]+)\//.exec(apiEndpoint(args.slice(1))?.replace(/^\//, "") ?? "");
     if (m) fleetState.markRepoDirty(m[1]);
     else fleetState.markAllDirty();
     return;
@@ -141,7 +175,9 @@ export function invalidateSnapshotIfMutating(args: string[]): void {
   if (READ_ONLY.has(args[1])) return;
 
   fleetState.markRepoDirty(repo);
-  dropSweeps(repo);
+  const target = sweepEvictionFor(args);
+  if (target === "all") reads.sweeps.clear();
+  else if (target) dropSweeps(target);
   if (args[0] === "issue") reads.issues.delete(repo);
   // A PR merge closes the PR *and* moves the issue labels that track it, so a
   // `pr` mutation has to drop both — otherwise a later phase this cycle reads a

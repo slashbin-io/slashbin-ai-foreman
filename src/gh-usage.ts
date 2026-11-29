@@ -18,12 +18,12 @@ export type GhResource = "graphql" | "core" | "search";
 /** `gh api` flags that take no value; every other flag consumes the next argument unless written `--flag=value`. */
 const GH_API_BOOLEAN_FLAGS = new Set(["--paginate", "--slurp", "-i", "--include", "--silent", "--verbose"]);
 
-/** The first positional argument of `gh api` — its endpoint — skipping flags and their values (`-H x`, `--jq .items`). */
-function apiEndpoint(rest: string[]): string | undefined {
+/** The first positional argument of `gh api` — its endpoint — skipping flags and their values (`-H x`, `--jq .items`, `-XPUT`). */
+export function apiEndpoint(rest: string[]): string | undefined {
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (!a.startsWith("-")) return a;
-    if (!a.includes("=") && !GH_API_BOOLEAN_FLAGS.has(a)) i++;
+    if (!a.includes("=") && !GH_API_BOOLEAN_FLAGS.has(a) && !/^-X./.test(a)) i++;
   }
   return undefined;
 }
@@ -127,21 +127,47 @@ export function ghUsageSnapshot(): { total: number; graphql: number; core: numbe
  * total 0 — a zero hour is the signature of a back-off. The default (never
  * configured) is count-only, no log.
  */
-export function configureGhUsage(opts: { intervalMs: number; logger: Logger; extra?: () => Record<string, unknown> }): void {
+export function configureGhUsage(opts: {
+  intervalMs: number;
+  logger: Logger;
+  extra?: () => Record<string, unknown> | Promise<Record<string, unknown>>;
+}): void {
   if (timer) clearInterval(timer);
   const intervalMs = Number.isFinite(opts.intervalMs) && opts.intervalMs > 0 ? opts.intervalMs : 3_600_000;
   timer = setInterval(() => {
+    // The counters end the interval now; `extra` (which may read GitHub's rate_limit) is awaited after.
     const snap = ghUsageSnapshot();
-    // Stringified: the text log format prints a nested object as [object Object],
-    // which is how the first hourly line (2026-10-02 13:24) lost its breakdown.
-    opts.logger.info("gh-usage: gh calls in the last interval", {
-      intervalMs, ...snap, bySubcommand: JSON.stringify(snap.bySubcommand),
-      restByEndpoint: JSON.stringify(topEndpoints()), byCaller: JSON.stringify(topEndpoints(15, byCaller)), ...(opts.extra?.() ?? {}),
-    });
+    const endpoints = topEndpoints();
+    const callers = topEndpoints(15, byCaller);
     counts = { graphql: 0, core: 0, search: 0 };
     bySubcommand = {};
     byEndpoint = {};
     byCaller = {};
+    void Promise.resolve()
+      .then(() => opts.extra?.() ?? {})
+      .catch((err) => ({ extraError: err instanceof Error ? err.message.split("\n")[0] : String(err) }))
+      .then((extra: Record<string, unknown>) => {
+        // Stringified: the text log format prints a nested object as [object Object],
+        // which is how the first hourly line (2026-10-02 13:24) lost its breakdown.
+        opts.logger.info("gh-usage: gh calls in the last interval", {
+          intervalMs, ...snap, bySubcommand: JSON.stringify(snap.bySubcommand),
+          restByEndpoint: JSON.stringify(endpoints), byCaller: JSON.stringify(callers), ...extra,
+          ...pointsBeyondDaemonCalls(snap.graphql, extra),
+        });
+      });
   }, intervalMs);
   timer.unref?.();
+}
+
+/**
+ * The bucket's measured points less what the daemon's own GraphQL calls account for: the state queries at their
+ * reported cost, every other spawn at one point (a `pr list`/`pr view` costs 1). What is left was spent by
+ * something else on the token (a session, a retried call, a costlier query). Absent unless points were measured.
+ */
+export function pointsBeyondDaemonCalls(graphqlCalls: number, extra: Record<string, unknown>): Record<string, number> {
+  const { graphqlPoints, statePoints, stateQueries } = extra as { graphqlPoints?: unknown; statePoints?: unknown; stateQueries?: unknown };
+  if (typeof graphqlPoints !== "number") return {};
+  const sp = typeof statePoints === "number" ? statePoints : 0;
+  const sq = typeof stateQueries === "number" ? stateQueries : 0;
+  return { graphqlPointsBeyondDaemonCalls: graphqlPoints - sp - Math.max(0, graphqlCalls - sq) };
 }
