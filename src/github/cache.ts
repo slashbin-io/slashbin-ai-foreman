@@ -101,13 +101,29 @@ export function isGhRead(args: string[]): boolean {
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (a === "-X" || a === "--method") method = args[i + 1];
-    else if (a.startsWith("-X") && a.length > 2) method = a.slice(2);
+    else if (a.startsWith("-X") && a.length > 2) method = a.slice(a[2] === "=" ? 3 : 2);
     else if (a.startsWith("--method=")) method = a.slice(9);
-    else if (["-f", "-F", "--field", "--raw-field", "--input"].includes(a)) fields = true;
+    // A payload flag in every spelling gh accepts: `-f x`, `-fx`, `-f=x`, `--field x`, `--field=x` (and -F, --raw-field,
+    // --input). Any of them makes a method-less `gh api` a POST.
+    else if (/^-[fF]/.test(a) || /^--(?:field|raw-field|input)(?:=|$)/.test(a)) fields = true;
   }
   if (method !== undefined) return method.toUpperCase() === "GET";
   if (args[1] === "graphql") return !args.some((a) => /\bmutation\b/.test(a));
   return !fields;
+}
+
+/**
+ * The repo a `gh` subcommand targets, in every spelling gh accepts: `--repo o/r`, `--repo=o/r`, `-R o/r`, `-Ro/r`,
+ * `-R=o/r`. `undefined` when none is given (gh then uses the current directory's repo, which this process cannot name).
+ */
+export function ghRepoArg(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--repo" || a === "-R") return args[i + 1];
+    if (a.startsWith("--repo=")) return a.slice(7);
+    if (a.startsWith("-R") && a.length > 2) return a.slice(a[2] === "=" ? 3 : 2);
+  }
+  return undefined;
 }
 
 /**
@@ -135,9 +151,7 @@ export function sweepEvictionFor(args: string[]): string | "all" | null {
     return m ? m[1] : "all";
   }
   if (SWEEP_NEUTRAL_CLI.has(`${args[0]} ${args[1]}`)) return null;
-  const repoIdx = args.indexOf("--repo");
-  const repo = repoIdx >= 0 ? args[repoIdx + 1] : undefined;
-  return repo ?? "all";
+  return ghRepoArg(args) ?? "all";
 }
 
 /**
@@ -148,8 +162,7 @@ export function sweepEvictionFor(args: string[]): string | "all" | null {
 export function invalidateSnapshotIfMutating(args: string[]): void {
   // The short read memo (src/read-memo.ts) never outlives a write; reads leave it alone.
   if (!isGhRead(args)) clearReadMemo();
-  const repoIdx = args.indexOf("--repo");
-  const repo = repoIdx >= 0 ? args[repoIdx + 1] : undefined;
+  const repo = ghRepoArg(args);
 
   // `gh api --method POST/PATCH/PUT/DELETE` can label, merge, or retarget
   // anything, and the URL shape varies too much to attribute reliably. Clear
@@ -168,16 +181,16 @@ export function invalidateSnapshotIfMutating(args: string[]): void {
     return;
   }
 
-  if (!repo) return;
-
   // Read-only subcommands leave state alone; everything else may change it.
-  const READ_ONLY = new Set(["list", "view", "diff", "checks", "status"]);
-  if (READ_ONLY.has(args[1])) return;
+  if (isGhRead(args)) return;
 
-  fleetState.markRepoDirty(repo);
+  // The sweep replay is evicted before the repo check: a write that names no repo may have changed any repo's PRs.
   const target = sweepEvictionFor(args);
   if (target === "all") reads.sweeps.clear();
   else if (target) dropSweeps(target);
+  if (!repo) return;
+
+  fleetState.markRepoDirty(repo);
   if (args[0] === "issue") reads.issues.delete(repo);
   // A PR merge closes the PR *and* moves the issue labels that track it, so a
   // `pr` mutation has to drop both — otherwise a later phase this cycle reads a

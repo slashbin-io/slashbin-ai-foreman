@@ -23,7 +23,8 @@ export function apiEndpoint(rest: string[]): string | undefined {
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (!a.startsWith("-")) return a;
-    if (!a.includes("=") && !GH_API_BOOLEAN_FLAGS.has(a) && !/^-X./.test(a)) i++;
+    // `--flag=v` and an attached short flag (`-XPUT`, `-Fx`) carry their value; only a bare value flag eats the next arg.
+    if (!a.includes("=") && !GH_API_BOOLEAN_FLAGS.has(a) && !/^-[A-Za-z]./.test(a)) i++;
   }
   return undefined;
 }

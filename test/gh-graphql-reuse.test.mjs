@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkTmp } from "./tmp-dir.mjs";
 import { fleetState } from "../dist/github-state.js";
-import { configureIssueCache, sweepEvictionFor } from "../dist/github/cache.js";
+import { configureIssueCache, sweepEvictionFor, invalidateSnapshotIfMutating, reads, ghRepoArg } from "../dist/github/cache.js";
 import { sweepOpenPrStates, configureSweepGate } from "../dist/github/branch.js";
 import { ghAsync } from "../dist/github/gh.js";
 import { listCarriedMerges, configureCarryGate } from "../dist/github/release-carry.js";
@@ -187,4 +187,56 @@ test("sweepEvictionFor: comments and new issues are neutral; PR, ref, status and
   assert.equal(sweepEvictionFor(["issue", "edit", "7", "--repo", "a/x", "--add-label", "x"]), "a/x");
   assert.equal(sweepEvictionFor(["pr", "merge", "7"]), "all", "no repo named");
   assert.equal(sweepEvictionFor(["api", "graphql", "-f", "query=mutation { x }"]), "all");
+});
+
+// Tech Lead review of #472: every repo-selector and payload spelling gh accepts must evict the same way, through the
+// real entry point. Three seeded sweeps: a/x on two bases, b/y on one.
+const seedSweeps = () => {
+  reads.sweeps.clear();
+  for (const k of ["a/x\u0000develop", "a/x\u0000main", "b/y\u0000develop"]) reads.sweeps.set(k, { key: "v", at: Date.now(), prs: [] });
+};
+const kept = () => [...reads.sweeps.keys()].map((k) => k.replace("\u0000", "@")).sort();
+const ALL = ["a/x@develop", "a/x@main", "b/y@develop"];
+
+test("repo selector: no selector clears every sweep; each spelling of a/x drops only a/x's", () => {
+  setup();
+  seedSweeps();
+  invalidateSnapshotIfMutating(["pr", "merge", "7"]);
+  assert.deepEqual(kept(), [], "no selector: every repo's sweep");
+  for (const sel of [["--repo", "a/x"], ["--repo=a/x"], ["-R", "a/x"], ["-Ra/x"], ["-R=a/x"]]) {
+    seedSweeps();
+    invalidateSnapshotIfMutating(["pr", "merge", "7", ...sel]);
+    assert.deepEqual(kept(), ["b/y@develop"], `pr merge ${sel.join(" ")}`);
+    assert.equal(ghRepoArg(["pr", "merge", "7", ...sel]), "a/x");
+  }
+  for (const ctl of [["pr", "list", "-R", "a/x"], ["pr", "view", "7", "--repo=a/x"], ["issue", "comment", "7", "-Ra/x", "--body", "x"], ["pr", "comment", "7"]]) {
+    seedSweeps();
+    invalidateSnapshotIfMutating(ctl);
+    assert.deepEqual(kept(), ALL, `${ctl.join(" ")} keeps every sweep`);
+  }
+});
+
+test("implicit POST: every payload spelling drops the endpoint repo's sweeps; an explicit GET keeps them", () => {
+  setup();
+  const forms = [["--field", "x=1"], ["--field=x=1"], ["-F", "x=1"], ["-Fx=1"], ["-F=x=1"],
+    ["--raw-field", "x=1"], ["--raw-field=x=1"], ["-f", "x=1"], ["-fx=1"], ["-f=x=1"], ["--input", "f.json"], ["--input=f.json"]];
+  for (const form of forms) {
+    seedSweeps();
+    invalidateSnapshotIfMutating(["api", "repos/a/x/issues/7/labels", ...form]);
+    assert.deepEqual(kept(), ["b/y@develop"], `implicit POST with ${form.join(" ")}`);
+    seedSweeps();
+    invalidateSnapshotIfMutating(["api", ...form, "repos/a/x/issues/7/labels"]);
+    assert.deepEqual(kept(), ["b/y@develop"], `payload ${form.join(" ")} before the endpoint`);
+    for (const get of [["-X", "GET"], ["-XGET"], ["--method", "GET"], ["--method=GET"]]) {
+      seedSweeps();
+      invalidateSnapshotIfMutating(["api", ...get, "repos/a/x/issues/7/labels", ...form]);
+      assert.deepEqual(kept(), ALL, `explicit ${get.join(" ")} with ${form.join(" ")}`);
+    }
+    seedSweeps();
+    invalidateSnapshotIfMutating(["api", "repos/a/x/issues/comments/9", ...form]);
+    assert.deepEqual(kept(), ALL, `comment write with ${form.join(" ")} is neutral`);
+  }
+  seedSweeps();
+  invalidateSnapshotIfMutating(["api", "repos/a/x/pulls/7"]);
+  assert.deepEqual(kept(), ALL, "a bare read");
 });
