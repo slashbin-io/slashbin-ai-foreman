@@ -207,10 +207,11 @@ Implement the single chosen issue, then:
    2026: 31% of Foreman review rounds block, against 21% for the EM's):
    - **The acceptance proves the card.** For each acceptance row, name the check that
      observes it. When the acceptance script takes `--repo-path`/`--ref` and reads only
-     the checkout, run it at your HEAD with a scrubbed environment
-     (`env -i PATH="$PATH" HOME="$HOME" node <script> --repo-path . --ref HEAD`). A row it
-     fails is unfinished work. Never run one that reaches a deployed service or needs a
-     credential.
+     the checkout, make step 5's commit first (it reads the ref, not your working tree),
+     then run it at HEAD with a scrubbed environment
+     (`env -i PATH="$PATH" HOME="$HOME" node <script> --repo-path . --ref HEAD`), before
+     you push. A row it fails is unfinished work: fix it and amend the commit. Never run
+     one that reaches a deployed service or needs a credential.
    - **Every new parser, limit or reader handles bad input.** Empty, truncated,
      oversized, malformed and missing input each have a test. A cap that drops data says
      so; it never silently cuts.
