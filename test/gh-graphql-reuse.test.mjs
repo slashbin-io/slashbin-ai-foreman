@@ -240,3 +240,17 @@ test("implicit POST: every payload spelling drops the endpoint repo's sweeps; an
   invalidateSnapshotIfMutating(["api", "repos/a/x/pulls/7"]);
   assert.deepEqual(kept(), ALL, "a bare read");
 });
+
+// Tech Lead S3 on #472: an option's text value starting with -R is not a repo selector.
+test("repo selector: a free-text value that starts with -R or reads --repo is not the repo", () => {
+  assert.equal(ghRepoArg(["pr", "edit", "7", "--title", "-Release fixes", "--repo", "a/x"]), "a/x");
+  assert.equal(ghRepoArg(["pr", "edit", "7", "--body", "--repo", "--repo", "a/x"]), "a/x");
+  assert.equal(ghRepoArg(["issue", "comment", "7", "-b", "-Ra/b", "-R", "a/x"]), "a/x");
+  assert.equal(ghRepoArg(["pr", "edit", "7", "--title", "-Release fixes"]), undefined);
+  assert.equal(ghRepoArg(["pr", "merge", "7", "-Ra/x"]), "a/x");
+  assert.equal(ghRepoArg(["pr", "merge", "7", "-R=a/x"]), "a/x");
+  setup();
+  seedSweeps();
+  invalidateSnapshotIfMutating(["pr", "edit", "7", "--title", "-Release fixes", "--repo", "a/x"]);
+  assert.deepEqual(kept(), ["b/y@develop"], "a/x's sweeps dropped, b/y kept");
+});

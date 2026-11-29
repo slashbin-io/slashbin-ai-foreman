@@ -112,16 +112,23 @@ export function isGhRead(args: string[]): boolean {
   return !fields;
 }
 
+/** `gh pr`/`gh issue` options whose value is free text, so it may itself start with `-R` or read `--repo`. */
+const GH_TEXT_VALUE_FLAGS = new Set(["--title", "-t", "--body", "-b", "--subject", "--message", "-m", "--comment", "--body-file", "-F", "--jq", "-q", "--template", "-T", "--search", "-S"]);
+
 /**
  * The repo a `gh` subcommand targets, in every spelling gh accepts: `--repo o/r`, `--repo=o/r`, `-R o/r`, `-Ro/r`,
  * `-R=o/r`. `undefined` when none is given (gh then uses the current directory's repo, which this process cannot name).
+ * The value of a free-text option is skipped, and an attached `-R` must be `owner/name`: `--title "-Release fixes"`
+ * is not a selector.
  */
 export function ghRepoArg(args: string[]): string | undefined {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (GH_TEXT_VALUE_FLAGS.has(a)) { i++; continue; }
     if (a === "--repo" || a === "-R") return args[i + 1];
     if (a.startsWith("--repo=")) return a.slice(7);
-    if (a.startsWith("-R") && a.length > 2) return a.slice(a[2] === "=" ? 3 : 2);
+    const attached = /^-R=?([^\s/=-][^\s/]*\/[^\s/]+)$/.exec(a);
+    if (attached) return attached[1];
   }
   return undefined;
 }
