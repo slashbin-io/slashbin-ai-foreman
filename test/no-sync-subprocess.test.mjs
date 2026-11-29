@@ -12,7 +12,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { git, gitBytes, gitResult } from "../dist/git-exec.js";
 
@@ -63,7 +63,7 @@ async function withFakeGit(script, body) {
   chmodSync(join(bin, "git"), 0o755);
   const saved = process.env.PATH;
   process.env.PATH = `${bin}:${saved}`;
-  try { return await body(); } finally { process.env.PATH = saved; }
+  try { return await body(); } finally { process.env.PATH = saved; rmSync(bin, { recursive: true, force: true }); }
 }
 
 test("git runs off the loop: timers keep turning while a slow git call is in flight", async () => {
