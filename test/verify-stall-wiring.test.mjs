@@ -98,10 +98,16 @@ async function build(h) {
   try {
     await tryBatchImplementation(h.rt, REPO, CONFIG, logger, 1, events);
   } catch (err) {
-    if (err === PICKED) return "built";
+    if (err === PICKED) {
+      assert.equal(h.rt.memory.buildHeldBy.has(REPO.name), false, "a build that starts leaves no hold for the stage stalls");
+      return "built";
+    }
     throw err;
   }
-  return h.log.slice(before).some((e) => e.kind === "transition" && e.move === "queue" && e.n === 2) || h.rt.memory.queuedBehind.get(REPO.name)?.has(2) ? "queued" : "idle";
+  const queued = h.log.slice(before).some((e) => e.kind === "transition" && e.move === "queue" && e.n === 2) || h.rt.memory.queuedBehind.get(REPO.name)?.has(2);
+  // The stage-stall pass reads the same hold: an approved card behind a verification is queued, not a Foreman fault.
+  if (queued) assert.ok(h.rt.memory.buildHeldBy.get(REPO.name), "the picker names what holds the build");
+  return queued ? "queued" : "idle";
 }
 
 const blocked = (h) => h.log.filter((e) => e.kind === "blocked" && e.n === 1);

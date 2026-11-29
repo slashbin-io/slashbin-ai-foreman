@@ -454,6 +454,20 @@ test("an approved card behind a build in flight (both cards still approved on th
   }));
 });
 
+test("a merge awaiting dev verification holds the build: an approved card behind it opens no stall, and stalls once the picker finds the build free", async () => {
+  // 2026-11-29: a card queued behind another's dev verification (implement gate 2) was raised twice as a Foreman fault.
+  const w = world();
+  writeFileSync(openFile, '[{"number":1,"title":"t","labels":[]},{"number":2,"title":"t","labels":[]}]');
+  await withFeaturePr(() => null, () => withStages(() => ({ 1: "approved", 2: "merged" }), async () => {
+    w.rt.memory.buildHeldBy.set(w.repo.name, "#2's dev verification"); // the picker's last pass queued behind it
+    await w.pass(1);
+    assert.equal(await w.stall(1, "stage-approved"), undefined, "queued behind the verification");
+    w.rt.memory.buildHeldBy.delete(w.repo.name); // the picker's next pass found nothing holding the build
+    await w.pass(2);
+    assert.equal((await w.stall(1, "stage-approved")).state, "open", "build free and still approved: the clock runs");
+  }));
+});
+
 test("an open feature PR holds the build: approved cards behind it open no stall; a failed PR read is not occupancy", async () => {
   const w = world();
   writeFileSync(openFile, '[{"number":1,"title":"t","labels":[]}]');

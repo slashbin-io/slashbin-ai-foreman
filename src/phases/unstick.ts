@@ -244,9 +244,10 @@ async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, conf
     log.warn(`Could not read stages for the stage stalls: ${err instanceof Error ? err.message : String(err)}`);
     return loaded;
   }
-  // The picker's own occupancy (implement.ts gate 1): a build or revise session running, or an open feature PR. A
-  // failed PR read is not occupancy, so a read that keeps failing still stalls.
-  let buildOccupied = rt.builds.isInFlight(repoConfig.name);
+  // The picker's own occupancy: a build or revise session running, what its last pass found holding the build (gate 1,
+  // an open feature PR; gate 2, a merge awaiting dev verification), or an open feature PR. A failed PR read is not
+  // occupancy, so a read that keeps failing still stalls.
+  let buildOccupied = rt.builds.isInFlight(repoConfig.name) || rt.memory.buildHeldBy.has(repoConfig.name);
   if (!buildOccupied && [...stages.values()].includes("approved")) {
     try { buildOccupied = (await codeHost().findOpenFeaturePR(repoConfig)) !== null; }
     catch (err) { log.warn(`Could not read the open feature PR for the stage stalls: ${err instanceof Error ? err.message : String(err)}`); }

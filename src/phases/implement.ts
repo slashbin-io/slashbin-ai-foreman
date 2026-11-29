@@ -426,6 +426,7 @@ export async function tryBatchImplementation(
   const repoName = repoConfig.name;
   const { skip, repoFailure } = config.backoff;
   const repoLogger = logger.child({ cycle: cycleNumber, repo: repoName, phase: "implement" });
+  rt.memory.buildHeldBy.delete(repoName);
 
   await deliverPendingHandoffs(rt, repoConfig, config, repoLogger);
   await reviseCoveredApproved(rt, repoConfig, repoLogger);
@@ -707,6 +708,7 @@ export async function tryBatchImplementation(
   const prHolder = featurePr ? `open Foreman PR #${featurePr.number}` : null;
   const verifyHolder = verifying !== null && fixes.length === 0 ? `#${verifying}'s dev verification` : null;
   const holder = prHolder ?? verifyHolder;
+  if (holder) rt.memory.buildHeldBy.set(repoName, holder);
   const queued = featurePr ? actionableIssues.filter((n) => !featurePr!.issueNumbers.includes(n)) : verifyHolder ? actionableIssues : [];
   for (const n of [...repoQueue.keys()]) if (!queued.includes(n)) repoQueue.delete(n);
   if (holder && queued.length > 0) {
