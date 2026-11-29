@@ -7,7 +7,7 @@ import { findOpenForemanPrs, getOpenIssues, hasLabel, reads } from "./cache.js";
 import { ghAsync, isBackoffRefusal } from "./gh.js";
 import { extractImplementedIssues } from "./discovery.js";
 import { BackoffTracker, backoffSettings } from "../backoff.js";
-import { currentApprovalMs, currentVerdictRequestsChanges, hasFreshReview, readPrHeadSha, returnedToReviewSinceVerdict } from "./review-freshness.js";
+import { currentApprovalMs, currentVerdictRequestsChanges, hasFreshReview, readPrHeadSha, returnedToReviewSinceVerdict, rulingAfterChangesRequested } from "./review-freshness.js";
 import type { PendingRevisionPR, PendingRevisionInfo, ReviewCandidate, QaPendingPr } from "../code-host.js";
 
 /** Whether a build session is running in a repo's checkout, injected by the composition root (the runtime owns that state). */
@@ -192,6 +192,12 @@ export async function findPRsNeedingReview(
       // WITHOUT moving the head, so by commit time the old verdict still looks
       // current and the PR would sit unreviewed forever (worker#694, 2026-10-03).
       // The relabel is the reply; a verdict older than it is not current.
+      // An EM scope ruling newer than a CHANGES_REQUESTED verdict is answered by revise, not by another review of
+      // the same head: the reviser is the stage that reads the ruling (2026-11-29: a ruled PR was re-reviewed at its held head three times and held again).
+      if (await rulingAfterChangesRequested(config, pr.number, reviewerLogin, logger)) {
+        logger.info(`${config.name}: PR #${pr.number} has an EM scope ruling newer than its CHANGES_REQUESTED verdict — sent to revise, no review spent`);
+        return { prNumber: pr.number, prUrl: pr.url, issueNumbers: reviewable.map((i) => i.number), adopted: [], stranded: true };
+      }
       if (!await returnedToReviewSinceVerdict(config, pr.number, reviewable.map((i) => i.number), reviewerLogin, logger)) {
         // A review run that dies after posting CHANGES_REQUESTED but before moving
         // the labels leaves the issues here: reviewed, so never reviewed again, and

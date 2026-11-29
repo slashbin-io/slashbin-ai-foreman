@@ -5,6 +5,7 @@ import type { Logger } from "../logger.js";
 import { fleetState } from "../github-state.js";
 import { reads } from "./cache.js";
 import { ghAsync } from "./gh.js";
+import { EM_RULING_PATTERN } from "./reports.js";
 
 
 /**
@@ -78,6 +79,31 @@ export async function readFreshReview(
       !!r.submittedAt &&
       new Date(r.submittedAt).getTime() >= lastCommitMs,
   );
+}
+
+/**
+ * True when the reviewer's latest review is CHANGES_REQUESTED and an EM scope ruling was posted on the PR after it.
+ * The ruling is a new spec for the reviser to act on, so the PR goes to revise, never to another review of the same
+ * head: re-reviewing gets the same verdict and spends the head's review attempts, so the hold fires again with the
+ * ruling unread (2026-11-29: a ruled PR was re-reviewed at its held head three times and held again). Throws on a failed read (EM#1244 f5).
+ */
+export async function rulingAfterChangesRequested(
+  config: RepoConfig,
+  prNumber: number,
+  reviewerLogin: string | undefined,
+  logger: Logger,
+): Promise<boolean> {
+  const data = JSON.parse(await ghAsync(["pr", "view", String(prNumber), "--repo", config.githubRepo, "--json", "reviews,comments"], config.repoPath) || "{}") as {
+    reviews?: { author?: { login?: string }; state?: string; submittedAt?: string }[];
+    comments?: { body?: string; createdAt?: string }[];
+  };
+  const latest = (data.reviews ?? [])
+    .filter((r) => byReviewer(r, reviewerLogin) && (r.state === "APPROVED" || r.state === "CHANGES_REQUESTED" || r.state === "COMMENTED") && r.submittedAt)
+    .sort((a, b) => new Date(a.submittedAt!).getTime() - new Date(b.submittedAt!).getTime())
+    .pop();
+  if (latest?.state !== "CHANGES_REQUESTED") return false;
+  const verdictMs = new Date(latest.submittedAt!).getTime();
+  return (data.comments ?? []).some((c) => !!c.createdAt && EM_RULING_PATTERN.test(c.body ?? "") && new Date(c.createdAt).getTime() > verdictMs);
 }
 
 /**
