@@ -4,7 +4,9 @@ import type { Logger } from "./logger.js";
 import { runLanePass, drainInFlight, requestShutdown } from "./orchestrator.js";
 import { lanesFor, setSessionLimit } from "./lanes.js";
 import { stageName } from "./stages.js";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildCommit } from "./build-info.js";
 import { changeSignal, codeHost } from "./plugins/registry.js";
 import { ChangeGate } from "./change-gate.js";
 import { addObserver } from "./work-source.js";
@@ -13,7 +15,7 @@ import { configureBackoff } from "./backoff.js";
 import { configureRunner } from "./refusal.js";
 import { configureUpstreamBackoff, isUpstreamBlocked, whenUpstreamClear, UpstreamBackoffError } from "./upstream-backoff.js";
 import { configureGhUsage } from "./gh-usage.js";
-import { BudgetGuard } from "./gh-budget.js";
+import { BudgetGuard, readAccountQuotas } from "./gh-budget.js";
 import { configureReadMemo } from "./read-memo.js";
 import type { ForemanRuntime } from "./runtime.js";
 import { startEventLoopMonitor } from "./event-loop-delay.js";
@@ -119,9 +121,10 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
   // One info line per hour: spawned gh calls by quota bucket and subcommand.
   // statePoints: what the fleet state's bulk queries actually cost, as GitHub reported it.
   // graphqlPoints: what the token's GraphQL bucket actually spent over the hour, from rate_limit readings.
+  const runningCommit = buildCommit(dirname(fileURLToPath(import.meta.url)));
   configureGhUsage({
     intervalMs: 3_600_000, logger,
-    extra: async () => ({ ...host.takeStateUsage(), ...(await budget.takeGraphqlUsage()) }),
+    extra: async () => ({ commit: runningCommit, ...host.takeStateUsage(), ...(await budget.takeGraphqlUsage()), ...(await readAccountQuotas()) }),
   });
 
   // A TTL at or above the poll interval means a cycle can be served entirely

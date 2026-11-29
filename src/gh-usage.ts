@@ -50,6 +50,8 @@ let bySubcommand: Record<string, number> = {};
 let byEndpoint: Record<string, number> = {};
 /** Process-wide: every call by endpoint (REST) or subcommand, and the code that made it. */
 let byCaller: Record<string, number> = {};
+/** Process-wide: EM unstick runs this interval (the EM spends its own account's quota, which the counts above never see). */
+let emUnsticks = { runs: 0, rateLimited: 0 };
 /** Process-wide: the one usage-report timer. */
 let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -113,6 +115,12 @@ export function recordGhCall(args: string[]): void {
   byCaller[c] = (byCaller[c] ?? 0) + 1;
 }
 
+/** Count one finished `em.mjs unstick` run, and whether it failed on a GitHub rate limit. */
+export function recordEmUnstick(rateLimited: boolean): void {
+  emUnsticks.runs++;
+  if (rateLimited) emUnsticks.rateLimited++;
+}
+
 /** The busiest REST endpoints, highest first, capped so the hourly line stays one readable line. */
 function topEndpoints(limit = 15, from: Record<string, number> = byEndpoint): Record<string, number> {
   return Object.fromEntries(Object.entries(from).sort((a, b) => b[1] - a[1]).slice(0, limit));
@@ -140,7 +148,9 @@ export function configureGhUsage(opts: {
     const snap = ghUsageSnapshot();
     const endpoints = topEndpoints();
     const callers = topEndpoints(15, byCaller);
+    const em = emUnsticks;
     counts = { graphql: 0, core: 0, search: 0 };
+    emUnsticks = { runs: 0, rateLimited: 0 };
     bySubcommand = {};
     byEndpoint = {};
     byCaller = {};
@@ -152,7 +162,8 @@ export function configureGhUsage(opts: {
         // which is how the first hourly line (2026-10-02 13:24) lost its breakdown.
         opts.logger.info("gh-usage: gh calls in the last interval", {
           intervalMs, ...snap, bySubcommand: JSON.stringify(snap.bySubcommand),
-          restByEndpoint: JSON.stringify(endpoints), byCaller: JSON.stringify(callers), ...extra,
+          restByEndpoint: JSON.stringify(endpoints), byCaller: JSON.stringify(callers),
+          emUnsticks: em.runs, emUnsticksRateLimited: em.rateLimited, ...extra,
           ...pointsBeyondDaemonCalls(snap.graphql, extra),
         });
       });
