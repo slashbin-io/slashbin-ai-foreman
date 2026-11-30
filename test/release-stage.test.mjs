@@ -2251,6 +2251,59 @@ test("#117: a soak that holds on acceptance holds only the failing issue's relea
   assertHeld(6, "soak:acceptance-failed");
 });
 
+const SOAK_FAIL = (rows) => V1({ outcome: "fail", hold: "soak-verify-failed", soak_result: "FAIL", gap_class: "real-defect", issue_acceptance: rows });
+
+test("receiver#366: a generic soak failure graded per issue holds only the failing issue; the passing one stays closed", async () => {
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: SOAK_FAIL(ROWS([5, "PASS"], [6, "FAIL"])) });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assert.deepEqual((await prodReleases())[100].issues, [6], "only the failing issue stays held");
+  assert.equal(gh().issues[5].state, "CLOSED", "the passing issue stays closed");
+  assertHeld(6, "soak:soak-verify-failed");
+});
+
+test("receiver#366: a release already held by its soak closes the issue whose own soak row now passes", async () => {
+  await soakHeldWorld();
+  setCtl({ soak: SOAK_FAIL(ROWS([5, "PASS"], [6, "FAIL"])) });
+  await dueNow();
+  await run(2);
+  // #5 was reopened by the first soak, so it closes again with a second verified line (its first came at prod).
+  assert.equal(gh().issues[5].state, "CLOSED", "the issue whose own soak row passed closes");
+  assert.ok(commentsOn(5).at(-1).startsWith("**Verified in production.**"), "closed on its own evidence");
+  assert.equal((await recordOf(rt, repo, 5)).prodVerified.mergeSha, MERGE, "recorded verified");
+  assertHeld(6, "soak:soak-verify-failed");
+  assert.deepEqual((await prodReleases())[100].issues, [6]);
+});
+
+test("receiver#366: a generic soak failure with every issue row PASS is a release-level failure: all issues held", async () => {
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: SOAK_FAIL(ROWS([5, "PASS"], [6, "PASS"])) });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assertHeld(5, "soak:soak-verify-failed");
+  assertHeld(6, "soak:soak-verify-failed");
+});
+
+test("receiver#366: a generic soak failure not attributed to issue rows (gap class is not real-defect) holds every issue even with a FAIL row", async () => {
+  const mixed = V1({ outcome: "fail", hold: "soak-verify-failed", soak_result: "FAIL", gap_class: "tooling-gap", issue_acceptance: ROWS([5, "PASS"], [6, "FAIL"]) });
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: mixed });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assertHeld(5, "soak:soak-verify-failed");
+  assertHeld(6, "soak:soak-verify-failed");
+});
+
+test("receiver#366: a named soak hold is the release's, so every issue is held even with per-issue rows", async () => {
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: V1({ outcome: "hold", hold: "error-rate-up", soak_result: "FAIL", issue_acceptance: ROWS([5, "PASS"], [6, "FAIL"]) }) });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assertHeld(5, "soak:error-rate-up");
+  assertHeld(6, "soak:error-rate-up");
+});
+
 // A net-zero issue: its PR merged to develop with no file changed, and no release carries it.
 const NZ_SHA = "e".repeat(40);
 const netZeroWorld = (files, ctl = {}, extra = {}) => world({
