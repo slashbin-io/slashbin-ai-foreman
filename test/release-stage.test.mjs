@@ -190,6 +190,13 @@ writeFileSync(join(sreDir, "bin", "sre.mjs"), agentScript("sre"));
 // The EM's follow-up booking (scripts/routines/deferred-verify.mjs in emRepoPath, which is tmp): logs the call and
 // answers from CTL.schedule (default: booked).
 mkdirSync(join(tmp, "scripts", "routines"), { recursive: true });
+// The EM's follow-up filing (verify-disposition.mjs): logs the payload and files a follow-up.
+writeFileSync(join(tmp, "scripts", "routines", "verify-disposition.mjs"), `import fs from "node:fs";
+const args = process.argv.slice(2);
+const payload = JSON.parse(args[args.indexOf("--json") + 1]);
+fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify(["em-disposition", payload.card]) + "\\n");
+process.stdout.write("follow-up filed o/r#9" + payload.card + " https://example.test/followup-" + payload.card + "\\n");
+`);
 writeFileSync(join(tmp, "scripts", "routines", "deferred-verify.mjs"), `import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify(["em", ...args]) + "\\n");
@@ -2870,6 +2877,11 @@ test("the other stops are never retried", async () => {
 // --- An issue closed not_planned before the release merged is no part of it (a reverted issue a release still listed) ---
 
 const AGO = (min) => new Date(Date.now() - min * 60_000).toISOString();
+/** An issue event as GET /repos/{o}/{r}/issues/{n}/events returns it (the fake prints one compact JSON per line, like gh --jq .[]). */
+let eventId = 4_000_000_000;
+const rawEvent = (event, created_at, state_reason) => ({
+  id: ++eventId, event, created_at, state_reason, actor: { login: "octocat", id: 1, type: "User" }, commit_id: null, url: `https://api.github.com/repos/${REPO}/issues/events/${eventId}`,
+});
 
 test("not_planned before the merge: acceptance-failed only on its rows; it is never reopened, held or commented on, and the release passes on the others", async () => {
   // #5 was closed as not planned 40 min ago and reopened by the Foreman since (a reopen clears state_reason);
@@ -2881,8 +2893,8 @@ test("not_planned before the merge: acceptance-failed only on its rows; it is ne
   }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
   patchGh((st) => {
     st.events = { 5: [
-      { event: "closed", at: AGO(40), reason: "not_planned" },
-      { event: "reopened", at: AGO(10), reason: null },
+      rawEvent("closed", AGO(40), "not_planned"),
+      rawEvent("reopened", AGO(10), "reopened"),
     ] };
   });
   await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
@@ -2904,12 +2916,33 @@ test("not_planned after the merge, or closed completed before it, stays in the r
   }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
   patchGh((st) => {
     st.events = {
-      5: [{ event: "closed", at: AGO(10), reason: "not_planned" }],
-      6: [{ event: "closed", at: AGO(40), reason: "completed" }],
+      5: [rawEvent("closed", AGO(10), "not_planned")],
+      6: [rawEvent("closed", AGO(40), "completed")],
     };
   });
   await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
   await run();
   assertHeld(5, "acceptance-failed");
   assertClosedVerified(6);
+});
+
+test("hold expiry sheds first: a not_planned-before-merge issue gets no follow-up and no comment; the others expire", async () => {
+  // #5 closed not planned before the merge (reopened since); #6 is an ordinary held card. The hold is 3 h old, the maximum 1 h.
+  world({
+    issues: [issue(5, "prod verification held"), issue(6, "prod verification held")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 600)],
+    compareFiles: 0, prodHead: MERGE,
+  });
+  patchGh((st) => {
+    st.events = { 5: [rawEvent("closed", AGO(700), "not_planned"), rawEvent("reopened", AGO(120), "reopened")], 6: [] };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "held", mergeSha: MERGE, mergedAt: AGO(600), hold: "healthcheck-red", attempts: 3, since: AGO(180), originatedAt: AGO(180).replace(/\.\d+Z$/, "Z"), retryAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const expiring = { ...config, backoff: { ...config.backoff, holdMaxAgeMs: 3_600_000 } };
+  assert.equal(await tryRelease(rt, repo, expiring, logger, 1), true);
+  const filed = agentCalls().filter((c) => c[0] === "em-disposition").map((c) => c[1]);
+  assert.deepEqual(filed, [6], "a follow-up only for #6");
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.equal(gh().issues[5].state, "OPEN");
+  assert.deepEqual(gh().issues[5].labels, ["approved", "prod verification held"], "#5's labels were not touched");
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5), "#5 left the release record");
 });

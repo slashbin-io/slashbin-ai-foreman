@@ -34,15 +34,25 @@ export async function viewIssue(config: RepoConfig, num: number): Promise<IssueV
  * reopen clears GitHub's state reason, so only the event history still says). Throws on a failed read.
  */
 export async function closedNotPlannedBefore(config: RepoConfig, num: number, beforeMs: number): Promise<boolean> {
+  // `.[]` prints each raw issue event as one compact JSON line, page after page (`--paginate`).
   const out = await ghAsync([
-    "api", `repos/${config.githubRepo}/issues/${num}/events?per_page=100`, "--paginate",
-    "--jq", ".[] | {event: .event, at: .created_at, reason: .state_reason} | @json",
+    "api", `repos/${config.githubRepo}/issues/${num}/events?per_page=100`, "--paginate", "--jq", ".[]",
   ], config.repoPath);
-  const rows = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { event?: string; at?: string; reason?: string | null });
-  const last = rows
-    .filter((r) => (r.event === "closed" || r.event === "reopened") && Date.parse(r.at ?? "") <= beforeMs)
-    .sort((a, b) => Date.parse(a.at ?? "") - Date.parse(b.at ?? "")).pop();
-  return last?.event === "closed" && last.reason === "not_planned";
+  return lastCloseNotPlanned(out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as RawIssueEvent), beforeMs);
+}
+
+/** The fields of a GitHub issue event (`GET /repos/{o}/{r}/issues/{n}/events`) the close history reads. */
+export interface RawIssueEvent { event?: string; created_at?: string; state_reason?: string | null }
+
+/**
+ * True when the issue's last close or reopen at or before `beforeMs` was a close as `not_planned`.
+ * A reopen clears the issue's own state_reason, so the history is read, not the issue.
+ */
+export function lastCloseNotPlanned(events: RawIssueEvent[], beforeMs: number): boolean {
+  const last = events
+    .filter((e) => (e.event === "closed" || e.event === "reopened") && Date.parse(e.created_at ?? "") <= beforeMs)
+    .sort((a, b) => Date.parse(a.created_at ?? "") - Date.parse(b.created_at ?? "")).pop();
+  return last?.event === "closed" && last.state_reason === "not_planned";
 }
 
 const PR_FIELDS = "number,url,state,headRefOid,mergeCommit,mergedAt,body";

@@ -1934,7 +1934,9 @@ export async function tryRelease(
     if (state === "unclocked") {
       await putRelease(rt, repoConfig, { ...r, originatedAt: iso(now()).replace(/\.\d+Z$/, "Z") }, rlog);
     } else if (state === "expired") {
-      await expireHold(rt, repoConfig, config, r, rlog);
+      // Shed first: expiry files follow-ups and comments on every listed issue.
+      const kept = await shedNotPlanned(rt, repoConfig, r, rlog);
+      if (kept) await expireHold(rt, repoConfig, config, kept, rlog);
       return true;
     }
   }
