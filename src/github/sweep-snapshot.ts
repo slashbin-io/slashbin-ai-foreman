@@ -16,9 +16,15 @@ const PAGE = 100;
 interface Entry { prs: (SweepPr & { baseRefName: string })[] | null }
 let snap: { at: number; byRepo: Map<string, Entry> } | null = null;
 let inflight: Promise<void> | null = null;
+/** Invalidations are numbered so a refresh in flight can tell which of its repos were written to while it read. */
+let seq = 0;
+let allDroppedAt = 0;
+const droppedAt = new Map<string, number>();
 
 /** Forget one repo's entry (a write that can change its PRs), or all of them. */
 export function dropSweepSnapshot(repo?: string): void {
+  seq++;
+  if (repo === undefined) { allDroppedAt = seq; droppedAt.clear(); } else droppedAt.set(repo, seq);
   if (!snap) return;
   if (repo === undefined) snap = null;
   else snap.byRepo.delete(repo);
@@ -33,6 +39,7 @@ function query(repos: string[]): string {
 }
 
 async function refresh(cwd: string, now: number): Promise<void> {
+  const started = seq;
   const repos = fleetState.reposWithOpenPrs();
   const byRepo = new Map<string, Entry>();
   if (repos.length > 0) {
@@ -52,6 +59,9 @@ async function refresh(cwd: string, now: number): Promise<void> {
       if (c?.nodes && !c.pageInfo?.hasNextPage && c.nodes.length < PAGE) byRepo.set(r, { prs: c.nodes });
     });
   }
+  // A write that landed while the query was in flight makes that repo's rows stale: publish only the repos not invalidated since it began.
+  if (allDroppedAt > started) byRepo.clear();
+  for (const r of [...byRepo.keys()]) if ((droppedAt.get(r) ?? 0) > started) byRepo.delete(r);
   snap = { at: now, byRepo };
 }
 

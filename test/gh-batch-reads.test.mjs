@@ -3,7 +3,7 @@
 // on every pass. The sweep now reads the whole fleet in one query, and carry keeps what cannot change.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, chmodSync, readFileSync, existsSync } from "node:fs";
+import { writeFileSync, rmSync, chmodSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkTmp } from "./tmp-dir.mjs";
@@ -18,7 +18,7 @@ const log = join(dir, "calls");
 writeFileSync(join(dir, "gh"), `#!/bin/sh
 echo "$1 $2 $3" >> "${log}"
 case "$1 $2" in
-  "api graphql") cat "${dir}/graphql.json" ;;
+  "api graphql") [ -f "${dir}/slow" ] && sleep 1; cat "${dir}/graphql.json" ;;
   "pr list") echo '[]' ;;
   "api repos/o/r/compare"*) printf '%s\\n' '{"sha":"a2","headline":"fix (#6)"}' '{"sha":"a1","headline":"Merge pull request #5 from o/x"}' ;;
   "pr view") if [ "$3" = "6" ]; then echo "GraphQL: Could not resolve to a PullRequest with the number of 6." >&2; exit 1; fi; echo '{"state":"MERGED","title":"x","body":"Closes #40","headRefName":"x","commits":[]}' ;;
@@ -79,4 +79,25 @@ test("a number that is not a PR is asked about once; a merged PR's view is kept 
   changed = true;
   await listCarriedMerges(cfg, logger, []);
   assert.equal(views(), 3, "a change re-reads the PR (a corrected body is seen), never the issue number");
+});
+
+test("a repo written to while the batch read is in flight is not published from that read", async () => {
+  fleetState.configure({
+    repos: ["a/x", "a/y"], refreshMs: 30_000, logger,
+    runAsync: async () => JSON.stringify({ data: { r0: { issues: conn([]), pullRequests: conn([statePr(1)]) }, r1: { issues: conn([]), pullRequests: conn([statePr(2)]) } } }),
+  });
+  writeFileSync(join(dir, "graphql.json"), JSON.stringify({ data: {
+    r0: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [sweepPr(1, "BEHIND")] } },
+    r1: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [sweepPr(2, "CLEAN")] } },
+  } }));
+  await fleetState.openPrs("a/x"); await fleetState.openPrs("a/y");
+  const { dropSweepSnapshot, sweepPrsFromSnapshot } = await import("../dist/github/sweep-snapshot.js");
+  dropSweepSnapshot();
+  writeFileSync(join(dir, "slow"), "");
+  const pending = sweepPrsFromSnapshot("a/x", "develop", tmpdir(), Date.now() + 10 * 60_000);
+  dropSweepSnapshot("a/x"); // the sweep updated a/x's branch while the read was out
+  const [x, y] = [await pending, await sweepPrsFromSnapshot("a/y", "develop", tmpdir(), Date.now() + 10 * 60_000)];
+  rmSync(join(dir, "slow"));
+  assert.equal(x, null, "the written repo reads live, not from the pre-write rows");
+  assert.equal(y?.[0]?.number, 2, "an untouched repo is served from the same read");
 });
