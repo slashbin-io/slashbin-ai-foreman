@@ -43,12 +43,12 @@ function fakeIo({ fail = () => false } = {}) {
       if (m && args.includes("POST")) {
         const row = { id: nextId++, login: SELF, body: bodyArg };
         board.set(m[1], [...(board.get(m[1]) ?? []), row]);
-        return String(row.id);
+        return `HTTP/2.0 201 Created\nEtag: W/"w-${row.id}"\n\n${JSON.stringify({ id: row.id })}`;
       }
       const e = url.match(/^repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/);
       if (e && args.includes("PATCH")) {
         for (const rows of board.values()) for (const c of rows) if (c.id === Number(e[1])) c.body = bodyArg;
-        return "";
+        return `HTTP/2.0 200 OK\nEtag: W/"w-${e[1]}"\n\n{}`;
       }
       throw new Error(`unexpected gh ${args.join(" ")}`);
     },
@@ -247,10 +247,10 @@ if ((m = url.match(/issues\\/(\\d+)\\/comments/)) && !a.includes("-X")) {
   process.stdout.write((S.board[m[1]] || []).filter((c) => c.body.startsWith("${RECORD_MARKER}")).map((c) => JSON.stringify(c)).join("\\n"));
 } else if (m && a.includes("POST")) {
   const row = { id: 500 + S.log.length, login: "${SELF}", body };
-  (S.board[m[1]] = S.board[m[1]] || []).push(row); save(); process.stdout.write(String(row.id));
+  (S.board[m[1]] = S.board[m[1]] || []).push(row); save(); process.stdout.write("HTTP/2.0 201 Created\\nEtag: W/w-" + row.id + "\\n\\n" + JSON.stringify({ id: row.id }));
 } else if ((m = url.match(/issues\\/comments\\/(\\d+)$/)) && a.includes("PATCH")) {
   for (const rows of Object.values(S.board)) for (const c of rows) if (c.id === Number(m[1])) c.body = body;
-  save();
+  save(); process.stdout.write("HTTP/2.0 200 OK\\nEtag: W/w-" + m[1] + "\\n\\n{}");
 } else { process.stderr.write("unexpected " + a.join(" ") + "\\n"); process.exit(1); }
 `);
   chmodSync(join(bin, "gh"), 0o755);
@@ -407,4 +407,16 @@ test("a load before the cache path is set still revalidates once the path is set
   } finally {
     setRecordCachePath(null);
   }
+});
+
+test("a save keeps the ETag of the write, so the next restart revalidates the comment with a free 304", async () => {
+  const path = join(mkTmp("recache-save"), "records.json");
+  const { io, calls } = fakeIo();
+  const s1 = new GitHubRecordStore(io, 0, path);
+  assert.equal(await s1.saveRecord(issue(9), { a: 1 }, cfg), true); // POST
+  assert.equal(await s1.saveRecord(issue(9), { a: 2 }, cfg), true); // PATCH
+  assert.ok(writes(calls).every((a) => a.includes("-i")), "writes ask for the headers");
+  s1.flush();
+  const e = Object.values(JSON.parse(readFileSync(path, "utf8")).entries)[0];
+  assert.match(e.etag, /^W\/"w-\d+"$/);
 });

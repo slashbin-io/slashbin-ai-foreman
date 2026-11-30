@@ -83,11 +83,11 @@ function fakeIo({ failSearch = false, movedTo = null } = {}) {
       if (m && args.includes("POST")) {
         const row = { id: nextId++, login: "foreman-bot", body: arg("body") };
         comments.set(m[1], [...(comments.get(m[1]) ?? []), row]);
-        return String(row.id);
+        return `HTTP/2.0 201 Created\nEtag: W/"w-${row.id}"\n\n${JSON.stringify({ id: row.id })}`;
       }
       if (m) return (comments.get(m[1]) ?? []).filter((c) => c.body.startsWith(RECORD_MARKER)).map((c) => JSON.stringify(c)).join("\n");
       const e = url.match(/^repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/);
-      if (e && args.includes("PATCH")) { for (const rows of comments.values()) for (const c of rows) if (c.id === Number(e[1])) c.body = arg("body"); return ""; }
+      if (e && args.includes("PATCH")) { for (const rows of comments.values()) for (const c of rows) if (c.id === Number(e[1])) c.body = arg("body"); return `HTTP/2.0 200 OK\nEtag: W/"w-${e[1]}"\n\n{}`; }
       throw new Error(`unexpected gh ${args.join(" ")}`);
     },
   };
