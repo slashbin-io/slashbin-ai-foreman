@@ -6,6 +6,8 @@ import { pickEnv, SESSION_ENV_ESSENTIALS } from "../session/env.js";
 import { cliTail, lastLine, runAgentCli, type CliRun } from "./agent-cli.js";
 import { isWorkedCard } from "../metrics/runs.js";
 import { detectRefusal } from "../refusal.js";
+import { recordEmUnstick } from "../gh-usage.js";
+import { readEmQuotaReset } from "../github/gh.js";
 import type { ForemanPlugin, Unsticker, UnstickOutcome, PluginCatalogEntry, VerifyFollowUpInput, VerifyFollowUpOutcome, FollowUpOrigin } from "./contract.js";
 
 /**
@@ -124,6 +126,8 @@ export async function unstickViaEm(
   const em = agentConfig.emRepoPath;
   if (!em) return { kind: "failed", detail: "emRepoPath not configured" };
   if (!process.env.EM_GITHUB_TOKEN) return { kind: "failed", detail: "EM_GITHUB_TOKEN not set" };
+  // The EM's GitHub account is rate-limited: no ask, no run, no attempt spent (`refused`), until its reset.
+  if (Date.now() < emGhResumeAtMs) return { kind: "refused", detail: "GitHub rate limit on the EM account", resetAtMs: emGhResumeAtMs };
   logger.info(`Asking the EM to unstick ${repoConfig.githubRepo}#${issue} (${kind})`);
   const keyed: WorkItem = { repo: repoConfig.githubRepo, issueNumber: issue };
   const { outcome } = await recordRun(
@@ -133,11 +137,45 @@ export async function unstickViaEm(
       const r = await runAgentCli(em, "bin/em.mjs",
         ["unstick", "--repo", repoConfig.githubRepo, "--issue", String(issue), "--kind", kind, "--reason", reason],
         buildEmEnv(agentConfig), agentConfig, emUnstickMaxDurationMs(kind), abortSignal, transcriptPath);
-      return { outcome: classifyUnstick(r, kind), result: parseEmResult(r.stdout) };
+      const outcome = await asRateLimitBackoff(classifyUnstick(r, kind), r, logger);
+      recordEmUnstick(isGhRateLimit(r));
+      return { outcome, result: parseEmResult(r.stdout) };
     },
     ({ outcome, result }) => emRunEnd(outcome, result),
   );
   return outcome;
+}
+
+/** Back off this long when the EM account's reset cannot be read. */
+export const EM_GH_RATE_LIMIT_FALLBACK_MS = 15 * 60_000;
+
+/**
+ * Process-wide: when the EM account's GitHub limit lifts (epoch ms), 0 when it is not limited. The daemon-wide EM
+ * back-off lets one probe call through after its short window; this keeps every ask, whatever the card, off the
+ * account until the reset.
+ */
+let emGhResumeAtMs = 0;
+
+/** Clear the GitHub rate-limit pause (tests). */
+export function resetEmGhBackoff(): void { emGhResumeAtMs = 0; }
+
+/** A failed `em.mjs unstick` run whose output says GitHub rate-limited the EM's account. */
+function isGhRateLimit(r: CliRun): boolean {
+  return !r.timedOut && r.code !== 0 && r.code !== 2 && r.code !== 3 && /rate limit exceeded|API rate limit/i.test(`${r.stdout}\n${r.stderr}`);
+}
+
+/**
+ * 2026-11-29: the EM's GitHub account was rate-limited and every ask failed within seconds, three asks per card, then
+ * an escalation. A rate-limited run becomes `refused`: no attempt spent, and the phase pauses every EM call until the
+ * account's reset (`reportRunResult`), or 15 minutes when the reset cannot be read. An already-`refused` run (the runner
+ * banner detector also knows "You've hit your GitHub API rate limit") gets the same reset or fallback.
+ */
+async function asRateLimitBackoff(outcome: UnstickOutcome, r: CliRun, logger: Logger): Promise<UnstickOutcome> {
+  if ((outcome.kind !== "failed" && outcome.kind !== "refused") || !isGhRateLimit(r)) return outcome;
+  const resetAtMs = (await readEmQuotaReset()) ?? Date.now() + EM_GH_RATE_LIMIT_FALLBACK_MS;
+  emGhResumeAtMs = resetAtMs;
+  logger.warn(`EM GitHub account is rate-limited: no EM unstick calls until ${new Date(resetAtMs).toISOString()}`);
+  return { kind: "refused", detail: `GitHub rate limit on the EM account: ${lastLine(r)}`, resetAtMs };
 }
 
 /** The unstick outcome of one finished `em.mjs unstick` run. */

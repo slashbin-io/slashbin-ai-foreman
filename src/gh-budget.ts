@@ -59,6 +59,18 @@ export function setBudgetReader(r: BudgetReader | undefined): void {
   reader = r;
 }
 
+let accountReader: (() => Promise<Record<string, unknown>>) | undefined;
+
+/** Register how every account's quota is read for the hourly usage line (github/gh.ts). */
+export function setAccountQuotaReader(r: (() => Promise<Record<string, unknown>>) | undefined): void {
+  accountReader = r;
+}
+
+/** Every account's quota for the hourly usage line; empty when no reader is registered. */
+export async function readAccountQuotas(): Promise<Record<string, unknown>> {
+  return accountReader ? accountReader() : {};
+}
+
 /** What the GraphQL bucket spent over one usage interval. `graphqlPoints` is null when no reading landed in it. */
 export interface GraphqlPointUsage {
   graphqlPoints: number | null;
