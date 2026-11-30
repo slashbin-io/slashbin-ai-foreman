@@ -12,7 +12,9 @@
 //      evidence). A hold or fail reopens it at `prod verification held` and the
 //      SRE re-verifies on the prodVerifyRetry back-off.
 //   5. 30 minutes after the merge the SRE soaks the release once (`sre.mjs
-//      verify --mode soak`); a soak hold reopens the issues the same way.
+//      verify --mode soak`); a soak hold reopens the issues, except that a soak whose
+//      failure is graded on issue rows (an acceptance hold, or the generic `soak-verify-failed` with gap class
+//      `real-defect`) holds only the issues whose own rows did not pass; any release-level soak hold holds all.
 //
 // It also adopts what it did not deploy: a base → production PR merged in the
 // last 48 hours (by a person, or before this stage ran) whose issues it has not
@@ -93,8 +95,15 @@ function holdVerdict(hold: string, evidence?: string, rows?: IssueAcceptance[], 
   return { kind: "hold", hold, ...(evidence ? { evidence } : {}), ...(rows?.length ? { rows } : {}) };
 }
 
-/** Hold slugs that are a verdict on acceptance rows: only these are split per issue. */
-const ACCEPTANCE_HOLD = /acceptance/;
+/**
+ * Hold slugs that are a verdict on per-issue rows: only these are split per issue. An acceptance hold, and the soak's
+ * own generic failure (`soak-verify-failed`, carried as `soak:soak-verify-failed` once held): the verifier contract
+ * grades each issue on its own rows in soak mode too, "so one failing issue holds only itself" (result-v1.ts). A named
+ * release-level soak hold (`error-rate-up`) or a deploy hold stays the release's as a whole.
+ */
+const ACCEPTANCE_HOLD = /acceptance|(?:^|:)soak-verify-failed$/;
+/** The soak's generic failure slug: it names no cause, so a split also needs the gap class (see `fromVerifyResult`). */
+const SOAK_GENERIC_HOLD = /^soak-verify-failed$/;
 
 /**
  * Which of a release's issues a failing verdict holds, and which it passes (foreman#117). The verifier grades each
@@ -175,7 +184,11 @@ async function fromVerifyResult(rt: ForemanRuntime, r: VerifyResult, repoConfig:
   if (soak && r.soak === "NOT-VERIFIED" && r.gap?.class === "tooling-gap" && !REGRESSION_HOLD.test(r.reason ?? "")) {
     return { kind: "pass", ...(evidence ? { evidence } : {}), note: gapNote ?? "the SRE could not check part of it (gap: `tooling-gap`)" };
   }
-  return holdVerdict(r.reason ?? "prod-verify-held", evidence, r.issues);
+  // The soak's generic failure is split per issue only when the verifier attributes it to the issue rows: its gap class
+  // is `real-defect`. Any other class (or none) cannot be told apart from a release-level failure that also fails a
+  // row, so the rows are dropped and the whole release stays held.
+  const rowsAttributed = !(soak && SOAK_GENERIC_HOLD.test(r.reason ?? "")) || r.gap?.class === "real-defect";
+  return holdVerdict(r.reason ?? "prod-verify-held", evidence, rowsAttributed ? r.issues : undefined);
 }
 
 const now = () => Date.now();
@@ -1347,12 +1360,13 @@ async function settleSoak(
       rt.memory.releaseBackoff.clear(key);
       const hold = { hold: `soak:${v.hold}`, ...(v.evidence ? { evidence: v.evidence } : {}) };
       if (held) {
-        // Still held by its soak: keep the attempt count, so the re-verify backs off. An issue whose own rows
-        // passed was reopened with the rest: it closes now.
+        // Still held by its soak: keep the attempt count, so the re-verify backs off. An issue reopened by an earlier
+        // whole-release soak hold whose own row now passes closes now (a row-graded failure only; see splitByIssueRows).
         await holdFailing(rt, repoConfig, config, { ...rel, soaked: true }, hold, v.rows, "soakHeld", "prodReverified", logger);
         return;
       }
-      // The issues whose own rows passed stay closed with their verification; the rest are reopened and held.
+      // Only when the failure is graded on issue rows (splitByIssueRows): the issues whose own rows passed stay closed
+      // with their verification and the rest are reopened and held. A release-level soak hold reopens and holds all.
       const split = splitByIssueRows(rel.issues, v.hold, v.rows);
       for (const n of split?.held ?? rel.issues) await rt.records.updateIssueRecord(repoConfig, n, (d) => { delete d.prodVerified; });
       await holdFailing(rt, repoConfig, config, { ...rel, soaked: true, attempts: 0, phase: "soaking", hold: undefined }, hold, v.rows, "soakHeld", null, logger);
