@@ -270,6 +270,34 @@ async function tagRelease(repoConfig: RepoConfig, rel: ProdRelease, logger: Logg
   }
 }
 
+/**
+ * The release without the issues closed `not_planned` before it merged (a release PR listed an issue reverted
+ * and closed before the merge; its own failing acceptance rows held the release for work nobody shipped).
+ * Such an issue is never held, reopened, commented on or verified: it leaves the record. Null when nothing is left
+ * (the release is dropped). An unreadable history keeps the issue, so a failed read never drops a real one.
+ */
+async function shedNotPlanned(rt: ForemanRuntime, repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<ProdRelease | null> {
+  const mergedMs = Date.parse(rel.mergedAt ?? "");
+  if (!Number.isFinite(mergedMs)) return rel;
+  const shed: number[] = [];
+  for (const n of rel.issues) {
+    try {
+      if (await codeHost().closedNotPlannedBefore(repoConfig, n, mergedMs)) shed.push(n);
+    } catch (err) {
+      logger.debug(`Release PR #${rel.pr}: could not read #${n}'s close history: ${errText(err)}`);
+    }
+  }
+  if (shed.length === 0) return rel;
+  logger.info(`Release PR #${rel.pr}: ${shed.map((n) => `#${n}`).join(", ")} closed as not planned before the merge; not part of this release`);
+  const rest = rel.issues.filter((n) => !shed.includes(n));
+  if (rest.length === 0) {
+    await dropRelease(rt, repoConfig, rel.pr, logger);
+    return null;
+  }
+  const next = { ...rel, issues: rest };
+  return (await putRelease(rt, repoConfig, next, logger)) ? next : null;
+}
+
 /** The release's issues a write may touch: not blocked by a person (an SRE sweep hold was already taken over). */
 async function writable(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<number[]> {
   const blocked = new Set(
@@ -812,6 +840,7 @@ async function adoptMergedReleases(rt: ForemanRuntime, repoConfig: RepoConfig, r
         if (v?.state === "CLOSED" && (verified[n] || noop[n])) continue;
         // A net-zero issue whose merge is not on production was closed with its own outcome: no release carries it.
         if (noop[n]) continue;
+        if (v?.state === "CLOSED" && pr.mergedAt && await codeHost().closedNotPlannedBefore(repoConfig, n, Date.parse(pr.mergedAt))) continue;
         if (!v?.labels.includes(repoConfig.triggerLabel)) continue;
         issues.push(n);
         views.push({ number: n, title: "", labels: v.labels.map((name) => ({ name })) });
@@ -1881,7 +1910,9 @@ export async function tryRelease(
     }
   }
 
-  const merged = current.find((r) => r.phase === "merged" && ready(r) && due(r.retryAt));
+  const mergedPick = current.find((r) => r.phase === "merged" && ready(r) && due(r.retryAt));
+  const merged = mergedPick ? await shedNotPlanned(rt, repoConfig, mergedPick, rlog) : undefined;
+  if (mergedPick && !merged) return true;
   if (merged) {
     if (!merged.mergeSha) {
       try {
@@ -1908,7 +1939,9 @@ export async function tryRelease(
     }
   }
 
-  const held = current.find((r) => r.phase === "held" && ready(r) && due(r.retryAt));
+  const heldPick = current.find((r) => r.phase === "held" && ready(r) && due(r.retryAt));
+  const held = heldPick ? await shedNotPlanned(rt, repoConfig, heldPick, rlog) : undefined;
+  if (heldPick && !held) return true;
   if (held) {
     const path = transcript(repoConfig, `verify-pr${held.pr}`, cycleNumber);
     // A release held by its soak is cleared by a fresh soak, never by a production pass: the soak is what

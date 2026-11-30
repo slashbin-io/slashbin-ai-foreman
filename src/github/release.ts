@@ -28,6 +28,23 @@ export async function viewIssue(config: RepoConfig, num: number): Promise<IssueV
   return { state: v.state === "OPEN" ? "OPEN" : "CLOSED", labels: (v.labels ?? []).map((l) => l.name) };
 }
 
+/**
+ * Whether the issue's last close-or-reopen at or before `beforeMs` was a close as `not_planned`: work deliberately
+ * dropped before a release merged is no part of that release, though the Foreman may have reopened it since (a
+ * reopen clears GitHub's state reason, so only the event history still says). Throws on a failed read.
+ */
+export async function closedNotPlannedBefore(config: RepoConfig, num: number, beforeMs: number): Promise<boolean> {
+  const out = await ghAsync([
+    "api", `repos/${config.githubRepo}/issues/${num}/events?per_page=100`, "--paginate",
+    "--jq", ".[] | {event: .event, at: .created_at, reason: .state_reason} | @json",
+  ], config.repoPath);
+  const rows = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { event?: string; at?: string; reason?: string | null });
+  const last = rows
+    .filter((r) => (r.event === "closed" || r.event === "reopened") && Date.parse(r.at ?? "") <= beforeMs)
+    .sort((a, b) => Date.parse(a.at ?? "") - Date.parse(b.at ?? "")).pop();
+  return last?.event === "closed" && last.reason === "not_planned";
+}
+
 const PR_FIELDS = "number,url,state,headRefOid,mergeCommit,mergedAt,body";
 
 interface RawPr { number: number; url: string; state: string; headRefOid: string; mergeCommit?: { oid?: string } | null; mergedAt?: string | null; body?: string }

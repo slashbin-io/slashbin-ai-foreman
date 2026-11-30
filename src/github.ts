@@ -126,6 +126,7 @@ export {
 export {
   type IssueView,
   viewIssue,
+  closedNotPlannedBefore,
   type ReleasePrView,
   viewReleasePr,
   latestMergedReleasePr,

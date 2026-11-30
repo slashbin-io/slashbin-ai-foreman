@@ -2866,3 +2866,50 @@ test("the other stops are never retried", async () => {
     assert.equal(agentCalls().length, 2);
   }
 });
+
+// --- An issue closed not_planned before the release merged is no part of it (a reverted issue a release still listed) ---
+
+const AGO = (min) => new Date(Date.now() - min * 60_000).toISOString();
+
+test("not_planned before the merge: acceptance-failed only on its rows; it is never reopened, held or commented on, and the release passes on the others", async () => {
+  // #5 was closed as not planned 40 min ago and reopened by the Foreman since (a reopen clears state_reason);
+  // the release merged 30 min ago. #6 passes.
+  world({
+    issues: [issue(5, "prod verification held"), issue(6, "release pending")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 30)],
+    compareFiles: 0, prodHead: MERGE,
+  }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+  patchGh((st) => {
+    st.events = { 5: [
+      { event: "closed", at: AGO(40), reason: "not_planned" },
+      { event: "reopened", at: AGO(10), reason: null },
+    ] };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
+  await run();
+  assertClosedVerified(6);
+  const five = gh().issues[5];
+  assert.deepEqual(five.labels, ["approved", "prod verification held"], "#5's labels were not touched");
+  assert.equal(five.state, "OPEN");
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"), "#5 was not reopened");
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5), "#5 left the release record");
+});
+
+test("not_planned after the merge, or closed completed before it, stays in the release", async () => {
+  world({
+    issues: [issue(5, "release pending"), issue(6, "release pending")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 30)],
+    compareFiles: 0, prodHead: MERGE,
+  }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+  patchGh((st) => {
+    st.events = {
+      5: [{ event: "closed", at: AGO(10), reason: "not_planned" }],
+      6: [{ event: "closed", at: AGO(40), reason: "completed" }],
+    };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
+  await run();
+  assertHeld(5, "acceptance-failed");
+  assertClosedVerified(6);
+});
