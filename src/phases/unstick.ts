@@ -29,7 +29,7 @@ import type { Logger } from "../logger.js";
 import { roleFor } from "../plugins/registry.js";
 import type { UnstickOutcome, Unsticker } from "../plugins/contract.js";
 import { fieldTable, type IssueRecord, type IssueRecords, type RepoRecord } from "../issue-records.js";
-import { isUpstreamBlocked, reportRunResult, tryAcquire } from "../upstream-backoff.js";
+import { EM_UPSTREAM, isUpstreamBlocked, reportRunResult, tryAcquire } from "../upstream-backoff.js";
 import { backoffDelay } from "../backoff.js";
 import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
 import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
@@ -78,7 +78,7 @@ async function entryOf(rt: ForemanRuntime, repoConfig: RepoConfig, issue: number
 const toStatus = (o: UnstickOutcome): UnstickEntry["status"] => o.kind;
 
 /** The EM's own runner, as an upstream: one refusal pauses every EM call daemon-wide until the limit lifts. */
-export const EM_UPSTREAM = "EM";
+export { EM_UPSTREAM };
 
 /** The entry an outcome leaves: what each kind spends, and when a refusal may be called again. Pure, exported for tests. */
 export function applyOutcome(cur: UnstickEntry, o: UnstickOutcome, nowMs: number, upstream: { baseMs: number; capMs: number; factor: number }): UnstickEntry {
