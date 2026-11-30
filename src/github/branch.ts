@@ -1,6 +1,7 @@
 // Branch state: the post-implement self-check, remote heads, and branch-drift sync PRs.
 
 import type { Logger } from "../logger.js";
+import { dropSweepSnapshot, sweepPrsFromSnapshot } from "./sweep-snapshot.js";
 import { findOpenPrs, formatGhError, knownNoOpenPrs, openPrsVersion, reads } from "./cache.js";
 import { syncBranchName } from "../foreman-branch.js";
 import { ghAsync, ghAsTechLeadAsync, ghHttpStatus, isBackoffRefusal } from "./gh.js";
@@ -387,6 +388,7 @@ let sweepGate: ((repo: string, branches: readonly string[]) => Promise<boolean>)
 export function configureSweepGate(due: ((repo: string, branches: readonly string[]) => Promise<boolean>) | null): void {
   sweepGate = due;
   reads.sweeps.clear();
+  dropSweepSnapshot();
 }
 
 /**
@@ -420,8 +422,12 @@ export async function sweepOpenPrStates(repo: string, baseBranch: string, produc
   }
   const replayed = prs !== undefined;
   if (prs === undefined) {
-    const out = await ghAsync(["pr", "list", "--repo", repo, "--state", "open", "--base", baseBranch, "--json", "number,headRefName,isDraft,mergeStateStatus", "--limit", "100"], cwd);
-    prs = JSON.parse(out || "[]");
+    // One fleet-wide GraphQL read serves every repo's pass (sweep-snapshot.ts); null = it cannot vouch: read live.
+    prs = (await sweepPrsFromSnapshot(repo, baseBranch, cwd).catch(() => null)) ?? undefined;
+    if (prs === undefined) {
+      const out = await ghAsync(["pr", "list", "--repo", repo, "--state", "open", "--base", baseBranch, "--json", "number,headRefName,isDraft,mergeStateStatus", "--limit", "100"], cwd);
+      prs = JSON.parse(out || "[]");
+    }
   }
   const syncHeads = new Set([syncBranchName(productionBranch, baseBranch), productionBranch]);
   const updated: number[] = [];
