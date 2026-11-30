@@ -2964,14 +2964,17 @@ const SHED_CASES = [
 ];
 for (const [name, events, excluded] of SHED_CASES) {
   test(`shed table: ${name} -> ${excluded ? "excluded" : "tracked"}`, async () => {
+    // One instant for the merge: an event "exactly at the merge" must carry the PR's own mergedAt, not a second Date.now().
+    const mergedIso = AGO(MERGED_AGO);
+    const at = (ago) => (ago === MERGED_AGO ? mergedIso : AGO(ago));
     world({
       issues: [issue(5, "prod verification held"), issue(6, "release pending")],
-      prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, MERGED_AGO)],
+      prs: [releasePr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", { state: "MERGED", mergeCommit: { oid: MERGE }, mergedAt: mergedIso })],
       compareFiles: 0, prodHead: MERGE,
     }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
     patchGh((st) => {
       if (events === "fail") st.historyFail = true;
-      else st.events = { 5: events.map(([e, ago, why]) => rawEvent(e, AGO(ago), why)) };
+      else st.events = { 5: events.map(([e, ago, why]) => rawEvent(e, at(ago), why)) };
     });
     await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(5), attempts: 0, since: AGO(5) });
     await run();
