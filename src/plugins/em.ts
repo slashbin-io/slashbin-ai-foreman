@@ -8,6 +8,7 @@ import { isWorkedCard } from "../metrics/runs.js";
 import { detectRefusal } from "../refusal.js";
 import { recordEmUnstick } from "../gh-usage.js";
 import { readEmQuotaReset } from "../github/gh.js";
+import { EM_UPSTREAM, holdUpstreamUntil, upstreamHeldUntil, clearUpstreamHold } from "../upstream-backoff.js";
 import type { ForemanPlugin, Unsticker, UnstickOutcome, PluginCatalogEntry, VerifyFollowUpInput, VerifyFollowUpOutcome, FollowUpOrigin } from "./contract.js";
 
 /**
@@ -127,7 +128,8 @@ export async function unstickViaEm(
   if (!em) return { kind: "failed", detail: "emRepoPath not configured" };
   if (!process.env.EM_GITHUB_TOKEN) return { kind: "failed", detail: "EM_GITHUB_TOKEN not set" };
   // The EM's GitHub account is rate-limited: no ask, no run, no attempt spent (`refused`), until its reset.
-  if (Date.now() < emGhResumeAtMs) return { kind: "refused", detail: "GitHub rate limit on the EM account", resetAtMs: emGhResumeAtMs };
+  const heldUntil = upstreamHeldUntil(EM_UPSTREAM);
+  if (heldUntil !== null) return { kind: "refused", detail: "GitHub rate limit on the EM account", resetAtMs: heldUntil };
   logger.info(`Asking the EM to unstick ${repoConfig.githubRepo}#${issue} (${kind})`);
   const keyed: WorkItem = { repo: repoConfig.githubRepo, issueNumber: issue };
   const { outcome } = await recordRun(
@@ -149,15 +151,9 @@ export async function unstickViaEm(
 /** Back off this long when the EM account's reset cannot be read. */
 export const EM_GH_RATE_LIMIT_FALLBACK_MS = 15 * 60_000;
 
-/**
- * Process-wide: when the EM account's GitHub limit lifts (epoch ms), 0 when it is not limited. The daemon-wide EM
- * back-off lets one probe call through after its short window; this keeps every ask, whatever the card, off the
- * account until the reset.
- */
-let emGhResumeAtMs = 0;
 
 /** Clear the GitHub rate-limit pause (tests). */
-export function resetEmGhBackoff(): void { emGhResumeAtMs = 0; }
+export function resetEmGhBackoff(): void { clearUpstreamHold(EM_UPSTREAM); }
 
 /** A failed `em.mjs unstick` run whose output says GitHub rate-limited the EM's account. */
 function isGhRateLimit(r: CliRun): boolean {
@@ -173,7 +169,7 @@ function isGhRateLimit(r: CliRun): boolean {
 async function asRateLimitBackoff(outcome: UnstickOutcome, r: CliRun, logger: Logger): Promise<UnstickOutcome> {
   if ((outcome.kind !== "failed" && outcome.kind !== "refused") || !isGhRateLimit(r)) return outcome;
   const resetAtMs = (await readEmQuotaReset()) ?? Date.now() + EM_GH_RATE_LIMIT_FALLBACK_MS;
-  emGhResumeAtMs = resetAtMs;
+  holdUpstreamUntil(EM_UPSTREAM, resetAtMs);
   logger.warn(`EM GitHub account is rate-limited: no EM unstick calls until ${new Date(resetAtMs).toISOString()}`);
   return { kind: "refused", detail: `GitHub rate limit on the EM account: ${lastLine(r)}`, resetAtMs };
 }

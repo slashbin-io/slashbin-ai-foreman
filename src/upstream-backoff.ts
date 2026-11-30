@@ -45,6 +45,9 @@ import { backoffDelay, backoffSettings } from "./backoff.js";
 /** `"github"`, or a runner's configured name. */
 export type Upstream = string;
 
+/** The EM's own runner as an upstream. */
+export const EM_UPSTREAM: Upstream = "EM";
+
 /** Thrown by `runGhAsync` while GitHub is backing off — no `gh` process was spawned. */
 export class UpstreamBackoffError extends Error {
   constructor(message: string) {
@@ -353,3 +356,23 @@ export function reportRunResult(u: Upstream, limited: boolean, reason?: string, 
   if (limited) extend(u, resetAtMs);
   else clear(u);
 }
+
+/**
+ * A hard hold on `u` until `atMs` (epoch ms): no admission whatever the half-open probe says. For a limit that is
+ * keyed to an account rather than a runner window (the EM's GitHub account: its reset is known, a probe before it fails).
+ */
+const holds = new Map<Upstream, number>();
+
+/** Hold `u` until `atMs`; a later deadline replaces an earlier one, an earlier one never shortens it. */
+export function holdUpstreamUntil(u: Upstream, atMs: number): void {
+  holds.set(u, Math.max(atMs, holds.get(u) ?? 0));
+}
+
+/** The hold deadline on `u` (epoch ms) while it is in force, otherwise null. */
+export function upstreamHeldUntil(u: Upstream): number | null {
+  const at = holds.get(u) ?? 0;
+  return at > Date.now() ? at : null;
+}
+
+/** Drop the hold on `u` (tests). */
+export function clearUpstreamHold(u: Upstream): void { holds.delete(u); }
