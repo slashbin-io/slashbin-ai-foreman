@@ -79,7 +79,7 @@ export const STRANDED_MARK = "<!-- foreman:stranded-issue";
 /** Spacing of those head reads: one `commits/<branch>` call per repo per minute while a release is held. */
 export const HEAD_PROBE_MS = 60_000;
 
-type Verdict =
+export type Verdict =
   | { kind: "pass"; evidence?: string; /** What the verifier could not check, passed anyway: named in the close comment. */ note?: string }
   | { kind: "hold"; hold: string; evidence?: string; /** The verifier's grade of each issue on its own rows (foreman#117). */ rows?: IssueAcceptance[] }
   /** Not a failure: the SRE named the time the rest becomes observable. */
@@ -312,14 +312,18 @@ async function shedNotPlanned(rt: ForemanRuntime, repoConfig: RepoConfig, rel: P
 }
 
 /**
- * The verdict without the shed issues' acceptance rows. When the shed issues held the only FAIL rows, every row left passes
- * and the release passes on the rest, instead of holding all of it for an issue it no longer tracks.
+ * The verdict without the shed issues' acceptance rows. When the shed issues held the only FAIL rows and every issue the
+ * release still tracks has a PASS row of its own, the release passes on the rest, instead of holding all of it for an issue
+ * it no longer tracks. A retained issue with no row was never graded, so the hold stands (as `splitByIssueRows` requires).
+ * Exported for tests.
  */
-function withoutShedRows(v: Verdict, shed: readonly number[]): Verdict {
+export function withoutShedRows(v: Verdict, shed: readonly number[], retained: readonly number[]): Verdict {
   if (v.kind !== "hold" || !v.rows || shed.length === 0) return v;
   const rows = v.rows.filter((r) => !shed.includes(r.issue));
   if (rows.length === v.rows.length) return v;
-  if (rows.length > 0 && rows.every((r) => r.state === "PASS") && ACCEPTANCE_HOLD.test(v.hold)) {
+  const passed = new Set(rows.filter((r) => r.state === "PASS").map((r) => r.issue));
+  const everyRetainedPassed = retained.length > 0 && retained.every((n) => passed.has(n));
+  if (everyRetainedPassed && rows.every((r) => r.state === "PASS") && ACCEPTANCE_HOLD.test(v.hold)) {
     return { kind: "pass", ...(v.evidence ? { evidence: v.evidence } : {}) };
   }
   return { ...v, ...(rows.length > 0 ? { rows } : { rows: undefined }) };
@@ -1346,7 +1350,7 @@ async function settle(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
     if (!kept) return;
     rel = kept;
   }
-  v = withoutShedRows(v, shedIssues.get(rel) ?? []);
+  v = withoutShedRows(v, shedIssues.get(rel) ?? [], rel.issues);
   const key = `${repoConfig.githubRepo}#${rel.pr}`;
   // The gate: nothing settles (pass, hold, wait, defer, prodReverified) while an unrelated-error report for this PR is unsaved.
   await rt.handoffs.settleHandoffs(repoConfig, handoffSubject(repoConfig.githubRepo, rel.pr));
