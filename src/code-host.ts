@@ -389,6 +389,8 @@ export interface CodeHostStateOptions {
   refreshGate?: (repos: string[]) => Promise<string[]>;
   /** Whether a repo changed since release carry last listed its merges (a change signal); omitted, every call reads. */
   carryGate?: (repo: string) => Promise<boolean>;
+  /** Whether the repo changed since its merged PRs were last read for the carry; its own consumer, apart from `carryGate`. */
+  carryViewsGate?: (repo: string) => Promise<boolean>;
   /** Whether a branch-drift compare must re-read: one of these branches moved. Unset: every compare reads. */
   driftGate?: (repo: string, branches: readonly string[]) => Promise<boolean>;
   /** Whether the open-PR merge-state sweep must re-read: the base branch moved. Unset: every sweep with open PRs reads. */

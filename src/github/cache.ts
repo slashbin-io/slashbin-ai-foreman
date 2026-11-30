@@ -7,6 +7,7 @@ import { ghAsync } from "./gh.js";
 import { isForemanFeatureHead } from "../foreman-branch.js";
 import { clearReadMemo } from "../read-memo.js";
 import { apiEndpoint } from "../gh-usage.js";
+import { dropSweepSnapshot } from "./sweep-snapshot.js";
 import type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 export type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 
@@ -186,7 +187,7 @@ export function invalidateSnapshotIfMutating(args: string[]): void {
     reads.issues.clear();
     reads.prs.clear();
     const target = sweepEvictionFor(args);
-    if (target === "all") reads.sweeps.clear();
+    if (target === "all") { reads.sweeps.clear(); dropSweepSnapshot(); }
     else if (target) dropSweeps(target);
     const m = /^repos\/([^/]+\/[^/]+)\//.exec(apiEndpoint(args.slice(1))?.replace(/^\//, "") ?? "");
     if (m) fleetState.markRepoDirty(m[1]);
@@ -199,7 +200,7 @@ export function invalidateSnapshotIfMutating(args: string[]): void {
 
   // The sweep replay is evicted before the repo check: a write that names no repo may have changed any repo's PRs.
   const target = sweepEvictionFor(args);
-  if (target === "all") reads.sweeps.clear();
+  if (target === "all") { reads.sweeps.clear(); dropSweepSnapshot(); }
   else if (target) dropSweeps(target);
   if (!repo) return;
 
@@ -313,6 +314,7 @@ export function forgetOpenPrs(repo: string): void {
 /** Forget a repo's replayable sweep results (every base branch). */
 export function dropSweeps(repo: string): void {
   for (const k of [...reads.sweeps.keys()]) if (k.startsWith(`${repo}\u0000`)) reads.sweeps.delete(k);
+  dropSweepSnapshot(repo);
 }
 
 /** Every open PR in the repo, from cache when warm. */

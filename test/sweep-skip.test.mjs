@@ -47,7 +47,8 @@ test("a repo with an open PR is still read live; an unwatched repo too", async (
   setup();
   writeFileSync(log, "");
   await sweepOpenPrStates("a/x", "develop", "main", tmpdir(), logger);
-  assert.deepEqual(calls(), ["pr list"]);
+  // The fake gh answers the fleet read with no data: the batch cannot vouch for the repo, so it reads live as before.
+  assert.deepEqual(calls().map((c) => c.split(" ").slice(0, 2).join(" ")), ["api graphql", "pr list"]);
   writeFileSync(log, "");
   await sweepOpenPrStates("a/unwatched", "develop", "main", tmpdir(), logger);
   assert.deepEqual(calls(), ["pr list"], "state cannot vouch for a repo it does not watch");

@@ -217,6 +217,11 @@ export class GitHubState {
     return this.views.get(repo)?.prs ?? [];
   }
 
+  /** The watched repos this state currently holds at least one open PR for (what a per-PR sweep has to read). Sync, no refresh. */
+  reposWithOpenPrs(): string[] {
+    return (this.opts?.repos ?? []).filter((r) => (this.views.get(r)?.prs.length ?? 0) > 0);
+  }
+
   /** Changes whenever a PR in `repo` was seen merged or closed — a cache key for merged/closed PR reads. */
   async closedVersion(repo: string): Promise<number> {
     await this.ensureFresh(repo);

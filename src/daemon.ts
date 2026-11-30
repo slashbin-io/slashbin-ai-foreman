@@ -82,6 +82,7 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
     logger,
     refreshGate: (repos) => gate.dueRepos("state", repos),
     carryGate: (repo) => gate.due("carry", repo),
+    carryViewsGate: (repo) => gate.due("carry-views", repo),
     driftGate: (repo, branches) => gate.branchesDue("drift", repo, branches),
     sweepGate: (repo, branches) => gate.branchesDue("sweep", repo, branches),
   });
