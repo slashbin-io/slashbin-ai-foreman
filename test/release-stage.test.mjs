@@ -20,7 +20,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { tryRelease, SOAK_DELAY_MS, REARM_SETTLE_MS } from "../dist/phases/release.js";
+import { tryRelease, SOAK_DELAY_MS, REARM_SETTLE_MS, withoutShedRows } from "../dist/phases/release.js";
 import { tryPromotion } from "../dist/phases/promote.js";
 import { STALL_CHECK_CYCLE_INTERVAL } from "../dist/phases/common.js";
 import { parseDeployTrailer } from "../dist/plugins/sre.js";
@@ -3002,4 +3002,17 @@ test("immediate settlement: #5 cancelled before the merge and the only failing r
   assert.deepEqual(gh().issues[5].labels, ["approved", "release pending"], "#5's labels were not touched");
   assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"));
   assert.ok(!(await prodReleases())[100]?.issues.includes(5));
+});
+
+// Tech Lead S3 on #482: a shed issue's FAIL row removed must not pass a retained issue that has no row of its own.
+test("withoutShedRows: a retained issue with no row keeps the hold", () => {
+  const hold = { kind: "hold", hold: "acceptance-failed", rows: [{ issue: 5, state: "FAIL" }, { issue: 6, state: "PASS" }] };
+  const v = withoutShedRows(hold, [5], [6, 7]);
+  assert.equal(v.kind, "hold");
+  assert.deepEqual(v.rows, [{ issue: 6, state: "PASS" }]);
+});
+
+test("withoutShedRows: every retained issue passed -> pass", () => {
+  const hold = { kind: "hold", hold: "acceptance-failed", evidence: "e", rows: [{ issue: 5, state: "FAIL" }, { issue: 6, state: "PASS" }, { issue: 7, state: "PASS" }] };
+  assert.deepEqual(withoutShedRows(hold, [5], [6, 7]), { kind: "pass", evidence: "e" });
 });
