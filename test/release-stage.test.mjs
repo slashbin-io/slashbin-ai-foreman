@@ -112,7 +112,7 @@ if (a[0] === "api") {
   const method = flag("--method") || "GET";
   let m;
   if ((m = /issues\\/(\\d+)\\/events/.exec(path)) && (flag("--jq") || "").includes("reopened")) { if (st.eventsFail) { process.stderr.write("GraphQL: could not resolve"); process.exit(1); } out(((st.reopened || {})[m[1]] || []).map((t) => JSON.stringify(t)).join("\\n")); }
-  if ((m = /issues\\/(\\d+)\\/events/.exec(path))) out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n"));
+  if ((m = /issues\\/(\\d+)\\/events/.exec(path))) { if (st.historyFail) { process.stderr.write("HTTP 502"); process.exit(1); } out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n")); }
   if ((m = /issues\\/(\\d+)\\/dependencies\\/blocking/.exec(path))) out(JSON.stringify((st.blocking || {})[m[1]] || []));
   if (method === "POST" && /\\/statuses\\//.test(path)) { (st.statuses = st.statuses || []).push({ sha: path.split("/").pop(), ...fields() }); save(); out(""); }
   if (method === "POST" && (m = /issues\\/(\\d+)\\/comments$/.exec(path))) { comment(m[1], fields().body); save(); out(""); }
@@ -2945,4 +2945,58 @@ test("hold expiry sheds first: a not_planned-before-merge issue gets no follow-u
   assert.equal(gh().issues[5].state, "OPEN");
   assert.deepEqual(gh().issues[5].labels, ["approved", "prod verification held"], "#5's labels were not touched");
   assert.ok(!(await prodReleases())[100]?.issues.includes(5), "#5 left the release record");
+});
+
+// --- The shed compares against the release PR's ACTUAL merge, on every path (TL review of #482) ---
+
+// The release merged 60 min ago; the record was first written 5 min ago (the Foreman saw the merge late).
+const MERGED_AGO = 60;
+const SHED_CASES = [
+  ["not_planned before the merge, still closed", [["closed", 90, "not_planned"]], true],
+  ["not_planned exactly at the merge", [["closed", MERGED_AGO, "not_planned"]], true],
+  ["cancelled before the merge, reopened before it", [["closed", 120, "not_planned"], ["reopened", 90, "reopened"]], false],
+  ["cancelled before the merge, reopened after it", [["closed", 90, "not_planned"], ["reopened", 50, "reopened"]], true],
+  ["cancelled before the merge, reopened between the merge and the observation", [["closed", 90, "not_planned"], ["reopened", 20, "reopened"]], true],
+  ["cancelled after the merge, before the deployment completed", [["closed", 55, "not_planned"]], false],
+  ["completed before the merge", [["closed", 90, "completed"]], false],
+  ["empty history", [], false],
+  ["unreadable history", "fail", false],
+];
+for (const [name, events, excluded] of SHED_CASES) {
+  test(`shed table: ${name} -> ${excluded ? "excluded" : "tracked"}`, async () => {
+    world({
+      issues: [issue(5, "prod verification held"), issue(6, "release pending")],
+      prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, MERGED_AGO)],
+      compareFiles: 0, prodHead: MERGE,
+    }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+    patchGh((st) => {
+      if (events === "fail") st.historyFail = true;
+      else st.events = { 5: events.map(([e, ago, why]) => rawEvent(e, AGO(ago), why)) };
+    });
+    await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(5), attempts: 0, since: AGO(5) });
+    await run();
+    assertClosedVerified(6);
+    if (excluded) {
+      assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+      assert.deepEqual(gh().issues[5].labels, ["approved", "prod verification held"], "#5's labels were not touched");
+      assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"));
+      assert.ok(!(await prodReleases())[100]?.issues.includes(5));
+    } else {
+      assertHeld(5, "acceptance-failed");
+    }
+  });
+}
+
+test("immediate settlement: #5 cancelled before the merge and the only failing row; no write on #5, #6 passes", async () => {
+  world(pending(), {
+    approve: { exit: 0 },
+    deploy: { exit: 0, merge: MERGE, out: `FOREMAN_RESULT_V1 ${JSON.stringify({ schema: 1, role: "deployer", outcome: "merged", pr: 100, merged: true, merge_sha: MERGE, verify: "hold", hold: "acceptance-failed", hold_class: "person", issue_acceptance: ROWS([5, "FAIL"], [6, "PASS"]) })}` },
+  });
+  patchGh((st) => { st.events = { 5: [rawEvent("closed", AGO(5), "not_planned")] }; });
+  await run();
+  assertClosedVerified(6);
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.deepEqual(gh().issues[5].labels, ["approved", "release pending"], "#5's labels were not touched");
+  assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"));
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5));
 });
