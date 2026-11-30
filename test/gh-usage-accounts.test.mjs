@@ -12,7 +12,7 @@ import { DEFAULT_BACKOFF } from "../dist/backoff.js";
 import { configureGhUsage } from "../dist/gh-usage.js";
 import { readAccountQuotas } from "../dist/github/gh.js";
 import { buildCommit } from "../dist/build-info.js";
-import { unstickViaEm } from "../dist/plugins/em.js";
+import { unstickViaEm, resetEmGhBackoff, EM_GH_RATE_LIMIT_FALLBACK_MS } from "../dist/plugins/em.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
 import { memoryRecords, seed, recordOf } from "./issue-records.mjs";
 import { ForemanRuntime } from "../dist/runtime.js";
@@ -101,4 +101,51 @@ test("an EM run that fails on a GitHub rate limit pauses EM calls to the account
   configureGhUsage({ intervalMs: 3_600_000, logger: { info() {} } });
   assert.equal(lines[0].emUnsticks, 1);
   assert.equal(lines[0].emUnsticksRateLimited, 1);
+});
+
+// The banners the runner-refusal detector already classifies as `refused` must still get the account reset or the
+// 15-minute fallback; before, only `failed` runs did and the ordinary two-minute window let the next ask through.
+const banners = ["API rate limit exceeded for user ID 261992714", "rate limit exceeded", "API rate limit", "You've hit your GitHub API rate limit", "You’ve hit your GitHub API rate limit"];
+for (const banner of banners) for (const prefix of ["", "em unstick failed: gh api comments failed: "]) for (const stream of ["stdout", "stderr"]) for (const readable of [true, false]) {
+  test(`GitHub rate-limit banner "${prefix}${banner}" on ${stream}, reset ${readable ? "readable" : "unreadable"}: refused to the deadline, no attempt, one warning, no other ask`, async () => {
+    resetEmGhBackoff();
+    const saved = process.env.EM_GITHUB_TOKEN;
+    const em = mkTmp("ghacct-tbl-");
+    mkdirSync(join(em, "bin"));
+    const calls = join(em, "calls");
+    const out = stream === "stdout" ? "log" : "error";
+    writeFileSync(join(em, "bin/em.mjs"),
+      `(await import("node:fs")).appendFileSync(${JSON.stringify(calls)}, "x"); console.${out}(${JSON.stringify(prefix + banner)}); process.exit(1);`);
+    const repo = (name) => ({ name, githubRepo: `o/${name}`, repoPath: em, lifecycleLabels: {} });
+    const config = { emRepoPath: em, sessionEnv: [] };
+    const warns = [];
+    const lg = { ...logger, warn: (m) => warns.push(m) };
+    try {
+      // The unreadable path: the SRE fake token's rate_limit read fails.
+      if (!readable) process.env.EM_GITHUB_TOKEN = "sre-secret";
+      const t0 = Date.now();
+      const first = await unstickViaEm(repo("ra"), config, 7, "verify-exhausted", "r", lg);
+      assert.equal(first.kind, "refused");
+      const expected = readable ? resetEpoch * 1000 : t0 + EM_GH_RATE_LIMIT_FALLBACK_MS;
+      assert.ok(Math.abs(first.resetAtMs - expected) < 5000, `deadline ${first.resetAtMs} vs ${expected}`);
+      assert.equal(warns.filter((w) => /rate-limited/.test(w)).length, 1);
+      const other = await unstickViaEm(repo("rb"), config, 9, "verify-exhausted", "r", lg);
+      assert.equal(other.kind, "refused");
+      assert.equal((await import("node:fs")).readFileSync(calls, "utf8"), "x", "no other card's ask starts before the deadline");
+    } finally { process.env.EM_GITHUB_TOKEN = saved; resetEmGhBackoff(); }
+  });
+}
+
+test("an ordinary runner refusal (usage limit) is not given the GitHub back-off", async () => {
+  resetEmGhBackoff();
+  const em = mkTmp("ghacct-ord-");
+  mkdirSync(join(em, "bin"));
+  const calls = join(em, "calls");
+  writeFileSync(join(em, "bin/em.mjs"),
+    `(await import("node:fs")).appendFileSync(${JSON.stringify(calls)}, "x"); console.error("You've hit your usage limit"); process.exit(1);`);
+  const repo = { name: "ro", githubRepo: "o/ro", repoPath: em, lifecycleLabels: {} };
+  const config = { emRepoPath: em, sessionEnv: [] };
+  await unstickViaEm(repo, config, 7, "verify-exhausted", "r", logger);
+  await unstickViaEm(repo, config, 8, "verify-exhausted", "r", logger);
+  assert.equal((await import("node:fs")).readFileSync(calls, "utf8"), "xx");
 });
