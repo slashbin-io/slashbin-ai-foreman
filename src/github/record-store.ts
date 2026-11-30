@@ -254,12 +254,12 @@ export class GitHubRecordStore {
       const body = recordBody(record);
       const number = key.kind === "repo" ? await this.anchorFor(key.repo, cwd, true) : key.number;
       if (number === null) return false;
-      const commentId = entry.commentId === null
-        ? Number(await this.io.run(["api", "-X", "POST", `repos/${key.repo}/issues/${number}/comments`, "-f", `body=${body}`, "--jq", ".id"], cwd))
-        : await this.edit(key.repo, entry.commentId, body, cwd);
-      if (!Number.isFinite(commentId)) return false;
-      this.cache.set(recordId(key), { commentId, json });
-      this.remember(recordId(key), { commentId, json }, number);
+      const written = await this.write(key.repo, entry.commentId, number, body, cwd);
+      if (!written || !Number.isFinite(written.commentId)) return false;
+      // Keep the write's own ETag: a restart then revalidates this comment with a free 304, not a 200 that re-learns it.
+      const next: Entry = written.etag ? { commentId: written.commentId, json, etag: written.etag } : { commentId: written.commentId, json };
+      this.cache.set(recordId(key), next);
+      this.remember(recordId(key), next, number);
       return true;
     } catch (err) {
       // A swallowed reason hid a renamed repo for six hours (2026-11-18): every hand-off failed as "could not be saved".
@@ -269,10 +269,16 @@ export class GitHubRecordStore {
     }
   }
 
-  /** PATCH the record comment in place; returns its id. */
-  private async edit(repo: string, commentId: number, body: string, cwd: string): Promise<number> {
-    await this.io.run(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${body}`], cwd);
-    return commentId;
+  /** POST the record comment (no `commentId`) or PATCH it in place; returns its id and the ETag GitHub gave it. */
+  private async write(repo: string, commentId: number | null, number: number, body: string, cwd: string): Promise<{ commentId: number; etag?: string } | undefined> {
+    const args = commentId === null
+      ? ["api", "-i", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${body}`]
+      : ["api", "-i", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${body}`];
+    const r = parseInclude(String(await this.io.run(args, cwd)));
+    if (r.status < 200 || r.status >= 300) return undefined;
+    const id = commentId ?? Number((JSON.parse(r.body) as { id?: number }).id);
+    const etag = r.headers.get("etag");
+    return etag ? { commentId: id, etag } : { commentId: id };
   }
 
   /** The cached entry, else one read of the item's comments. Throws when GitHub cannot be read or the record is unreadable. */
