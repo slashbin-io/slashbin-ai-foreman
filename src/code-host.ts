@@ -676,6 +676,7 @@ export interface CodeHost {
 } | null;
   recentMergedReleasePrs(config: RepoConfig, sinceIso?: string, limit?: number): Promise<ReleasePrView[]>;
   removeBlockedLabel(config: RepoConfig, num: number): Promise<void>;
+  closedNotPlannedBefore(config: RepoConfig, num: number, beforeMs: number): Promise<boolean>;
   viewIssue(config: RepoConfig, num: number): Promise<IssueView | null>;
   viewReleasePr(config: RepoConfig, pr: number): Promise<ReleasePrView>;
 

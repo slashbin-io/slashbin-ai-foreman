@@ -270,6 +270,61 @@ async function tagRelease(repoConfig: RepoConfig, rel: ProdRelease, logger: Logg
   }
 }
 
+/** Releases whose not_planned shed already ran this pass (the shed is one read per issue: never twice for the same record). */
+const shedChecked = new WeakSet<ProdRelease>();
+/** The issues the shed took out of a record, so the verdict settled for it can lose their rows. */
+const shedIssues = new WeakMap<ProdRelease, number[]>();
+
+/**
+ * The release without the issues closed `not_planned` at or before it ACTUALLY merged (GitHub's `mergedAt` for the release PR,
+ * read live: the record's own `mergedAt` is when the Foreman saw the merge, possibly hours late). A release PR listed an issue
+ * reverted and closed before the merge; its own failing acceptance rows held the release for work nobody shipped.
+ * Such an issue is never held, reopened, commented on or verified: it leaves the record. Null when nothing is left
+ * (the release is dropped). An unreadable merge time or history keeps the issue, so a failed read never drops a real one.
+ */
+async function shedNotPlanned(rt: ForemanRuntime, repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<ProdRelease | null> {
+  let mergedMs = NaN;
+  try {
+    mergedMs = Date.parse((await codeHost().viewReleasePr(repoConfig, rel.pr)).mergedAt ?? "");
+  } catch (err) {
+    logger.debug(`Release PR #${rel.pr}: could not read its merge time: ${errText(err)}`);
+  }
+  if (!Number.isFinite(mergedMs)) { shedChecked.add(rel); return rel; }
+  const shed: number[] = [];
+  for (const n of rel.issues) {
+    try {
+      if (await codeHost().closedNotPlannedBefore(repoConfig, n, mergedMs)) shed.push(n);
+    } catch (err) {
+      logger.debug(`Release PR #${rel.pr}: could not read #${n}'s close history: ${errText(err)}`);
+    }
+  }
+  if (shed.length === 0) { shedChecked.add(rel); return rel; }
+  logger.info(`Release PR #${rel.pr}: ${shed.map((n) => `#${n}`).join(", ")} closed as not planned before the merge; not part of this release`);
+  const rest = rel.issues.filter((n) => !shed.includes(n));
+  if (rest.length === 0) {
+    await dropRelease(rt, repoConfig, rel.pr, logger);
+    return null;
+  }
+  const next = { ...rel, issues: rest };
+  shedChecked.add(next);
+  shedIssues.set(next, shed);
+  return (await putRelease(rt, repoConfig, next, logger)) ? next : null;
+}
+
+/**
+ * The verdict without the shed issues' acceptance rows. When the shed issues held the only FAIL rows, every row left passes
+ * and the release passes on the rest, instead of holding all of it for an issue it no longer tracks.
+ */
+function withoutShedRows(v: Verdict, shed: readonly number[]): Verdict {
+  if (v.kind !== "hold" || !v.rows || shed.length === 0) return v;
+  const rows = v.rows.filter((r) => !shed.includes(r.issue));
+  if (rows.length === v.rows.length) return v;
+  if (rows.length > 0 && rows.every((r) => r.state === "PASS") && ACCEPTANCE_HOLD.test(v.hold)) {
+    return { kind: "pass", ...(v.evidence ? { evidence: v.evidence } : {}) };
+  }
+  return { ...v, ...(rows.length > 0 ? { rows } : { rows: undefined }) };
+}
+
 /** The release's issues a write may touch: not blocked by a person (an SRE sweep hold was already taken over). */
 async function writable(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<number[]> {
   const blocked = new Set(
@@ -812,6 +867,7 @@ async function adoptMergedReleases(rt: ForemanRuntime, repoConfig: RepoConfig, r
         if (v?.state === "CLOSED" && (verified[n] || noop[n])) continue;
         // A net-zero issue whose merge is not on production was closed with its own outcome: no release carries it.
         if (noop[n]) continue;
+        if (v?.state === "CLOSED" && pr.mergedAt && await codeHost().closedNotPlannedBefore(repoConfig, n, Date.parse(pr.mergedAt))) continue;
         if (!v?.labels.includes(repoConfig.triggerLabel)) continue;
         issues.push(n);
         views.push({ number: n, title: "", labels: v.labels.map((name) => ({ name })) });
@@ -1280,7 +1336,17 @@ async function deferToFollowUp(
 }
 
 /** Act on a verdict for a release that has merged (first verification, or a held re-verify). */
-async function settle(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, rel: ProdRelease, v: Verdict, logger: Logger): Promise<void> {
+async function settle(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, relIn: ProdRelease, vIn: Verdict, logger: Logger): Promise<void> {
+  let rel = relIn;
+  let v = vIn;
+  // Every path that reaches issue effects (the immediate settlement after a deploy, merged processing, held retries) passes
+  // here: an issue cancelled before the merge leaves the release, and its rows the verdict, before any comment, reopen or label.
+  if (!shedChecked.has(rel)) {
+    const kept = await shedNotPlanned(rt, repoConfig, rel, logger);
+    if (!kept) return;
+    rel = kept;
+  }
+  v = withoutShedRows(v, shedIssues.get(rel) ?? []);
   const key = `${repoConfig.githubRepo}#${rel.pr}`;
   // The gate: nothing settles (pass, hold, wait, defer, prodReverified) while an unrelated-error report for this PR is unsaved.
   await rt.handoffs.settleHandoffs(repoConfig, handoffSubject(repoConfig.githubRepo, rel.pr));
@@ -1881,7 +1947,9 @@ export async function tryRelease(
     }
   }
 
-  const merged = current.find((r) => r.phase === "merged" && ready(r) && due(r.retryAt));
+  const mergedPick = current.find((r) => r.phase === "merged" && ready(r) && due(r.retryAt));
+  const merged = mergedPick ? await shedNotPlanned(rt, repoConfig, mergedPick, rlog) : undefined;
+  if (mergedPick && !merged) return true;
   if (merged) {
     if (!merged.mergeSha) {
       try {
@@ -1903,12 +1971,16 @@ export async function tryRelease(
     if (state === "unclocked") {
       await putRelease(rt, repoConfig, { ...r, originatedAt: iso(now()).replace(/\.\d+Z$/, "Z") }, rlog);
     } else if (state === "expired") {
-      await expireHold(rt, repoConfig, config, r, rlog);
+      // Shed first: expiry files follow-ups and comments on every listed issue.
+      const kept = await shedNotPlanned(rt, repoConfig, r, rlog);
+      if (kept) await expireHold(rt, repoConfig, config, kept, rlog);
       return true;
     }
   }
 
-  const held = current.find((r) => r.phase === "held" && ready(r) && due(r.retryAt));
+  const heldPick = current.find((r) => r.phase === "held" && ready(r) && due(r.retryAt));
+  const held = heldPick ? await shedNotPlanned(rt, repoConfig, heldPick, rlog) : undefined;
+  if (heldPick && !held) return true;
   if (held) {
     const path = transcript(repoConfig, `verify-pr${held.pr}`, cycleNumber);
     // A release held by its soak is cleared by a fresh soak, never by a production pass: the soak is what

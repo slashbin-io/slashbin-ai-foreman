@@ -112,7 +112,7 @@ if (a[0] === "api") {
   const method = flag("--method") || "GET";
   let m;
   if ((m = /issues\\/(\\d+)\\/events/.exec(path)) && (flag("--jq") || "").includes("reopened")) { if (st.eventsFail) { process.stderr.write("GraphQL: could not resolve"); process.exit(1); } out(((st.reopened || {})[m[1]] || []).map((t) => JSON.stringify(t)).join("\\n")); }
-  if ((m = /issues\\/(\\d+)\\/events/.exec(path))) out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n"));
+  if ((m = /issues\\/(\\d+)\\/events/.exec(path))) { if (st.historyFail) { process.stderr.write("HTTP 502"); process.exit(1); } out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n")); }
   if ((m = /issues\\/(\\d+)\\/dependencies\\/blocking/.exec(path))) out(JSON.stringify((st.blocking || {})[m[1]] || []));
   if (method === "POST" && /\\/statuses\\//.test(path)) { (st.statuses = st.statuses || []).push({ sha: path.split("/").pop(), ...fields() }); save(); out(""); }
   if (method === "POST" && (m = /issues\\/(\\d+)\\/comments$/.exec(path))) { comment(m[1], fields().body); save(); out(""); }
@@ -190,6 +190,13 @@ writeFileSync(join(sreDir, "bin", "sre.mjs"), agentScript("sre"));
 // The EM's follow-up booking (scripts/routines/deferred-verify.mjs in emRepoPath, which is tmp): logs the call and
 // answers from CTL.schedule (default: booked).
 mkdirSync(join(tmp, "scripts", "routines"), { recursive: true });
+// The EM's follow-up filing (verify-disposition.mjs): logs the payload and files a follow-up.
+writeFileSync(join(tmp, "scripts", "routines", "verify-disposition.mjs"), `import fs from "node:fs";
+const args = process.argv.slice(2);
+const payload = JSON.parse(args[args.indexOf("--json") + 1]);
+fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify(["em-disposition", payload.card]) + "\\n");
+process.stdout.write("follow-up filed o/r#9" + payload.card + " https://example.test/followup-" + payload.card + "\\n");
+`);
 writeFileSync(join(tmp, "scripts", "routines", "deferred-verify.mjs"), `import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify(["em", ...args]) + "\\n");
@@ -2865,4 +2872,134 @@ test("the other stops are never retried", async () => {
     assert.equal(await run(2), false);
     assert.equal(agentCalls().length, 2);
   }
+});
+
+// --- An issue closed not_planned before the release merged is no part of it (a reverted issue a release still listed) ---
+
+const AGO = (min) => new Date(Date.now() - min * 60_000).toISOString();
+/** An issue event as GET /repos/{o}/{r}/issues/{n}/events returns it (the fake prints one compact JSON per line, like gh --jq .[]). */
+let eventId = 4_000_000_000;
+const rawEvent = (event, created_at, state_reason) => ({
+  id: ++eventId, event, created_at, state_reason, actor: { login: "octocat", id: 1, type: "User" }, commit_id: null, url: `https://api.github.com/repos/${REPO}/issues/events/${eventId}`,
+});
+
+test("not_planned before the merge: acceptance-failed only on its rows; it is never reopened, held or commented on, and the release passes on the others", async () => {
+  // #5 was closed as not planned 40 min ago and reopened by the Foreman since (a reopen clears state_reason);
+  // the release merged 30 min ago. #6 passes.
+  world({
+    issues: [issue(5, "prod verification held"), issue(6, "release pending")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 30)],
+    compareFiles: 0, prodHead: MERGE,
+  }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+  patchGh((st) => {
+    st.events = { 5: [
+      rawEvent("closed", AGO(40), "not_planned"),
+      rawEvent("reopened", AGO(10), "reopened"),
+    ] };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
+  await run();
+  assertClosedVerified(6);
+  const five = gh().issues[5];
+  assert.deepEqual(five.labels, ["approved", "prod verification held"], "#5's labels were not touched");
+  assert.equal(five.state, "OPEN");
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"), "#5 was not reopened");
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5), "#5 left the release record");
+});
+
+test("not_planned after the merge, or closed completed before it, stays in the release", async () => {
+  world({
+    issues: [issue(5, "release pending"), issue(6, "release pending")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 30)],
+    compareFiles: 0, prodHead: MERGE,
+  }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+  patchGh((st) => {
+    st.events = {
+      5: [rawEvent("closed", AGO(10), "not_planned")],
+      6: [rawEvent("closed", AGO(40), "completed")],
+    };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
+  await run();
+  assertHeld(5, "acceptance-failed");
+  assertClosedVerified(6);
+});
+
+test("hold expiry sheds first: a not_planned-before-merge issue gets no follow-up and no comment; the others expire", async () => {
+  // #5 closed not planned before the merge (reopened since); #6 is an ordinary held card. The hold is 3 h old, the maximum 1 h.
+  world({
+    issues: [issue(5, "prod verification held"), issue(6, "prod verification held")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 600)],
+    compareFiles: 0, prodHead: MERGE,
+  });
+  patchGh((st) => {
+    st.events = { 5: [rawEvent("closed", AGO(700), "not_planned"), rawEvent("reopened", AGO(120), "reopened")], 6: [] };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "held", mergeSha: MERGE, mergedAt: AGO(600), hold: "healthcheck-red", attempts: 3, since: AGO(180), originatedAt: AGO(180).replace(/\.\d+Z$/, "Z"), retryAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const expiring = { ...config, backoff: { ...config.backoff, holdMaxAgeMs: 3_600_000 } };
+  assert.equal(await tryRelease(rt, repo, expiring, logger, 1), true);
+  const filed = agentCalls().filter((c) => c[0] === "em-disposition").map((c) => c[1]);
+  assert.deepEqual(filed, [6], "a follow-up only for #6");
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.equal(gh().issues[5].state, "OPEN");
+  assert.deepEqual(gh().issues[5].labels, ["approved", "prod verification held"], "#5's labels were not touched");
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5), "#5 left the release record");
+});
+
+// --- The shed compares against the release PR's ACTUAL merge, on every path (TL review of #482) ---
+
+// The release merged 60 min ago; the record was first written 5 min ago (the Foreman saw the merge late).
+const MERGED_AGO = 60;
+const SHED_CASES = [
+  ["not_planned before the merge, still closed", [["closed", 90, "not_planned"]], true],
+  ["not_planned exactly at the merge", [["closed", MERGED_AGO, "not_planned"]], true],
+  ["cancelled before the merge, reopened before it", [["closed", 120, "not_planned"], ["reopened", 90, "reopened"]], false],
+  ["cancelled before the merge, reopened after it", [["closed", 90, "not_planned"], ["reopened", 50, "reopened"]], true],
+  ["cancelled before the merge, reopened between the merge and the observation", [["closed", 90, "not_planned"], ["reopened", 20, "reopened"]], true],
+  ["cancelled after the merge, before the deployment completed", [["closed", 55, "not_planned"]], false],
+  ["completed before the merge", [["closed", 90, "completed"]], false],
+  ["empty history", [], false],
+  ["unreadable history", "fail", false],
+];
+for (const [name, events, excluded] of SHED_CASES) {
+  test(`shed table: ${name} -> ${excluded ? "excluded" : "tracked"}`, async () => {
+    // One instant for the merge: an event "exactly at the merge" must carry the PR's own mergedAt, not a second Date.now().
+    const mergedIso = AGO(MERGED_AGO);
+    const at = (ago) => (ago === MERGED_AGO ? mergedIso : AGO(ago));
+    world({
+      issues: [issue(5, "prod verification held"), issue(6, "release pending")],
+      prs: [releasePr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", { state: "MERGED", mergeCommit: { oid: MERGE }, mergedAt: mergedIso })],
+      compareFiles: 0, prodHead: MERGE,
+    }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+    patchGh((st) => {
+      if (events === "fail") st.historyFail = true;
+      else st.events = { 5: events.map(([e, ago, why]) => rawEvent(e, at(ago), why)) };
+    });
+    await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(5), attempts: 0, since: AGO(5) });
+    await run();
+    assertClosedVerified(6);
+    if (excluded) {
+      assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+      assert.deepEqual(gh().issues[5].labels, ["approved", "prod verification held"], "#5's labels were not touched");
+      assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"));
+      assert.ok(!(await prodReleases())[100]?.issues.includes(5));
+    } else {
+      assertHeld(5, "acceptance-failed");
+    }
+  });
+}
+
+test("immediate settlement: #5 cancelled before the merge and the only failing row; no write on #5, #6 passes", async () => {
+  world(pending(), {
+    approve: { exit: 0 },
+    deploy: { exit: 0, merge: MERGE, out: `FOREMAN_RESULT_V1 ${JSON.stringify({ schema: 1, role: "deployer", outcome: "merged", pr: 100, merged: true, merge_sha: MERGE, verify: "hold", hold: "acceptance-failed", hold_class: "person", issue_acceptance: ROWS([5, "FAIL"], [6, "PASS"]) })}` },
+  });
+  patchGh((st) => { st.events = { 5: [rawEvent("closed", AGO(5), "not_planned")] }; });
+  await run();
+  assertClosedVerified(6);
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.deepEqual(gh().issues[5].labels, ["approved", "release pending"], "#5's labels were not touched");
+  assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"));
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5));
 });

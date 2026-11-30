@@ -175,6 +175,7 @@ export function githubCodeHost(
     readPvResult: release.readPvResult,
     recentMergedReleasePrs: release.recentMergedReleasePrs,
     removeBlockedLabel: release.removeBlockedLabel,
+    closedNotPlannedBefore: release.closedNotPlannedBefore,
     viewIssue: release.viewIssue,
     viewReleasePr: release.viewReleasePr,
     issueTitles: reports.issueTitles,
