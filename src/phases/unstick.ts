@@ -140,7 +140,8 @@ export async function blockedHeldQuestions(
     const e = entries.get(c);
     if (e && e.status === "held" && e.reason === c.reason && c.issue > 0) {
       const where = homeOf.get(c) ?? repoConfig;
-      heldIssues.set(where, [...(heldIssues.get(where) ?? []), c.issue]);
+      const list = heldIssues.get(where);
+      if (list) list.push(c.issue); else heldIssues.set(where, [c.issue]);
     }
   }
   const stillBlocked = new Map<RepoConfig, Set<number>>();
