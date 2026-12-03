@@ -90,6 +90,7 @@ export function githubCodeHost(
     tryMergeSyncPR: branch.tryMergeSyncPR,
     sweepOpenPrStates: branch.sweepOpenPrStates,
     forgetOpenPrs: cache.forgetOpenPrs,
+    dropIssueSnapshot: cache.dropIssueSnapshot,
     formatGhError: cache.formatGhError,
     getOpenIssues: cache.getOpenIssues,
     hasLabel: cache.hasLabel,

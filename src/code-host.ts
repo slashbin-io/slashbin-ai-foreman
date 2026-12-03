@@ -476,6 +476,8 @@ export interface CodeHost {
 
   // Open issues and PRs, labels, errors.
   forgetOpenPrs(repo: string): void;
+  /** Drop the cached open-issue snapshot, so the next `getOpenIssues` reads GitHub: for labels a foreign process just wrote. */
+  dropIssueSnapshot(repo: string): void;
   formatGhError(err: unknown): GhFailure;
   getOpenIssues(repo: string, cwd: string, logger: Logger): Promise<IssueSnapshot[]>;
   hasLabel(issue: IssueSnapshot, name: string): boolean;

@@ -175,6 +175,9 @@ const STALL_MARK = "<!-- foreman:promotion-stall -->";
  */
 async function noteStall(rt: ForemanRuntime, repoConfig: RepoConfig, files: number, ahead: number, logger: Logger, held: number[] = []): Promise<void> {
   const { prApproved, prMerged, readyForProd } = repoConfig.lifecycleLabels;
+  // Live read: this decides whether to file a handoff, and the labels that name the work (`pr merged`) may have been
+  // written by another process moments ago, invisible to the cached snapshot (slashbin_kits#6, 2026-12-02).
+  codeHost().dropIssueSnapshot(repoConfig.githubRepo);
   let open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
   // An open issue that is not the handoff, at `pr merged` (awaiting dev verification) or `pr approved`, names the work:
   // no handoff is filed, and a stale one closes (2026-11-28).
