@@ -18,10 +18,17 @@
 // so the daemon hands the live block over at start and on every reload.
 import { z } from "zod";
 
-/** Claude's refusals: a final stream-json result carrying HTTP 429, or the "You've hit your … limit" banner, also behind a wrapper's prefix ("em unstick failed: session ERROR: You've hit …"). */
+/** Claude's refusals: HTTP 429, the "You've hit your … limit" banner, or a policy block (stop_reason "refusal", the CLI's "safeguards flagged" notice), also behind a wrapper's prefix ("em unstick failed: session ERROR: You've hit …"). */
 export const CLAUDE_REFUSAL_PATTERNS: readonly string[] = Object.freeze([
   String.raw`"api_error_status"\s*:\s*429\b`,
   String.raw`\bYou(?:'|’)ve hit your\b[^\n]*\blimit`,
+  // Policy blocks: not failures, and retrying the same request only draws another block.
+  // https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals
+  // https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
+  String.raw`"stop_reason"\s*:\s*"refusal"`,
+  String.raw`"stop_details"\s*:\s*\{\s*"type"\s*:\s*"refusal"`,
+  // The CLI's own rendering of a refusal (string read from the installed 2.1.335 binary, not from a docs page).
+  String.raw`(?:'|’)s safeguards flagged this message\.`,
 ]);
 
 /** Claude's stated reset: `resets 12:10pm (America/Chicago)`. Named groups hour, minute, ampm, zone. */
