@@ -47,7 +47,16 @@ export async function tryCustomStage(
   const key = `${repoConfig.name}\0${stage.id}`;
   const prior = rt.memory.customStageVerdicts.get(key);
   if (prior && prior.headSha === pr.headSha) {
-    return { outcome: prior.outcome, reason: prior.reason, ran: false };
+    // A policy block holds this card: no session until its blocked label is lifted (a person or the EM decides).
+    if (prior.policyHeld && prior.policyHeld.length > 0) {
+      let stillHeld = true;
+      try { stillHeld = (await codeHost().blockedAmong(repoConfig, prior.policyHeld, stageLogger)).length > 0; } catch { /* unreadable: stays held */ }
+      if (stillHeld) return { outcome: prior.outcome, reason: prior.reason, ran: false };
+      rt.memory.customStageVerdicts.delete(key);
+      stageLogger.info(`Stage "${stage.id}": the policy-block hold on PR #${pr.number} was lifted, running it again`);
+    } else {
+      return { outcome: prior.outcome, reason: prior.reason, ran: false };
+    }
   }
 
   if (!tryAcquire(runnerName())) return { outcome: "blocked", reason: "upstream back-off", ran: false };
@@ -60,7 +69,13 @@ export async function tryCustomStage(
       stageLogger, runAbort.signal,
     ).catch(reportLaunchThrew);
     reportRefusal(runnerName(), result.upstreamLimit);
-    if (result.upstreamLimit) await holdPolicyBlocked(repoConfig, pr.issueNumbers, result.upstreamLimit, stageLogger);
+    if (result.upstreamLimit?.kind === "policy_block") {
+      const policyHeld = await holdPolicyBlocked(repoConfig, pr.issueNumbers, result.upstreamLimit, stageLogger);
+      const reason = `policy block: ${result.upstreamLimit.reason}`;
+      // Remembered for this head: later passes launch nothing and report nothing until the label is lifted.
+      rt.memory.customStageVerdicts.set(key, { headSha: pr.headSha, outcome: "blocked", reason, policyHeld });
+      return { outcome: "blocked", reason, ran: false };
+    }
     if (result.upstreamLimit) return { outcome: "blocked", reason: result.upstreamLimit.reason, ran: false };
 
     const outcome = result.verdict === "pass" ? "ok" : result.verdict;

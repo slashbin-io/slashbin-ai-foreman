@@ -1035,7 +1035,7 @@ export async function tryBatchImplementation(
       // goes to Blocked: the work has stopped, and the board says why.
       if (result.upstreamLimit || isUpstreamBlocked("github")) {
         const why = stoppedReason("Implementation", result, isUpstreamBlocked("github"));
-        await holdPolicyBlocked(repoConfig, actionableIssues, result.upstreamLimit, repoLogger);
+        await holdPolicyBlocked(repoConfig, worked && worked.length > 0 ? worked : actionableIssues, result.upstreamLimit, repoLogger);
         for (const n of actionableIssues) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, repoLogger);
         return null;
       }

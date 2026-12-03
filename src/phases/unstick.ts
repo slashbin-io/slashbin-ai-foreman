@@ -96,6 +96,10 @@ export function applyOutcome(cur: UnstickEntry, o: UnstickOutcome, nowMs: number
     // A refusal is not an answer: the prior status's recall count is kept, the attempt is not spent.
     return { ...rest, attempts: cur.attempts, ...(handedOff !== undefined ? { recalls: handedOff } : {}), status: "refused", refusals, waitUntil: new Date(until).toISOString(), lastCallAt: at, detail: o.detail.slice(0, 500) };
   }
+  // A policy block is not an answer and not a failure: nothing is spent, and it waits (`nextStep`) until the reason changes.
+  if (o.kind === "held") {
+    return { ...rest, attempts: cur.attempts, ...(handedOff !== undefined ? { recalls: handedOff } : {}), status: "held", lastCallAt: at, detail: o.detail.slice(0, 500) };
+  }
   const { refusals: _r, ...clean } = rest;
   // A recall the EM declines as already answered: the handoff stands and the watch goes on (a decline is final
   // only for a question never handed off). `recalls` is set exactly while a handoff is being watched.
@@ -590,6 +594,20 @@ export async function tryUnstick(
         // The first burst just ran out: the one give-up notice. A re-arm call after it never says so again.
         if (outcome.kind === "failed" && table[key]!.attempts === UNSTICK_MAX_ATTEMPTS && !table[key]!.gaveUpAt) spent = table[key];
       });
+      // A policy block: the card is labelled and told why, once; the question is not asked again until its reason changes.
+      if (outcome.kind === "held") {
+        if (c.issue > 0) {
+          try { await codeHost().holdBlocker(where, c.issue); } catch (err) { log.warn(`#${c.issue}: could not label it ${where.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
+          try {
+            await (deps.comment ?? codeHost().commentOnIssue)(where, c.issue, [
+              "**Foreman: stopped: Claude policy block**", "",
+              `The EM's run on this hold (\`${c.kind}\`) was blocked by Claude's safety layer: ${outcome.detail}`, "",
+              "It was not retried and no attempt was spent. The EM or a person decides whether to rephrase, split or drop it; the question is asked again only when its reason changes. Other cards and repos keep running.",
+            ].join("\n"));
+          } catch (err) { log.warn(`Could not post the policy-block comment on #${c.issue}: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
+        }
+        continue;
+      }
       // The runner is out of tokens or rate-limited: reportRunResult paused it, so the calls left wait for the reset.
       if (refused) {
         log.warn(`EM unstick refused by its runner — no attempt spent; EM calls paused until the limit lifts`);

@@ -22,13 +22,15 @@ import { runnerName } from "../refusal.js";
  * or the EM lifts it. Other cards, repos and seats keep running. A failed label write is logged, never thrown: the
  * card still shows the note and the shared burst counter still counts it.
  */
-export async function holdPolicyBlocked(repoConfig: RepoConfig, issueNumbers: ReadonlyArray<number>, limit: UpstreamLimit | undefined, logger: Logger): Promise<void> {
-  if (limit?.kind !== "policy_block") return;
+export async function holdPolicyBlocked(repoConfig: RepoConfig, issueNumbers: ReadonlyArray<number>, limit: UpstreamLimit | undefined, logger: Logger): Promise<number[]> {
+  const held: number[] = [];
+  if (limit?.kind !== "policy_block") return held;
   for (const n of issueNumbers) {
-    try { await codeHost().holdBlocker(repoConfig, n); } catch (err) {
+    try { await codeHost().holdBlocker(repoConfig, n); held.push(n); } catch (err) {
       logger.warn(`#${n}: could not label it ${repoConfig.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  return held;
 }
 
 /**

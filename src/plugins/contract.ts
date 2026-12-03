@@ -268,6 +268,12 @@ export type UnstickOutcome =
   /** It escalated to a person; no retry until the reason changes. */
   | { kind: "escalated"; detail: string }
   | { kind: "declined"; detail: string }
+  /**
+   * Claude's safety layer blocked the request (a policy block, src/refusal.ts). Spends no attempt and changes no recall
+   * count; the same question is not asked again until its reason changes or a person removes its entry. The card is
+   * labelled blocked and told why.
+   */
+  | { kind: "held"; detail: string }
   /** Anything else (error, timeout, not configured): retried up to the attempt cap. */
   | { kind: "failed"; detail: string }
   /**
