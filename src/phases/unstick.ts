@@ -463,7 +463,9 @@ export async function tryUnstick(
       const { prApproved, readyForProd } = repoConfig.lifecycleLabels;
       for (const i of issues) {
         if (codeHost().hasLabel(i, prApproved) && !codeHost().hasLabel(i, readyForProd)) {
-          const names = i.labels.map((l) => l.name);
+          // Our own policy hold adds `blocked`; that label is not a new question while the entry is held on it.
+          const heldOnIt = loaded.records.get(i.number)?.unstick?.[unstickKey(i.number, "release-gate")]?.status === "held";
+          const names = i.labels.map((l) => l.name).filter((n) => !(heldOnIt && n === repoConfig.github.blockedLabel));
           // The EM answers where a grant can live (`grantState`); the Foreman only carries its answer in the reason.
           // One call per issue, in turn. No answer keeps the last reason, so a flaky read is not a new question.
           const grantState = unsticker.grantState ? await unsticker.grantState(repoConfig, config, i.number, log) : null;
@@ -552,7 +554,17 @@ export async function tryUnstick(
     for (const c of [...candidates, ...epicCandidates]) {
       const key = unstickKey(c.issue, c.kind, c.tag);
       const where = homeOf.get(c) ?? repoConfig;
-      const entry = await entryOf(rt, where, c.issue, key);
+      let entry = await entryOf(rt, where, c.issue, key);
+      // A policy hold ends when its blocked label is lifted: the unchanged question is asked again, nothing spent or lost.
+      if (entry && entry.status === "held" && entry.reason === c.reason && c.issue > 0) {
+        let stillHeld = true;
+        try { stillHeld = (await codeHost().blockedAmong(where, [c.issue], log)).length > 0; } catch { /* unreadable: stays held */ }
+        if (!stillHeld) {
+          await mutate(rt, where, c.issue, (table) => { const cur = table[key]; if (cur && cur.status === "held" && cur.reason === c.reason) table[key] = { ...cur, status: "pending" }; });
+          entry = { ...entry, status: "pending" };
+          log.info(`#${c.issue}: the policy-block hold on the ${c.kind} question was lifted, asking again`);
+        }
+      }
       if (entry) plan.push({ c, key, where, entry, step: nextStep(entry, c, Date.now(), policy) });
     }
     // A call that fails for the last time also gives up; indexing it ahead leaves at worst an entry with no stall,
@@ -602,7 +614,7 @@ export async function tryUnstick(
             await (deps.comment ?? codeHost().commentOnIssue)(where, c.issue, [
               "**Foreman: stopped: Claude policy block**", "",
               `The EM's run on this hold (\`${c.kind}\`) was blocked by Claude's safety layer: ${outcome.detail}`, "",
-              "It was not retried and no attempt was spent. The EM or a person decides whether to rephrase, split or drop it; the question is asked again only when its reason changes. Other cards and repos keep running.",
+              "It was not retried and no attempt was spent. The EM or a person decides whether to rephrase, split or drop it, then removes the `blocked` label: the unchanged question is asked again once it is gone (or sooner, if its reason changes). Other cards and repos keep running.",
             ].join("\n"));
           } catch (err) { log.warn(`Could not post the policy-block comment on #${c.issue}: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
         }

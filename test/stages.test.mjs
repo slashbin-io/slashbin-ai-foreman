@@ -108,8 +108,11 @@ function arrange({ featurePrs = [], openPrs = [], claudeOut = "", alerts = [], a
 const lines = (f) => readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const claudeRuns = () => lines(F.claudeLog);
 const ghCalls = () => lines(F.ghLog);
-/** The promote stage's first act is listing the ready-for-prod issues. */
-const promoteRan = () => ghCalls().some((a) => a[0] === "issue" && a[1] === "list");
+/**
+ * The promote stage's first act is listing the open issues. A custom stage reads the same list once before it launches
+ * a session (it must not launch on a card already held blocked), so each launch accounts for one read.
+ */
+const promoteRan = () => ghCalls().filter((a) => a[0] === "issue" && a[1] === "list").length > claudeRuns().length;
 
 // foreman#208: a fixture PR in `featurePrs` is the legacy shared-branch Foreman PR (head `features`, still owned) into the base `develop`.
 const SHA = "a".repeat(40);

@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { loadConfig } from "../dist/config.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 import { tryCustomStage } from "../dist/phases/custom.js";
+import { registerWorkSource } from "../dist/work-source.js";
 import { setCodeHost } from "../dist/plugins/registry.js";
 import { isUpstreamBlocked, resetPolicyBlocks, clearUpstreamHold } from "../dist/upstream-backoff.js";
 import { applyOutcome } from "../dist/phases/unstick.js";
@@ -51,12 +52,16 @@ for (const [name, stream, text] of CASES) {
     clearUpstreamHold("Claude");
     const f = fixture(stream, text);
     const held = new Set();
+    const comments = [];
     const pr = { number: 7, headSha: "a".repeat(40), headBranch: "feat", issueNumbers: [7] };
     setCodeHost({
       findOpenFeaturePR: async () => pr,
       holdBlocker: async (_c, n) => { held.add(n); },
       blockedAmong: async (_c, ns) => ns.filter((n) => held.has(n)),
+      commentOnIssue: async (_c, n, body) => { comments.push([n, body]); },
     });
+    const recorded = [];
+    registerWorkSource({ record: async (e) => { recorded.push(e); return true; }, loadRecord: async () => null, saveRecord: async () => {} });
     const saved = { ...process.env };
     const cwd = process.cwd();
     Object.assign(process.env, { PATH: `${f.bin}:${saved.PATH}`, HOME: f.home, FOREMAN_GITHUB_TOKEN: "dummy" });
@@ -73,6 +78,14 @@ for (const [name, stream, text] of CASES) {
       assert.equal(first.outcome, "blocked");
       assert.deepEqual([...held], [7], "the card is labelled blocked");
       assert.equal(launched(), 1);
+      assert.equal(comments.length, 1, "the card gets one visible stop note");
+      assert.match(comments[0][1], /stopped: Claude policy block/);
+      assert.ok(recorded.some((e) => e.kind === "blocked" && e.item.issueNumber === 7 && /policy block/.test(e.reason)), "the block is reported as an event");
+      const events = [];
+      const fresh = new ForemanRuntime(); // a restart: no verdict in memory, the label still stands
+      fresh.trust.configure({ enabled: false });
+      assert.equal((await tryCustomStage(fresh, f.repo, stage, logger, events)).outcome, "blocked");
+      assert.equal(launched(), 1, "a fresh runtime reads the label and launches nothing");
       for (let i = 0; i < 3; i++) assert.equal((await pass()).outcome, "blocked", "held passes stay blocked");
       assert.equal(launched(), 1, "no session is launched while the label stands, and so no further refusal is reported");
       assert.equal(isUpstreamBlocked("Claude"), false, "held passes feed no burst: another repo keeps running");
@@ -86,6 +99,7 @@ for (const [name, stream, text] of CASES) {
       for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
       Object.assign(process.env, saved);
       setCodeHost(null);
+      registerWorkSource(null);
       resetPolicyBlocks();
     }
   });

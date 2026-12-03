@@ -59,6 +59,14 @@ export async function tryCustomStage(
     }
   }
 
+  // No verdict in memory (a fresh runtime, a restart) is not "nothing held": a card already labelled blocked is not launched on.
+  if (!prior && pr.issueNumbers.length > 0) {
+    try {
+      const heldNow = await codeHost().blockedAmong(repoConfig, pr.issueNumbers, stageLogger);
+      if (heldNow.length > 0) return { outcome: "blocked", reason: `held: ${heldNow.map((n) => `#${n}`).join(", ")} labelled ${repoConfig.github.blockedLabel}`, ran: false };
+    } catch { /* unreadable: the stage runs as it did */ }
+  }
+
   if (!tryAcquire(runnerName())) return { outcome: "blocked", reason: "upstream back-off", ran: false };
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoConfig.name);
@@ -74,6 +82,21 @@ export async function tryCustomStage(
       const reason = `policy block: ${result.upstreamLimit.reason}`;
       // Remembered for this head: later passes launch nothing and report nothing until the label is lifted.
       rt.memory.customStageVerdicts.set(key, { headSha: pr.headSha, outcome: "blocked", reason, policyHeld });
+      // The card says why, who decides and what releases it; the hold is reported like any stage block.
+      const why = `stage "${stage.id}" stopped: ${runnerName()} policy block (${result.upstreamLimit.reason}) on PR #${pr.number}`;
+      const where = `${repoConfig.githubRepo} PR #${pr.number}`;
+      stageLogger.warn(`Stage "${stage.id}" ${why} — held until the ${repoConfig.github.blockedLabel} label is lifted`);
+      events.push({ message: `⛔ Stage "${stage.id}" stopped on ${where}: ${runnerName()} policy block. Not retried; held until the \`${repoConfig.github.blockedLabel}\` label is lifted.`, level: "warn" });
+      for (const n of policyHeld) {
+        try {
+          await codeHost().commentOnIssue(repoConfig, n, [
+            "**Foreman: stopped: Claude policy block**", "",
+            `The \`${stage.id}\` stage on PR #${pr.number} was blocked by Claude's safety layer: ${result.upstreamLimit.reason}`, "",
+            `It was not retried. The EM or a person decides whether to rephrase, split or drop it, then removes the \`${repoConfig.github.blockedLabel}\` label: the stage runs again once it is gone. Other cards and repos keep running.`,
+          ].join("\n"));
+        } catch (err) { stageLogger.warn(`Could not post the policy-block comment on #${n}: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
+        await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, stageLogger);
+      }
       return { outcome: "blocked", reason, ran: false };
     }
     if (result.upstreamLimit) return { outcome: "blocked", reason: result.upstreamLimit.reason, ran: false };
