@@ -357,6 +357,32 @@ export function reportRunResult(u: Upstream, limited: boolean, reason?: string, 
   else clear(u);
 }
 
+/** Epoch ms of each recent policy block, per runner, across cards: the burst counter. */
+const policyBlocks = new Map<Upstream, number[]>();
+
+/** Test hook: forget every counted policy block. */
+export function resetPolicyBlocks(): void { policyBlocks.clear(); }
+
+/**
+ * Report a finished launch on runner `u` with what `detectRefusal` found (or nothing). An account limit is
+ * `reportRunResult(limited)`. A policy block is NOT a runner limit: it never pauses the runner by itself (the caller
+ * holds the one card), but `backoff.policyBlock.threshold` of them within `windowMs` escalate to the shared back-off,
+ * because a burst of blocks is the pattern that got a customer's model rate-limited. Returns true when that burst tripped.
+ */
+export function reportRefusal(u: Upstream, refusal: { kind?: "policy_block"; reason: string; resetAtMs?: number } | undefined, now = Date.now()): boolean {
+  if (refusal?.kind !== "policy_block") {
+    reportRunResult(u, !!refusal, refusal?.reason, refusal?.resetAtMs);
+    return false;
+  }
+  const { windowMs, threshold } = backoffSettings().policyBlock;
+  const recent = [...(policyBlocks.get(u) ?? []).filter((t) => now - t < windowMs), now];
+  const tripped = recent.length >= threshold;
+  policyBlocks.set(u, tripped ? [] : recent);
+  if (tripped) reportRunResult(u, true, `${nameOf(u)} policy blocks: ${recent.length} within ${Math.round(windowMs / 60_000)} min`);
+  else reportRunResult(u, false);
+  return tripped;
+}
+
 /**
  * A hard hold on `u` until `atMs` (epoch ms): no admission whatever the half-open probe says. For a limit that is
  * keyed to an account rather than a runner window (the EM's GitHub account: its reset is known, a probe before it fails).

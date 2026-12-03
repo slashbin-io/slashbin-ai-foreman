@@ -5,9 +5,9 @@ import type { Logger } from "../logger.js";
 import { emit } from "../work-source.js";
 import { runCustomStage } from "./custom-workflow.js";
 import { type CustomStage, type StageResult } from "../stages.js";
-import { isUpstreamBlocked, tryAcquire, reportRunResult } from "../upstream-backoff.js";
+import { isUpstreamBlocked, tryAcquire, reportRefusal } from "../upstream-backoff.js";
 import { runnerName } from "../refusal.js";
-import { CycleEvent, activeRuns, itemOf } from "./common.js";
+import { CycleEvent, activeRuns, itemOf, holdPolicyBlocked } from "./common.js";
 import { reportLaunchThrew } from "./implement.js";
 import { codeHost } from "../plugins/registry.js";
 import type { CodeHost } from "../code-host.js";
@@ -19,7 +19,7 @@ import type { ForemanRuntime } from "../runtime.js";
  * with no session, so a pass with no open PR reaches the stages after it.
  *
  * Goes through the same gates as the other Claude phases: the upstream
- * back-off (`tryAcquire` / `reportRunResult`), the per-repo abort
+ * back-off (`tryAcquire` / `reportRefusal`), the per-repo abort
  * controller, and the shutdown check in the dispatch loop. A run the upstream
  * refused is `blocked` without a verdict (not remembered, retried next pass).
  */
@@ -59,7 +59,8 @@ export async function tryCustomStage(
       { prNumber: pr.number, issueNumbers: pr.issueNumbers, headSha: pr.headSha, headBranch: pr.headBranch },
       stageLogger, runAbort.signal,
     ).catch(reportLaunchThrew);
-    reportRunResult(runnerName(), !!result.upstreamLimit, result.upstreamLimit?.reason, result.upstreamLimit?.resetAtMs);
+    reportRefusal(runnerName(), result.upstreamLimit);
+    if (result.upstreamLimit) await holdPolicyBlocked(repoConfig, pr.issueNumbers, result.upstreamLimit, stageLogger);
     if (result.upstreamLimit) return { outcome: "blocked", reason: result.upstreamLimit.reason, ran: false };
 
     const outcome = result.verdict === "pass" ? "ok" : result.verdict;

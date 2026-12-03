@@ -7,11 +7,11 @@ import type { SessionEvent, SessionReport } from "../adapters.js";
 import { emit, advance, wantsSessionReports } from "../work-source.js";
 import { revisePRFeedback } from "./revise-workflow.js";
 import { latestQaFailLines, qaBeforeMergeApplies, qaRerunVoidsHead, trustedQaComments } from "../qa-report.js";
-import { isUpstreamBlocked, tryAcquire, reportRunResult } from "../upstream-backoff.js";
+import { isUpstreamBlocked, tryAcquire, reportRefusal } from "../upstream-backoff.js";
 import { runnerName } from "../refusal.js";
 import { type BlockKind } from "../unblock.js";
 import { MAX_CONSECUTIVE_NO_COMMIT, noCommitCount, isUnconfirmed, stalemateHead, rulingAnswersStalemate } from "../no-commit-streak.js";
-import { CycleEvent, REVIEW_ROUNDS_ALERT, activeRuns, itemOf, pausedByBlockedLabel, prReport, releaseIfResolved, stoppedReason } from "./common.js";
+import { CycleEvent, REVIEW_ROUNDS_ALERT, activeRuns, itemOf, pausedByBlockedLabel, prReport, releaseIfResolved, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { reportLaunchThrew } from "./implement.js";
 import { codeHost } from "../plugins/registry.js";
 import type { PendingRevisionInfo } from "../code-host.js";
@@ -212,7 +212,7 @@ export async function tryRevision(
       rt.trust, repoConfig, revLogger, runAbort.signal,
       pending.pr.number, pending.issueNumbers, qaFeedback, beforeSha, headBranch,
     ).catch(reportLaunchThrew);
-    reportRunResult(runnerName(), !!result.upstreamLimit, result.upstreamLimit?.reason, result.upstreamLimit?.resetAtMs);
+    reportRefusal(runnerName(), result.upstreamLimit);
     ended = result.success
       ? { status: "finished", outcome: result.noCommit ? "noWork" : "completed", detail: result.noCommit ? `no commit: ${result.noCommitReason ?? "branch already correct"}` : "changes pushed, back to review" }
       : { status: "failed", outcome: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
@@ -298,6 +298,7 @@ export async function tryRevision(
       // The card still goes to Blocked: the work has stopped, and the board says why.
       if (result.upstreamLimit || isUpstreamBlocked("github")) {
         const why = stoppedReason(`Revision of PR #${pending.pr.number}`, result, isUpstreamBlocked("github"));
+        await holdPolicyBlocked(repoConfig, pending.issueNumbers, result.upstreamLimit, revLogger);
         for (const n of pending.issueNumbers) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, revLogger);
         return null;
       }

@@ -18,12 +18,29 @@ import type { ForemanRuntime } from "../runtime.js";
 import { runnerName } from "../refusal.js";
 
 /**
+ * A policy block holds only the card that hit it: the `blocked` label, so no stage picks it up again until a person
+ * or the EM lifts it. Other cards, repos and seats keep running. A failed label write is logged, never thrown: the
+ * card still shows the note and the shared burst counter still counts it.
+ */
+export async function holdPolicyBlocked(repoConfig: RepoConfig, issueNumbers: ReadonlyArray<number>, limit: UpstreamLimit | undefined, logger: Logger): Promise<void> {
+  if (limit?.kind !== "policy_block") return;
+  for (const n of issueNumbers) {
+    try { await codeHost().holdBlocker(repoConfig, n); } catch (err) {
+      logger.warn(`#${n}: could not label it ${repoConfig.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+/**
  * Why a run stopped, worded for the card. Every stop — the first failure, a
  * runner usage limit, a GitHub rate limit — moves the card to Blocked so the
  * board shows it the moment it happens, not after retries run out. The next
  * attempt's session start moves the card back out on its own.
  */
 export function stoppedReason(what: string, result: { error?: string; upstreamLimit?: UpstreamLimit }, githubBlocked: boolean, attempt?: string): string {
+  if (result.upstreamLimit?.kind === "policy_block") {
+    return `${what} stopped: ${runnerName()} policy block (${result.upstreamLimit.reason}) — not retried; a person or the EM decides, then lifts the blocked label`;
+  }
   if (result.upstreamLimit) {
     const at = result.upstreamLimit.resetAtMs
       ? ` — resumes after ${new Date(result.upstreamLimit.resetAtMs).toISOString().slice(11, 16)}Z`

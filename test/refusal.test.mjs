@@ -2,7 +2,7 @@
 // defaults; any other CLI is a `runner` block. Run with `npm test`.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { detectRefusal, parseReset, runnerConfigSchema, DEFAULT_RUNNER, configureRunner, runnerName, CLAUDE_REFUSAL_PATTERNS } from "../dist/refusal.js";
+import { detectRefusal, parseReset, runnerConfigSchema, DEFAULT_RUNNER, configureRunner, runnerName, CLAUDE_REFUSAL_PATTERNS, CLAUDE_POLICY_BLOCK_PATTERNS } from "../dist/refusal.js";
 
 const NOW = Date.parse("2026-11-05T12:00:00Z");
 
@@ -87,4 +87,45 @@ test("prose, escaped quotes and other stop reasons that merely mention refusal o
     "policy violation in the lint config",
   ];
   for (const stdout of quiet) assert.equal(detectRefusal({ stdout }, DEFAULT_RUNNER, NOW), undefined, stdout);
+});
+
+// The policy_block kind: classified apart from account limits (table tests).
+import { reportRefusal, isUpstreamBlocked, resetPolicyBlocks } from "../dist/upstream-backoff.js";
+import { backoffSettings } from "../dist/backoff.js";
+
+test("each policy pattern maps to kind policy_block, and every account-limit control stays unkinded", () => {
+  assert.equal(CLAUDE_POLICY_BLOCK_PATTERNS.length, 3);
+  const policy = [STOP_REFUSAL, STOP_DETAILS_NULL, CLI_NOTICE, "Claude Opus 5.5’s safeguards flagged this message."];
+  for (const stdout of policy) assert.equal(detectRefusal({ stdout }, DEFAULT_RUNNER, NOW).kind, "policy_block", stdout);
+  assert.equal(detectRefusal({ stdout: "", stderr: STOP_REFUSAL }, DEFAULT_RUNNER, NOW).kind, "policy_block");
+  const limits = [JSON.stringify({ type: "result", is_error: true, api_error_status: 429, result: "rate limited" }), "You've hit your session limit · resets 9am (America/Chicago)"];
+  for (const stdout of limits) assert.equal(detectRefusal({ stdout }, DEFAULT_RUNNER, NOW).kind, undefined, stdout);
+  assert.equal(detectRefusal({ stdout: `${STOP_REFUSAL}\nYou've hit your session limit` }, DEFAULT_RUNNER, NOW).kind, undefined, "an account limit in the same tail wins");
+  for (const p of CLAUDE_POLICY_BLOCK_PATTERNS) assert.ok(!CLAUDE_REFUSAL_PATTERNS.includes(p), "policy patterns are not in the account-limit list");
+});
+
+test("an account limit still takes the shared back-off", () => {
+  resetPolicyBlocks();
+  reportRefusal("T-limit", detectRefusal({ stdout: "You've hit your session limit" }, DEFAULT_RUNNER, NOW));
+  assert.equal(isUpstreamBlocked("T-limit"), true);
+});
+
+test("one policy block leaves an unrelated repo's run unpaused; the burst threshold trips the shared back-off", () => {
+  resetPolicyBlocks();
+  const { threshold, windowMs } = backoffSettings().policyBlock;
+  assert.deepEqual([threshold, windowMs], [3, 900_000], "default: 3 within 15 min");
+  const block = detectRefusal({ stdout: STOP_REFUSAL }, DEFAULT_RUNNER, NOW);
+  assert.equal(reportRefusal("T-burst", block, NOW), false);
+  assert.equal(isUpstreamBlocked("T-burst"), false, "one block pauses nobody");
+  assert.equal(reportRefusal("T-burst", block, NOW + 60_000), false);
+  assert.equal(isUpstreamBlocked("T-burst"), false);
+  assert.equal(reportRefusal("T-burst", block, NOW + 120_000), true, "the third inside the window trips it");
+  assert.equal(isUpstreamBlocked("T-burst"), true);
+});
+
+test("blocks spread wider than the window never trip it", () => {
+  resetPolicyBlocks();
+  const block = detectRefusal({ stdout: STOP_REFUSAL }, DEFAULT_RUNNER, NOW);
+  for (let i = 0; i < 6; i++) assert.equal(reportRefusal("T-spread", block, NOW + i * 600_000), false);
+  assert.equal(isUpstreamBlocked("T-spread"), false);
 });

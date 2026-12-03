@@ -1130,6 +1130,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     runner: Object.freeze({
       ...parsed.runner,
       refusalPatterns: Object.freeze([...parsed.runner.refusalPatterns]),
+      policyBlockPatterns: Object.freeze([...parsed.runner.policyBlockPatterns]),
       refusalExitCodes: Object.freeze([...parsed.runner.refusalExitCodes]),
     }) as RunnerConfig,
     issueCacheTtlMs: parsed.issueCacheTtlMs,

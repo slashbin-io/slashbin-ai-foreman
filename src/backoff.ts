@@ -106,6 +106,11 @@ export const backoffConfigSchema = z.object({
   // Default 2 min rising to 1 h. The old top-level `upstreamBackoffBaseMs` /
   // `upstreamBackoffCapMs` still set `baseMs` / `capMs`.
   upstream: z.object(win(120_000, 3_600_000, 2)).prefault({}),
+  // Claude policy blocks (src/refusal.ts `policy_block`). One holds only the card that hit it
+  // (labelled `blocked`, never retried by the Foreman). `threshold` blocks within `windowMs`, across
+  // cards, escalate to the shared `upstream` back-off: a burst of blocks is what got a customer's model
+  // rate-limited for an hour. Default 3 within 15 min.
+  policyBlock: z.object({ windowMs: ms.default(900_000), threshold: count(3) }).prefault({}),
   // GitHub's search bucket (30 requests a minute) refused work. Its own window,
   // not `upstream`'s hour-scale one: the bucket refills each minute. Default 65 s
   // rising to 5 min. 2026-11-18: a search trip windowed as core paused every lane for an hour.
