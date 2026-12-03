@@ -10,10 +10,11 @@ import type { ReviewTrailer } from "../session/protocol.js";
 import { runReviewIntake } from "../review-intake.js";
 import { roleFor } from "../plugins/registry.js";
 import { REVIEW_MILESTONES, ReviewProgressRelay } from "../review-progress.js";
-import { isUpstreamBlocked } from "../upstream-backoff.js";
+import { isUpstreamBlocked, reportRefusal } from "../upstream-backoff.js";
+import { runnerName } from "../refusal.js";
 import { BackoffTracker, formatWait } from "../backoff.js";
 import { prepareReviewCheckout, releaseReviewCheckout } from "../review-checkout.js";
-import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason } from "./common.js";
+import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { reconcileReviewOutcomeLabels } from "./reconcile.js";
 import { tryQaBeforeMerge } from "./qa-before-merge.js";
 import { qaBeforeMergeApplies } from "../qa-report.js";
@@ -303,6 +304,7 @@ async function reviewPass(
       await codeHost().findIssuesStillUnderReview(repoConfig, candidate.issueNumbers, reviewLogger),
     );
 
+    if (result.upstreamLimit?.kind === "policy_block") reportRefusal(runnerName(), result.upstreamLimit); // counts toward the burst
     ended = { status: "failed", outcome: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
     if (plan.workLanded) {
       // The merge landed but the run did not come back with a verdict: finished for the card, not a delivered review.
@@ -345,6 +347,7 @@ async function reviewPass(
     if (result.upstreamLimit || isUpstreamBlocked("github")) {
       await refund(); // a limit refused the run: nothing was reviewed
       const why = stoppedReason(`Review of PR #${candidate.prNumber}`, result, isUpstreamBlocked("github"));
+      await holdPolicyBlocked(repoConfig, candidate.issueNumbers, result.upstreamLimit, reviewLogger);
       for (const n of candidate.issueNumbers) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why, at: "inReview" }, repoConfig, reviewLogger);
       return false;
     }

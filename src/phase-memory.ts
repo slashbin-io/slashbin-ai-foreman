@@ -119,7 +119,8 @@ export class PhaseMemory {
    * the pass loop polls every minute, and re-running the same skill on the same
    * code each time would spend a session per poll to learn nothing new.
    */
-  readonly customStageVerdicts = new Map<string, { headSha: string; outcome: "ok" | "blocked" | "failed"; reason?: string }>();
+  /** `policyHeld`: the cards a Claude policy block labelled blocked; the stage runs again only once none carries the label. */
+  readonly customStageVerdicts = new Map<string, { headSha: string; outcome: "ok" | "blocked" | "failed"; reason?: string; policyHeld?: number[] }>();
   /**
    * Pass counter per (repo, lane). The fleet-wide `cycle=N` alone became
    * unreadable the moment repos ran concurrently, so every line carries

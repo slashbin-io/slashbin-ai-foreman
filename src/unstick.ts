@@ -111,9 +111,10 @@ export function missingKinds(published: readonly string[], ours: readonly string
 
 /**
  * `pending` not yet called · `invoked` EM exit 0 · `escalated` exit 2 · `declined` exit 3 ·
- * `refused` the EM's runner refused the work (a limit; no attempt spent) · `failed` anything else.
+ * `refused` the EM's runner refused the work (a limit; no attempt spent) · `held` Claude's policy block stopped the
+ * request (no attempt spent, never retried until the reason changes) · `failed` anything else.
  */
-export type UnstickStatus = "pending" | "invoked" | "escalated" | "declined" | "refused" | "failed";
+export type UnstickStatus = "pending" | "invoked" | "escalated" | "declined" | "refused" | "held" | "failed";
 
 /** Calls spent on one reason before a failing call stops being retried. */
 export const UNSTICK_MAX_ATTEMPTS = 3;
@@ -284,6 +285,7 @@ export function gateWaitReason(
   switch (entry.status) {
     case "failed":
     case "refused": return "seat-failed";
+    case "held":
     case "escalated":
     case "declined": return "gate-failed";
     case "invoked": return nowMs - Date.parse(entry.lastCallAt ?? entry.since) >= silentAfterMs ? "seat-silent" : "gate-failed";

@@ -10,14 +10,14 @@ import { isApprovedUnbuilt } from "../lifecycle.js";
 import { implementApprovedIssues } from "./implement-workflow.js";
 import { preflightBeforeReview } from "./preflight-gate.js";
 import type { ImplementationResult } from "../session/protocol.js";
-import { isUpstreamBlocked, tryAcquire, reportRunResult } from "../upstream-backoff.js";
+import { isUpstreamBlocked, tryAcquire, reportRunResult, reportRefusal } from "../upstream-backoff.js";
 import { runnerName } from "../refusal.js";
 import { backoffDelay, formatWait } from "../backoff.js";
 import { fieldTable } from "../issue-records.js";
 import { releaseIssues } from "../release-tracker.js";
 import { correctionsToBuild, devVerifyHolding, unlinkedFixes, visualDecisionHolder } from "./verify.js";
 import { alignLocalBase, resolveStartRef, settleSkillSync, type SyncOutcome } from "../skill-sync.js";
-import { CycleEvent, activeRuns, itemOf, notifyOnce, prReport, releaseIfResolved, startReport, stoppedReason } from "./common.js";
+import { CycleEvent, activeRuns, itemOf, notifyOnce, prReport, releaseIfResolved, startReport, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { codeHost } from "../plugins/registry.js";
 import type { CodeHost, SkipGate } from "../code-host.js";
 import { HandoffNotSaved } from "../unstick.js";
@@ -775,7 +775,7 @@ export async function tryBatchImplementation(
     const startRef = await resolveStartRef(repoConfig, skillSync);
     const result = await implementApprovedIssues(rt.trust, repoConfig, repoLogger, runAbort.signal, priorFailure, actionableIssues, actionableIssues, branches, startRef)
       .catch(reportLaunchThrew);
-    reportRunResult(runnerName(), !!result.upstreamLimit, result.upstreamLimit?.reason, result.upstreamLimit?.resetAtMs);
+    reportRefusal(runnerName(), result.upstreamLimit);
     ended = result.success
       ? { status: "finished", outcome: "completed", detail: result.prUrl ? `PR ${result.prUrl}` : "commits added to the open PR" }
       : result.landed
@@ -1035,6 +1035,7 @@ export async function tryBatchImplementation(
       // goes to Blocked: the work has stopped, and the board says why.
       if (result.upstreamLimit || isUpstreamBlocked("github")) {
         const why = stoppedReason("Implementation", result, isUpstreamBlocked("github"));
+        await holdPolicyBlocked(repoConfig, worked && worked.length > 0 ? worked : actionableIssues, result.upstreamLimit, repoLogger);
         for (const n of actionableIssues) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, repoLogger);
         return null;
       }

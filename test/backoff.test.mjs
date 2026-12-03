@@ -19,7 +19,7 @@ test("backoffDelay: base * factor^(n-1), capped; factor 1 is a fixed wait", () =
 
 test("the defaults are short and grow: no wait starts above 10 minutes", () => {
   for (const [group, v] of Object.entries(DEFAULT_BACKOFF)) {
-    if (typeof v !== "object") continue;
+    if (typeof v !== "object" || group === "policyBlock") continue; // a count in a window, not a wait
     assert.ok(v.baseMs <= 600_000, `${group} starts at ${v.baseMs} ms`);
     assert.ok(v.capMs >= v.baseMs, `${group} cap below its base`);
     assert.ok(v.factor > 1, `${group} does not grow`);

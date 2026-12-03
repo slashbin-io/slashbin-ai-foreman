@@ -534,6 +534,7 @@ which only means it retries sooner.
 | `registry` | 1 s, 1 s | `maxAttempts` 3 |
 | `predeployStopRecheckMs` | 24 h | — |
 | `holdMaxAgeMs` | off | — |
+| `policyBlock` | — | `[object Object]` |
 | `stuckMergeGraceMs` | 15 min | — |
 | `maxCiBounces` | — | `2` |
 
@@ -655,6 +656,12 @@ GitHub's rate limit or the runner's limit (see `runner`) refused work. The whole
 | `baseMs` | `120000` (2 min) | `AI_AGENT_BACKOFF_UPSTREAM_BASE_MS` |
 | `capMs` | `3600000` (1 h) | `AI_AGENT_BACKOFF_UPSTREAM_CAP_MS` |
 | `factor` | `2` | `AI_AGENT_BACKOFF_UPSTREAM_FACTOR` |
+
+### `backoff.policyBlock`
+
+Claude policy blocks (src/refusal.ts `policy_block`). One holds only the card that hit it (labelled `blocked`, never retried by the Foreman). `threshold` blocks within `windowMs`, across cards, escalate to the shared `upstream` back-off: a burst of blocks is what got a customer's model rate-limited for an hour. Default 3 within 15 min.
+
+Default: `[object Object]` · Env: `AI_AGENT_BACKOFF_POLICY_BLOCK`
 
 ### `backoff.search`
 

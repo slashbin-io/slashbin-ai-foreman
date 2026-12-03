@@ -8,7 +8,7 @@ import { isWorkedCard } from "../metrics/runs.js";
 import { detectRefusal } from "../refusal.js";
 import { recordEmUnstick } from "../gh-usage.js";
 import { readEmQuotaReset } from "../github/gh.js";
-import { EM_UPSTREAM, holdUpstreamUntil, upstreamHeldUntil, clearUpstreamHold } from "../upstream-backoff.js";
+import { EM_UPSTREAM, reportRefusal, holdUpstreamUntil, upstreamHeldUntil, clearUpstreamHold } from "../upstream-backoff.js";
 import type { ForemanPlugin, Unsticker, UnstickOutcome, PluginCatalogEntry, VerifyFollowUpInput, VerifyFollowUpOutcome, FollowUpOrigin } from "./contract.js";
 
 /**
@@ -97,7 +97,7 @@ export function parseEmResult(stdout: string): EmResult | null {
  * failed: the unknown-kind refusal, a failure, a refusal, a timeout, no result line, or an unreadable answer.
  */
 export function emRunEnd(outcome: UnstickOutcome, result: EmResult | null): SessionEnd & { workedItems: readonly WorkItem[] } {
-  const detail = `${outcome.kind}${result ? `: ${result.verdict}` : ""}`;
+  const detail = outcome.kind === "held" ? `held: ${outcome.detail}` : `${outcome.kind}${result ? `: ${result.verdict}` : ""}`;
   const workedItems = result?.worked ?? [];
   const read = result?.readable === true;
   const completed = read && ((outcome.kind === "invoked" && result.verdict === "acted") || (outcome.kind === "escalated" && result.verdict === "escalated"));
@@ -186,6 +186,12 @@ function classifyUnstick(r: CliRun, kind: string): UnstickOutcome {
       : { kind: "declined", detail: last };
   }
   const refusal = detectRefusal({ stdout: r.stdout, stderr: r.stderr, exitCode: r.code });
+  if (refusal?.kind === "policy_block") {
+    // A policy block is not a runner limit: no shared pause (unless a burst trips it), and the same request is never
+    // retried. Final for this card, so the owner decides.
+    reportRefusal(EM_UPSTREAM, refusal);
+    return { kind: "held", detail: `stopped: Claude policy block (${refusal.reason})` };
+  }
   if (refusal) return { kind: "refused", detail: refusal.reason, ...(refusal.resetAtMs !== undefined ? { resetAtMs: refusal.resetAtMs } : {}) };
   if (r.timedOut) return { kind: "failed", detail: "EM unstick timed out" };
   if (r.code === 0) return { kind: "invoked", detail: last };

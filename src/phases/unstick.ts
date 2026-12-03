@@ -96,6 +96,10 @@ export function applyOutcome(cur: UnstickEntry, o: UnstickOutcome, nowMs: number
     // A refusal is not an answer: the prior status's recall count is kept, the attempt is not spent.
     return { ...rest, attempts: cur.attempts, ...(handedOff !== undefined ? { recalls: handedOff } : {}), status: "refused", refusals, waitUntil: new Date(until).toISOString(), lastCallAt: at, detail: o.detail.slice(0, 500) };
   }
+  // A policy block is not an answer and not a failure: nothing is spent, and it waits (`nextStep`) until the reason changes.
+  if (o.kind === "held") {
+    return { ...rest, attempts: cur.attempts, ...(handedOff !== undefined ? { recalls: handedOff } : {}), status: "held", lastCallAt: at, detail: o.detail.slice(0, 500) };
+  }
   const { refusals: _r, ...clean } = rest;
   // A recall the EM declines as already answered: the handoff stands and the watch goes on (a decline is final
   // only for a question never handed off). `recalls` is set exactly while a handoff is being watched.
@@ -119,6 +123,34 @@ export function applyOutcome(cur: UnstickEntry, o: UnstickOutcome, nowMs: number
 export const EPIC_DECOMPOSE_CHECK_MS = 30 * 60_000;
 let lastDecomposeCheck = 0;
 /** Test seam: forget when the last check ran. */
+/**
+ * The held questions whose `blocked` label still stands, read once per repo for all of that repo's held questions
+ * (never one read per question: each read scans the repo's issue snapshot, so per-question would be N x H). A repo whose
+ * labels cannot be read keeps every one of its questions held. Pure of state: the caller lifts the ones absent here.
+ */
+export async function blockedHeldQuestions(
+  candidates: ReadonlyArray<UnstickCandidate>,
+  entries: ReadonlyMap<UnstickCandidate, UnstickEntry | undefined>,
+  homeOf: ReadonlyMap<UnstickCandidate, RepoConfig>,
+  repoConfig: RepoConfig,
+  log: Logger,
+): Promise<Map<RepoConfig, Set<number>>> {
+  const heldIssues = new Map<RepoConfig, number[]>();
+  for (const c of candidates) {
+    const e = entries.get(c);
+    if (e && e.status === "held" && e.reason === c.reason && c.issue > 0) {
+      const where = homeOf.get(c) ?? repoConfig;
+      const list = heldIssues.get(where);
+      if (list) list.push(c.issue); else heldIssues.set(where, [c.issue]);
+    }
+  }
+  const stillBlocked = new Map<RepoConfig, Set<number>>();
+  for (const [where, numbers] of heldIssues) {
+    try { stillBlocked.set(where, new Set(await codeHost().blockedAmong(where, numbers, log))); } catch { stillBlocked.set(where, new Set(numbers)); /* unreadable: stays held */ }
+  }
+  return stillBlocked;
+}
+
 export function resetDecomposeThrottle(): void { lastDecomposeCheck = 0; }
 
 /**
@@ -459,7 +491,9 @@ export async function tryUnstick(
       const { prApproved, readyForProd } = repoConfig.lifecycleLabels;
       for (const i of issues) {
         if (codeHost().hasLabel(i, prApproved) && !codeHost().hasLabel(i, readyForProd)) {
-          const names = i.labels.map((l) => l.name);
+          // Our own policy hold adds `blocked`; that label is not a new question while the entry is held on it.
+          const heldOnIt = loaded.records.get(i.number)?.unstick?.[unstickKey(i.number, "release-gate")]?.status === "held";
+          const names = i.labels.map((l) => l.name).filter((n) => !(heldOnIt && n === repoConfig.github.blockedLabel));
           // The EM answers where a grant can live (`grantState`); the Foreman only carries its answer in the reason.
           // One call per issue, in turn. No answer keeps the last reason, so a flaky read is not a new question.
           const grantState = unsticker.grantState ? await unsticker.grantState(repoConfig, config, i.number, log) : null;
@@ -545,10 +579,20 @@ export async function tryUnstick(
     const policy = { maxAttempts: UNSTICK_MAX_ATTEMPTS, handoff: config.backoff.handoff };
     // Each step is read first, so the give-ups are indexed in one write before any is reported.
     const plan: Array<{ c: UnstickCandidate; key: string; where: RepoConfig; entry: UnstickEntry; step: ReturnType<typeof nextStep> }> = [];
-    for (const c of [...candidates, ...epicCandidates]) {
+    const all = [...candidates, ...epicCandidates];
+    const loadedEntries = new Map<UnstickCandidate, UnstickEntry | undefined>();
+    for (const c of all) loadedEntries.set(c, await entryOf(rt, homeOf.get(c) ?? repoConfig, c.issue, unstickKey(c.issue, c.kind, c.tag)));
+    const stillBlocked = await blockedHeldQuestions(all, loadedEntries, homeOf, repoConfig, log);
+    for (const c of all) {
       const key = unstickKey(c.issue, c.kind, c.tag);
       const where = homeOf.get(c) ?? repoConfig;
-      const entry = await entryOf(rt, where, c.issue, key);
+      let entry = loadedEntries.get(c);
+      // A policy hold ends when its blocked label is lifted: the unchanged question is asked again, nothing spent or lost.
+      if (entry && entry.status === "held" && entry.reason === c.reason && c.issue > 0 && !stillBlocked.get(where)?.has(c.issue)) {
+        await mutate(rt, where, c.issue, (table) => { const cur = table[key]; if (cur && cur.status === "held" && cur.reason === c.reason) table[key] = { ...cur, status: "pending" }; });
+        entry = { ...entry, status: "pending" };
+        log.info(`#${c.issue}: the policy-block hold on the ${c.kind} question was lifted, asking again`);
+      }
       if (entry) plan.push({ c, key, where, entry, step: nextStep(entry, c, Date.now(), policy) });
     }
     // A call that fails for the last time also gives up; indexing it ahead leaves at worst an entry with no stall,
@@ -590,6 +634,20 @@ export async function tryUnstick(
         // The first burst just ran out: the one give-up notice. A re-arm call after it never says so again.
         if (outcome.kind === "failed" && table[key]!.attempts === UNSTICK_MAX_ATTEMPTS && !table[key]!.gaveUpAt) spent = table[key];
       });
+      // A policy block: the card is labelled and told why, once; the question is not asked again until its reason changes.
+      if (outcome.kind === "held") {
+        if (c.issue > 0) {
+          try { await codeHost().holdBlocker(where, c.issue); } catch (err) { log.warn(`#${c.issue}: could not label it ${where.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
+          try {
+            await (deps.comment ?? codeHost().commentOnIssue)(where, c.issue, [
+              "**Foreman: stopped: Claude policy block**", "",
+              `The EM's run on this hold (\`${c.kind}\`) was blocked by Claude's safety layer: ${outcome.detail}`, "",
+              "It was not retried and no attempt was spent. The EM or a person decides whether to rephrase, split or drop it, then removes the `blocked` label: the unchanged question is asked again once it is gone (or sooner, if its reason changes). Other cards and repos keep running.",
+            ].join("\n"));
+          } catch (err) { log.warn(`Could not post the policy-block comment on #${c.issue}: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
+        }
+        continue;
+      }
       // The runner is out of tokens or rate-limited: reportRunResult paused it, so the calls left wait for the reset.
       if (refused) {
         log.warn(`EM unstick refused by its runner — no attempt spent; EM calls paused until the limit lifts`);
