@@ -123,6 +123,33 @@ export function applyOutcome(cur: UnstickEntry, o: UnstickOutcome, nowMs: number
 export const EPIC_DECOMPOSE_CHECK_MS = 30 * 60_000;
 let lastDecomposeCheck = 0;
 /** Test seam: forget when the last check ran. */
+/**
+ * The held questions whose `blocked` label still stands, read once per repo for all of that repo's held questions
+ * (never one read per question: each read scans the repo's issue snapshot, so per-question would be N x H). A repo whose
+ * labels cannot be read keeps every one of its questions held. Pure of state: the caller lifts the ones absent here.
+ */
+export async function blockedHeldQuestions(
+  candidates: ReadonlyArray<UnstickCandidate>,
+  entries: ReadonlyMap<UnstickCandidate, UnstickEntry | undefined>,
+  homeOf: ReadonlyMap<UnstickCandidate, RepoConfig>,
+  repoConfig: RepoConfig,
+  log: Logger,
+): Promise<Map<RepoConfig, Set<number>>> {
+  const heldIssues = new Map<RepoConfig, number[]>();
+  for (const c of candidates) {
+    const e = entries.get(c);
+    if (e && e.status === "held" && e.reason === c.reason && c.issue > 0) {
+      const where = homeOf.get(c) ?? repoConfig;
+      heldIssues.set(where, [...(heldIssues.get(where) ?? []), c.issue]);
+    }
+  }
+  const stillBlocked = new Map<RepoConfig, Set<number>>();
+  for (const [where, numbers] of heldIssues) {
+    try { stillBlocked.set(where, new Set(await codeHost().blockedAmong(where, numbers, log))); } catch { stillBlocked.set(where, new Set(numbers)); /* unreadable: stays held */ }
+  }
+  return stillBlocked;
+}
+
 export function resetDecomposeThrottle(): void { lastDecomposeCheck = 0; }
 
 /**
@@ -551,19 +578,19 @@ export async function tryUnstick(
     const policy = { maxAttempts: UNSTICK_MAX_ATTEMPTS, handoff: config.backoff.handoff };
     // Each step is read first, so the give-ups are indexed in one write before any is reported.
     const plan: Array<{ c: UnstickCandidate; key: string; where: RepoConfig; entry: UnstickEntry; step: ReturnType<typeof nextStep> }> = [];
-    for (const c of [...candidates, ...epicCandidates]) {
+    const all = [...candidates, ...epicCandidates];
+    const loadedEntries = new Map<UnstickCandidate, UnstickEntry | undefined>();
+    for (const c of all) loadedEntries.set(c, await entryOf(rt, homeOf.get(c) ?? repoConfig, c.issue, unstickKey(c.issue, c.kind, c.tag)));
+    const stillBlocked = await blockedHeldQuestions(all, loadedEntries, homeOf, repoConfig, log);
+    for (const c of all) {
       const key = unstickKey(c.issue, c.kind, c.tag);
       const where = homeOf.get(c) ?? repoConfig;
-      let entry = await entryOf(rt, where, c.issue, key);
+      let entry = loadedEntries.get(c);
       // A policy hold ends when its blocked label is lifted: the unchanged question is asked again, nothing spent or lost.
-      if (entry && entry.status === "held" && entry.reason === c.reason && c.issue > 0) {
-        let stillHeld = true;
-        try { stillHeld = (await codeHost().blockedAmong(where, [c.issue], log)).length > 0; } catch { /* unreadable: stays held */ }
-        if (!stillHeld) {
-          await mutate(rt, where, c.issue, (table) => { const cur = table[key]; if (cur && cur.status === "held" && cur.reason === c.reason) table[key] = { ...cur, status: "pending" }; });
-          entry = { ...entry, status: "pending" };
-          log.info(`#${c.issue}: the policy-block hold on the ${c.kind} question was lifted, asking again`);
-        }
+      if (entry && entry.status === "held" && entry.reason === c.reason && c.issue > 0 && !stillBlocked.get(where)?.has(c.issue)) {
+        await mutate(rt, where, c.issue, (table) => { const cur = table[key]; if (cur && cur.status === "held" && cur.reason === c.reason) table[key] = { ...cur, status: "pending" }; });
+        entry = { ...entry, status: "pending" };
+        log.info(`#${c.issue}: the policy-block hold on the ${c.kind} question was lifted, asking again`);
       }
       if (entry) plan.push({ c, key, where, entry, step: nextStep(entry, c, Date.now(), policy) });
     }
