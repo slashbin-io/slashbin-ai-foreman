@@ -81,6 +81,7 @@ for (const [name, stream, text] of CASES) {
       assert.equal(comments.length, 1, "the card gets one visible stop note");
       assert.match(comments[0][1], /stopped: Claude policy block/);
       assert.ok(recorded.some((e) => e.kind === "blocked" && e.item.issueNumber === 7 && /policy block/.test(e.reason)), "the block is reported as an event");
+      assert.ok(recorded.some((e) => e.kind === "blocked" && /EM or a person/.test(e.reason) && /removes the blocked label/.test(e.reason)), "the card text names the resolver and the release condition");
       const events = [];
       const fresh = new ForemanRuntime(); // a restart: no verdict in memory, the label still stands
       fresh.trust.configure({ enabled: false });

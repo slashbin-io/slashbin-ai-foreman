@@ -84,6 +84,8 @@ export async function tryCustomStage(
       rt.memory.customStageVerdicts.set(key, { headSha: pr.headSha, outcome: "blocked", reason, policyHeld });
       // The card says why, who decides and what releases it; the hold is reported like any stage block.
       const why = `stage "${stage.id}" stopped: ${runnerName()} policy block (${result.upstreamLimit.reason}) on PR #${pr.number}`;
+      // The card carries the resolver and the release condition too, not only the stop reason.
+      const cardWhy = `${why}. Not retried: the EM or a person decides whether to rephrase, split or drop it, then removes the ${repoConfig.github.blockedLabel} label to run it again`;
       const where = `${repoConfig.githubRepo} PR #${pr.number}`;
       stageLogger.warn(`Stage "${stage.id}" ${why} — held until the ${repoConfig.github.blockedLabel} label is lifted`);
       events.push({ message: `⛔ Stage "${stage.id}" stopped on ${where}: ${runnerName()} policy block. Not retried; held until the \`${repoConfig.github.blockedLabel}\` label is lifted.`, level: "warn" });
@@ -95,7 +97,7 @@ export async function tryCustomStage(
             `It was not retried. The EM or a person decides whether to rephrase, split or drop it, then removes the \`${repoConfig.github.blockedLabel}\` label: the stage runs again once it is gone. Other cards and repos keep running.`,
           ].join("\n"));
         } catch (err) { stageLogger.warn(`Could not post the policy-block comment on #${n}: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
-        await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, stageLogger);
+        await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: cardWhy }, repoConfig, stageLogger);
       }
       return { outcome: "blocked", reason, ran: false };
     }
