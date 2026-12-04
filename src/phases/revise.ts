@@ -51,6 +51,7 @@ export async function tryRevision(
     if (failures > 0) rt.memory.revisionFailureCount.set(repoName, 0);
     rt.memory.revisionEscalated.delete(repoName);
     rt.memory.revisionStoppedHead.delete(repoName);
+    rt.memory.revisionExhaustedAt.delete(repoName);
     await forgetClosedPrStreaks(rt, repoConfig, revLogger);
     return null;
   }
@@ -81,6 +82,7 @@ export async function tryRevision(
     if (rerun) {
       revLogger.warn(`PR #${prNumber} has an EM QA re-run newer than every QA Report for ${head.slice(0, 7)} — returning it to review for QA, no revise session`);
       rt.memory.revisionStoppedHead.delete(repoName);
+      rt.memory.revisionExhaustedAt.delete(repoName);
       rt.memory.revisionEscalated.delete(repoName);
       await rt.streaks.clear(repoConfig, prNumber);
       for (const n of pending.issueNumbers) await advance(rt, itemOf(repoConfig, n), "qaRerunRevise", repoConfig, revLogger);
@@ -98,20 +100,25 @@ export async function tryRevision(
   }
   let streak = read.streak;
   const stoppedAt = rt.memory.revisionStoppedHead.get(repoName) ?? stalemateHead(streak);
-  if (stoppedAt !== undefined) {
-    const kind: BlockKind = failures >= maxFailures ? "revision-exhausted" : "revision-stalemate";
-    // An EM scope ruling posted after the stalemate's last no-commit round answers it like a push does: the
-    // reviser gets one more session against the ruling. A ruling older than that round was already answered,
-    // so it never releases again (no loop). Legacy streaks carry no time: the newest review stands in for it,
-    // and with no review either, any ruling answers it.
+  const exhausted = failures >= maxFailures;
+  if (stoppedAt !== undefined || exhausted) {
+    const kind: BlockKind = exhausted ? "revision-exhausted" : "revision-stalemate";
+    // An EM scope ruling posted after the hold answers it like a push does: the reviser gets one more session
+    // against the ruling. For a stalemate the hold is its last no-commit round; for exhausted retries it is when
+    // they ran out (EM#3983: the ruling reached the PR, but this read ran only for a stalemate, so an exhausted
+    // hold on an unchanged head never released). A ruling older than the hold was already answered, so it never
+    // releases again (no loop). Legacy streaks carry no time: the newest review stands in for it, and with no
+    // review either, any ruling answers it.
     let rulingPosted: boolean | undefined;
-    if (kind === "revision-stalemate" && streak) {
+    if (exhausted || streak) {
       const r = await codeHost().readRulingState(repoConfig.githubRepo, prNumber, repoConfig.repoPath, revLogger);
-      const since = streak.at ?? r.latestReviewAt;
+      const since = exhausted ? (rt.memory.revisionExhaustedAt.get(repoName) ?? r.latestReviewAt) : (streak?.at ?? r.latestReviewAt);
       rulingPosted = rulingAnswersStalemate(r.rulingAt, since);
     }
-    if (await releaseIfResolved(rt, kind, { prHeadMoved: head ? head !== stoppedAt : undefined, rulingPosted }, pending.issueNumbers, repoConfig, revLogger)) {
+    const prHeadMoved = head && stoppedAt !== undefined ? head !== stoppedAt : undefined;
+    if (await releaseIfResolved(rt, kind, { prHeadMoved, rulingPosted }, pending.issueNumbers, repoConfig, revLogger)) {
       rt.memory.revisionStoppedHead.delete(repoName);
+      rt.memory.revisionExhaustedAt.delete(repoName);
       rt.memory.revisionFailureCount.set(repoName, 0);
       rt.memory.revisionEscalated.delete(repoName);
       if (streak && await rt.streaks.clear(repoConfig, prNumber)) streak = undefined;
@@ -287,6 +294,7 @@ export async function tryRevision(
         revLogger.error(why);
         rt.memory.revisionFailureCount.set(repoName, maxFailures);
         rt.memory.revisionEscalated.add(repoName);
+        rt.memory.revisionExhaustedAt.set(repoName, new Date().toISOString());
         const stoppedHead = pending.pr.headRefOid;
         if (stoppedHead) rt.memory.revisionStoppedHead.set(repoName, stoppedHead);
         events.push({ message: `${repoConfig.githubRepo} PR #${pending.pr.number}: ${why}`, level: "error" });
@@ -316,6 +324,7 @@ export async function tryRevision(
       // only discovered by someone thinking to look.
       if (newCount >= maxFailures && !rt.memory.revisionEscalated.has(repoName)) {
         rt.memory.revisionEscalated.add(repoName);
+        rt.memory.revisionExhaustedAt.set(repoName, new Date().toISOString());
         const issues = pending.issueNumbers.map((n) => `#${n}`).join(", ");
         revLogger.error(
           `Revision retries exhausted on PR #${pending.pr.number} — no further attempts will be made ` +

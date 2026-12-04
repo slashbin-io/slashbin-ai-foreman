@@ -16,6 +16,8 @@ test("every block kind has at least one check", () => {
 test("a passing check resolves; false and unknown keep the block", () => {
   assert.equal(passingCheck("revision-exhausted", { prHeadMoved: true }), "prHeadMoved");
   assert.equal(passingCheck("revision-exhausted", { prHeadMoved: false }), null);
+  assert.equal(passingCheck("revision-exhausted", { prHeadMoved: false, rulingPosted: true }), "rulingPosted", "EM#3983: a ruling releases an exhausted hold on the unchanged head");
+  assert.equal(passingCheck("revision-exhausted", { prHeadMoved: false, rulingPosted: false }), null);
   assert.equal(passingCheck("verify-exhausted", { baseAdvanced: undefined }), null);
 });
 

@@ -50,6 +50,12 @@ export class PhaseMemory {
    * stalemate's head is persisted with its streak (src/no-commit-streak.ts).
    */
   readonly revisionStoppedHead = new Map<string, string>();
+  /**
+   * When revision retries were exhausted on a repo's PR (ISO). An `**EM scope ruling` newer than it releases the
+   * `revision-exhausted` hold on the unchanged head (`rulingPosted`); an older one was already answered, so it never
+   * releases twice. Cleared with `revisionStoppedHead`.
+   */
+  readonly revisionExhaustedAt = new Map<string, string>();
   /** PRs already escalated for too many review rounds (REVIEW_ROUNDS_ALERT), once per PR per newest review. */
   readonly reviewRoundsAlerted = new Set<string>();
   readonly reviewFailureCount = new Map<string, number>();
