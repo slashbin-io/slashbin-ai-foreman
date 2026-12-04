@@ -9,6 +9,8 @@ manages, after a review asked for changes. Work autonomously and do not ask ques
 The prompt that carried this skill names the repository, its **branch prefix**, the
 **base branch**, and normally the PR number and linked issues — use those.
 
+The review bar the Tech Lead applies to this repo is in the prompt ("Review bar" block); meet it before pushing.
+
 ## Labels come from the environment
 
 Never type a label name from memory. `FOREMAN_LIFECYCLE_LABELS` holds the configured

@@ -32,7 +32,7 @@
     "once": "node dist/cli.js --once",
     "typecheck": "tsc --noEmit",
     "acceptance": "npm run build && node scripts/acceptance/run-all.mjs",
-    "test": "npm run build && FOREMAN_STATE_DIR=$(mktemp -d) node --test test/*.test.mjs",
+    "test": "npm run build && FOREMAN_STATE_DIR=$(mktemp -d) node --import ./test/_review-bar-stub.mjs --test test/*.test.mjs",
     "setup": "npm install && npm run build && node scripts/setup.mjs",
     "doctor": "node scripts/doctor.mjs",
     "labels:install": "node scripts/install-labels.mjs",
