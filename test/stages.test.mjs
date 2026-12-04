@@ -66,7 +66,7 @@ if (args[0] === "pr" && args[1] === "list") {
 const fs = require("node:fs");
 const env = {};
 for (const k of Object.keys(process.env)) if (k.startsWith("FOREMAN_STAGE_") || k === "FOREMAN_LIFECYCLE_LABELS" || k === "FOREMAN_TRIGGER_LABEL") env[k] = process.env[k];
-fs.appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: process.argv[3], cwd: process.cwd(), env }) + "\\n");
+fs.appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: fs.readFileSync(0, "utf8"), cwd: process.cwd(), env }) + "\\n");
 process.stdout.write(fs.readFileSync(${JSON.stringify(F.claudeOut)}, "utf8"));
 `);
   chmodSync(join(bin, "gh"), 0o755);

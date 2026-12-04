@@ -114,7 +114,6 @@ export async function spawnClaudeWithOptions(
   prompt = `${prompt}\n\n${contractBlock(contractReaderPath(process.env.AI_AGENT_EM_REPO_PATH))}`;
   const args = [
     "--print",
-    prompt,
     "--max-turns", String(opts.maxTurns),
     "--dangerously-skip-permissions",
   ];
@@ -196,7 +195,7 @@ export async function spawnClaudeWithOptions(
     try {
       mkdirSync(dirname(opts.transcriptPath), { recursive: true });
       transcript = createWriteStream(opts.transcriptPath, { flags: "a" });
-      const argsForLog = args.map((a) => (a === prompt ? "<prompt>" : a));
+      const argsForLog = args;
       transcript.write(
         `# claude invocation @ ${new Date().toISOString()}\n` +
         `# cwd=${opts.cwd}${sessionHome ? " (confined)" : ""}\n` +
@@ -297,8 +296,16 @@ export async function spawnClaudeWithOptions(
     child = spawn(launch.bin, launch.args, {
       cwd: opts.cwd,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
+
+    // The prompt goes in on stdin, never argv: one argv string over 128 KB
+    // (MAX_ARG_STRLEN) fails the spawn with E2BIG, and a served review bar can
+    // push a builder prompt past that. `claude --print` reads stdin when no
+    // positional prompt is given. A child that exits before reading closes the
+    // pipe; that EPIPE is not an error here, the exit code reports the outcome.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(prompt);
 
     child.stdout?.on("data", (data: Buffer) => {
       const text = data.toString();
