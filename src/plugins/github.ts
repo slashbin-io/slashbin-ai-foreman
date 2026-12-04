@@ -1,6 +1,7 @@
 import type { CodeHost } from "../code-host.js";
 import type { AgentConfig } from "../config.js";
 import * as branch from "../github/branch.js";
+import * as reviewBar from "../github/review-bar.js";
 import { dirname, join } from "node:path";
 import { setRecordCachePath } from "../github/record-store.js";
 import * as cache from "../github/cache.js";
@@ -86,6 +87,7 @@ export function githubCodeHost(
     createSyncPR: branch.createSyncPR,
     findOpenSyncPR: branch.findOpenSyncPR,
     getRemoteBranchSha: branch.getRemoteBranchSha,
+    readReviewBar: (repo) => reviewBar.fetchReviewBar(repo),
     productionDriftFiles: branch.productionDriftFiles,
     tryMergeSyncPR: branch.tryMergeSyncPR,
     sweepOpenPrStates: branch.sweepOpenPrStates,

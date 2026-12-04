@@ -8,6 +8,9 @@ import type { GithubConventions } from "./config-schema/github.js";
 import type { Relation } from "./adapters.js";
 import type { Logger } from "./logger.js";
 
+/** The Tech Lead's composed review bar for one repo, with its content hash and the commit it was read at. */
+export interface ReviewBar { text: string; hash: string; commit: string }
+
 // ---------------------------------------------------------------------------
 // What the code host returns
 // ---------------------------------------------------------------------------
@@ -468,6 +471,8 @@ export interface CodeHost {
   createSyncPR(repo: string, productionBranch: string, baseBranch: string, behindBy: number, cwd: string, logger?: Logger, conventions?: GithubConventions): Promise<string | null>;
   findOpenSyncPR(repo: string, productionBranch: string, baseBranch: string, cwd: string, logger?: Logger): Promise<OpenPromotionPR | null>;
   getRemoteBranchSha(repo: string, branch: string, cwd: string, logger: Logger): Promise<string | null>;
+  /** The review bar the Tech Lead applies to `repo`, read at one published commit. Throws on any failure (EM#1718 wave 3b). */
+  readReviewBar(repo: string): Promise<ReviewBar>;
   /** The first-line subjects of the commits in `base..head`, oldest first. Throws on a failed read. */
   commitSubjects(repo: string, base: string, head: string, cwd: string): Promise<string[]>;
   productionDriftFiles(drift: BranchDrift): number;

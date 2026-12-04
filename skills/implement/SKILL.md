@@ -10,6 +10,8 @@ this skill names the repository and the **base branch** pull requests target —
 that name wherever this file says `<base>`. Every issue is built on **its own branch**,
 `<branch>`, cut from `origin/<base>` (see Phase 1.5).
 
+The review bar the Tech Lead applies to this repo is in the prompt ("Review bar" block); meet it before pushing.
+
 ## Labels come from the environment
 
 Never type a label name from memory. The Foreman hands you the configured names:
