@@ -42,8 +42,10 @@ test("each call costs the whole budget: one call per pass, and the next pass ask
   assert.equal(await tryUnstick(rt, repo, config, logger, 1, { passBudgetMs: 60_000, now }), 1, "the pass stops after the call that spent the budget");
   assert.equal(made().length, 1, "the other two candidates were not started");
   assert.equal(await tryUnstick(rt, repo, config, logger, 2, { passBudgetMs: 60_000, now }), 1, "the next pass makes one call too");
-  const [first, second] = made();
+  assert.equal(await tryUnstick(rt, repo, config, logger, 3, { passBudgetMs: 60_000, now }), 1, "and the third");
+  const [first, second, third] = made();
   assert.notEqual(first, second, "the question already asked is on its back-off; the next pass reaches another");
+  assert.equal(new Set([first, second, third]).size, 3, "three one-call passes reach all three questions: no question is asked twice before each is asked once");
 });
 
 test("an unspent budget changes nothing: every candidate is asked in one pass", async () => {

@@ -607,9 +607,16 @@ export async function tryUnstick(
       }
       if (entry) plan.push({ c, key, where, entry, step: nextStep(entry, c, Date.now(), policy) });
     }
-    // Least recently asked first (never asked before any retry; stable, so ties keep their order): with the pass
-    // budget, a question whose calls keep failing or timing out never holds the head of the queue (EM#4078).
-    plan.sort((a, b) => (a.entry.lastCallAt ?? "").localeCompare(b.entry.lastCallAt ?? ""));
+    // Never-asked questions first, then the asked ones round-robin, starting just after the most recently asked:
+    // with the pass budget, a question whose calls keep failing or timing out never holds the head of the queue,
+    // and every question is reached within one rotation (EM#4078). Linear: one scan for the newest, no sort.
+    {
+      const fresh = plan.filter((p) => !p.entry.lastCallAt);
+      const asked = plan.filter((p) => p.entry.lastCallAt);
+      let newest = -1;
+      for (let i = 0; i < asked.length; i++) if (newest < 0 || asked[i].entry.lastCallAt! > asked[newest].entry.lastCallAt!) newest = i;
+      plan.splice(0, plan.length, ...fresh, ...asked.slice(newest + 1), ...asked.slice(0, newest + 1));
+    }
     // A call that fails for the last time also gives up; indexing it ahead leaves at worst an entry with no stall,
     // which the next pass's clearing drops.
     const mayGiveUp = (p: (typeof plan)[number]) => p.step === "give-up" || (p.step === "call" && p.entry.attempts + 1 >= UNSTICK_MAX_ATTEMPTS);
