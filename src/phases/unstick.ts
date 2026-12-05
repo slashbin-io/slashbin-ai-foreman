@@ -429,6 +429,25 @@ async function releaseClosedPrHolds(rt: ForemanRuntime, repoConfig: RepoConfig, 
   }
 }
 
+/**
+ * `items` in ascending `ms` order, equal keys kept in input order, in linear time: a three-pass LSD radix sort on 16-bit
+ * digits of a non-negative epoch-millisecond key (2^48 ms reaches the year 10889). An unparseable key sorts first.
+ */
+export function stableByTime<T>(items: T[], ms: (item: T) => number): T[] {
+  const keys = items.map((it) => { const k = ms(it); return Number.isFinite(k) && k > 0 ? Math.min(Math.floor(k), 2 ** 48 - 1) : 0; });
+  let order = items.map((_, i) => i);
+  for (let shift = 0; shift < 48; shift += 16) {
+    const digit = (i: number) => Math.floor(keys[i] / 2 ** shift) % 65536;
+    const count = new Uint32Array(65537);
+    for (const i of order) count[digit(i) + 1]++;
+    for (let d = 1; d <= 65536; d++) count[d] += count[d - 1];
+    const next = new Array<number>(order.length);
+    for (const i of order) next[count[digit(i)]++] = i;
+    order = next;
+  }
+  return order.map((i) => items[i]);
+}
+
 /** Returns how many EM calls this pass made. Never throws. */
 export async function tryUnstick(
   rt: ForemanRuntime,
@@ -607,15 +626,13 @@ export async function tryUnstick(
       }
       if (entry) plan.push({ c, key, where, entry, step: nextStep(entry, c, Date.now(), policy) });
     }
-    // Never-asked questions first, then the asked ones round-robin, starting just after the most recently asked:
-    // with the pass budget, a question whose calls keep failing or timing out never holds the head of the queue,
-    // and every question is reached within one rotation (EM#4078). Linear: one scan for the newest, no sort.
+    // Never-asked questions first, then the asked ones least recently asked first, ties in candidate order: with the
+    // pass budget, a question whose calls keep failing or timing out never holds the head of the queue, and every
+    // question is reached in turn (EM#4078). Linear: a stable radix order on the call time, no comparison sort.
     {
       const fresh = plan.filter((p) => !p.entry.lastCallAt);
-      const asked = plan.filter((p) => p.entry.lastCallAt);
-      let newest = -1;
-      for (let i = 0; i < asked.length; i++) if (newest < 0 || asked[i].entry.lastCallAt! > asked[newest].entry.lastCallAt!) newest = i;
-      plan.splice(0, plan.length, ...fresh, ...asked.slice(newest + 1), ...asked.slice(0, newest + 1));
+      const asked = stableByTime(plan.filter((p) => p.entry.lastCallAt), (p) => Date.parse(p.entry.lastCallAt!));
+      plan.splice(0, plan.length, ...fresh, ...asked);
     }
     // A call that fails for the last time also gives up; indexing it ahead leaves at worst an entry with no stall,
     // which the next pass's clearing drops.
