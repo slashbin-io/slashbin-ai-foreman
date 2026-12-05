@@ -121,6 +121,14 @@ export function applyOutcome(cur: UnstickEntry, o: UnstickOutcome, nowMs: number
 
 /** How often the EM is asked which approved epics have no child: its answer is a six-minute board scan. */
 export const EPIC_DECOMPOSE_CHECK_MS = 30 * 60_000;
+/**
+ * How long one unstick pass may keep starting EM sessions. The pass asks every standing question in turn and each
+ * call may run to its session timeout, so an unbounded pass ran 4 h+ (EM#4078, 2026-12-05: twenty `stalled` epic
+ * questions, many timing out) while the epic-decompose scan, which runs only at a pass's start, never ran. Past
+ * the budget no new call starts; the questions not asked wait for the next pass, which scans first. A question
+ * already asked is on its back-off then, so the next pass reaches the rest instead of asking the first ones again.
+ */
+export const UNSTICK_PASS_BUDGET_MS = EPIC_DECOMPOSE_CHECK_MS;
 let lastDecomposeCheck = 0;
 /** Test seam: forget when the last check ran. */
 /**
@@ -421,6 +429,25 @@ async function releaseClosedPrHolds(rt: ForemanRuntime, repoConfig: RepoConfig, 
   }
 }
 
+/**
+ * `items` in ascending `ms` order, equal keys kept in input order, in linear time: a three-pass LSD radix sort on 16-bit
+ * digits of a non-negative epoch-millisecond key (2^48 ms reaches the year 10889). An unparseable key sorts first.
+ */
+export function stableByTime<T>(items: T[], ms: (item: T) => number): T[] {
+  const keys = items.map((it) => { const k = ms(it); return Number.isFinite(k) && k > 0 ? Math.min(Math.floor(k), 2 ** 48 - 1) : 0; });
+  let order = items.map((_, i) => i);
+  for (let shift = 0; shift < 48; shift += 16) {
+    const digit = (i: number) => Math.floor(keys[i] / 2 ** shift) % 65536;
+    const count = new Uint32Array(65537);
+    for (const i of order) count[digit(i) + 1]++;
+    for (let d = 1; d <= 65536; d++) count[d] += count[d - 1];
+    const next = new Array<number>(order.length);
+    for (const i of order) next[count[digit(i)]++] = i;
+    order = next;
+  }
+  return order.map((i) => items[i]);
+}
+
 /** Returns how many EM calls this pass made. Never throws. */
 export async function tryUnstick(
   rt: ForemanRuntime,
@@ -428,8 +455,12 @@ export async function tryUnstick(
   config: AgentConfig,
   base: Logger,
   cycleNumber: number,
-  deps: { comment?: CodeHost["commentOnIssue"]; shutdownRequested?: () => boolean } = {},
+  deps: { comment?: CodeHost["commentOnIssue"]; shutdownRequested?: () => boolean; passBudgetMs?: number; now?: () => number } = {},
 ): Promise<number> {
+  const clock = deps.now ?? Date.now;
+  const passStarted = clock();
+  const budgetMs = deps.passBudgetMs ?? UNSTICK_PASS_BUDGET_MS;
+  let budgetSpent = false;
   const unsticker = roleFor("unstick", config);
   if (!unsticker) return 0;
   const repoName = repoConfig.name;
@@ -595,6 +626,14 @@ export async function tryUnstick(
       }
       if (entry) plan.push({ c, key, where, entry, step: nextStep(entry, c, Date.now(), policy) });
     }
+    // Never-asked questions first, then the asked ones least recently asked first, ties in candidate order: with the
+    // pass budget, a question whose calls keep failing or timing out never holds the head of the queue, and every
+    // question is reached in turn (EM#4078). Linear: a stable radix order on the call time, no comparison sort.
+    {
+      const fresh = plan.filter((p) => !p.entry.lastCallAt);
+      const asked = stableByTime(plan.filter((p) => p.entry.lastCallAt), (p) => Date.parse(p.entry.lastCallAt!));
+      plan.splice(0, plan.length, ...fresh, ...asked);
+    }
     // A call that fails for the last time also gives up; indexing it ahead leaves at worst an entry with no stall,
     // which the next pass's clearing drops.
     const mayGiveUp = (p: (typeof plan)[number]) => p.step === "give-up" || (p.step === "call" && p.entry.attempts + 1 >= UNSTICK_MAX_ATTEMPTS);
@@ -610,6 +649,13 @@ export async function tryUnstick(
       if ((deps.shutdownRequested ?? isShutdownRequested)()) {
         log.info("Shutdown requested: no further EM unstick calls this pass");
         break;
+      }
+      // The pass's budget is spent: no new EM session, so the next pass (and its decompose scan) is not starved. A
+      // give-up still runs: it starts no session.
+      if (clock() - passStarted >= budgetMs) {
+        if (!budgetSpent) log.info(`Unstick pass budget of ${Math.round(budgetMs / 60_000)} min spent: the questions not asked wait for the next pass`);
+        budgetSpent = true;
+        continue;
       }
       // The EM's runner is paused by a refusal (this pass, an earlier one, another repo's): no call until it lifts.
       if (!tryAcquire(EM_UPSTREAM)) continue;
