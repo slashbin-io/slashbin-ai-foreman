@@ -26,7 +26,7 @@ import { getContextVerdict } from "./github/ci-gate.js";
 import { unsignedIssues } from "./github/release-signoff.js";
 import { releaseIssues } from "./release-tracker.js";
 import { ForemanIdentity } from "./github/skip-hold.js";
-import { HUMAN_HOLD_LABEL as HUMAN_LANE_LABEL } from "./paperclip/board.js";
+import { HUMAN_LANE_LABEL } from "./adapters.js";
 
 /** True when `labels` carry both the trigger label and the human-lane label (case-insensitive): two claimants, so no builder. */
 function carriesBothBuilderLabels(labels: readonly string[], triggerLabel: string): boolean {

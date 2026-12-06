@@ -472,3 +472,6 @@ export interface WaitingItem {
    */
   readonly skipped?: boolean;
 }
+
+/** The GitHub label that gives an issue to a named person, not the Foreman; the Foreman never builds an issue that also carries its trigger label. */
+export const HUMAN_LANE_LABEL = "approved-for-human";
