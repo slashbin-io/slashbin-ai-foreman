@@ -19,6 +19,7 @@ export interface IndexPort {
   readonly rowContent: Map<string, RowContent>;
   readonly blockAction: Map<string, string>;
   readonly closedCards: Set<string>;
+  readonly retired: ReadonlySet<string>;
   readonly servedRepos: Set<string>;
   duplicates: Duplicate[];
   keyNow(repo: string): string;

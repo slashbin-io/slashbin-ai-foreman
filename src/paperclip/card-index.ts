@@ -81,6 +81,13 @@ export class CardIndex {
   readonly blockAction = new Map<string, string>();
   /** Task id → its title, description and holders, as the last scan or write left them (`ownsCards`). */
   readonly rowContent = new Map<string, RowContent>();
+  /**
+   * Second cards this process has retired or is retiring. No write reaches one again: a retire
+   * runs beside snapshot passes and stage events, so a move that resolved the card before the
+   * retire must still find it here at its PATCH (SLA-6373, 2026-11-30: cancelled at 23:36:53.612,
+   * then an in-flight stage move put it back in review, assigned to the Foreman).
+   */
+  readonly retired = new Set<string>();
   /** Every second card the last scan found, for housekeeping to retire (`ownsCards`). */
   private readonly dupsByRepo = new Map<string, Duplicate[]>();
   get duplicates(): Duplicate[] { return [...this.dupsByRepo.values()].flat(); }
@@ -478,6 +485,8 @@ export class CardIndex {
       if (left-- <= 0) break; // the rest stay listed and retire on a later pass
       if (!this.mirroredKey(d.repo)) continue;
       const tag = `[duplicate of ${d.winner}] `;
+      // Marked before the PATCH: a move already past its guards checks this at its own PATCH.
+      this.retired.add(d.id);
       const r = await this.env.safeCall("retire duplicate", () => this.env.client.updateIssue(d.id, {
         status: cancelled,
         assigneeAgentId: null,
@@ -491,7 +500,7 @@ export class CardIndex {
         // Only a retired duplicate leaves the list: a failed or capped one persists until it is done.
         const list = this.dupsByRepo.get(d.repo);
         if (list) this.dupsByRepo.set(d.repo, list.filter((x) => x.id !== d.id));
-      }
+      } else this.retired.delete(d.id);
     }
   }
 

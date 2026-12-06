@@ -567,6 +567,8 @@ export class Placement {
    * person's words, or no agent with that login); omitted = the Foreman, as every write is.
    */
   async patch(id: string, body: Record<string, unknown>, commentAuthor?: string | null): Promise<boolean> {
+    // A retired second card is never written again, checked here with nothing awaited before the send.
+    if (this.index.retired.has(id)) return false;
     const r = await this.env.safeCall("update task", () => this.env.client.updateIssue(id, body, { commentAuthor }), id);
     if (r.ok && this.issueLabelId && Array.isArray(body.labelIds) && body.labelIds.includes(this.issueLabelId)) this.issueLabelled.add(id);
     return r.ok;
