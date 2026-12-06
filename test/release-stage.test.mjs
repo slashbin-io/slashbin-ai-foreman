@@ -3016,3 +3016,53 @@ test("withoutShedRows: every retained issue passed -> pass", () => {
   const hold = { kind: "hold", hold: "acceptance-failed", evidence: "e", rows: [{ issue: 5, state: "FAIL" }, { issue: 6, state: "PASS" }, { issue: 7, state: "PASS" }] };
   assert.deepEqual(withoutShedRows(hold, [5], [6, 7]), { kind: "pass", evidence: "e" });
 });
+
+// Tech Lead S2 (pre-release 3.0.0): backfilling announcements for R merged-release waits against I open issues
+// inspected the whole snapshot once per announcement, R x I label reads. It indexes the snapshot once per pass.
+const scaling = async (releases, open) => {
+  const soon = new Date(Math.ceil((Date.now() + 5 * 3_600_000) / 60_000) * 60_000).toISOString();
+  const t0 = new Date(Date.now() - 3_600_000).toISOString();
+  const nums = Array.from({ length: releases }, (_, i) => 1000 + i);
+  const filler = Array.from({ length: open - releases }, (_, i) => 5000 + i);
+  world({
+    issues: [...nums.map((n) => issue(n, "release pending")), ...filler.map((n) => issue(n))],
+    prs: nums.map((n, i) => mergedPr(200 + i, `### Issues included\n- #${n}: Issue ${n}`, MERGE, 60)),
+    compareFiles: 0, prodHead: MERGE,
+  });
+  const blockedIssue = nums[0];
+  const st = gh();
+  st.issues[blockedIssue].labels.push("blocked");
+  writeFileSync(GH_STATE, JSON.stringify(st));
+  for (const [i, n] of nums.entries()) {
+    await seedRelease(rt, repo, { pr: 200 + i, headSha: HEAD, issues: [n], phase: "merged", mergeSha: MERGE, mergedAt: t0, attempts: 0, since: t0, retryAt: soon });
+  }
+  const host = githubCodeHost();
+  const byLabel = {};
+  setCodeHost({ ...host, hasLabel: (i, label) => { byLabel[label] = (byLabel[label] ?? 0) + 1; return host.hasLabel(i, label); } });
+  await run();
+  return { inspections: byLabel.blocked ?? 0, nums, blockedIssue, soon };
+};
+
+test("backfilling R release waits against I open issues inspects `blocked` labels in O(R + I), not R x I (Tech Lead S2)", async () => {
+  const small = await scaling(8, 80);
+  const big = await scaling(16, 160);
+  console.log(`# label inspections: R=8/I=80 -> ${small.inspections}; R=16/I=160 -> ${big.inspections}`);
+  assert.ok(small.inspections <= 4 * 80, `R=8/I=80 inspected ${small.inspections} labels`);
+  assert.ok(big.inspections <= 4 * 160, `R=16/I=160 inspected ${big.inspections} labels`);
+  assert.ok(big.inspections <= 2.2 * small.inspections, `doubling R and I at most doubles the work, a few scans of the snapshot at any size (${small.inspections} -> ${big.inspections}), it does not quadruple it`);
+});
+
+test("the indexed backfill still leaves a blocked issue alone, keeps retryAt, and announces once per retryAt (Tech Lead S2)", async () => {
+  const { nums, blockedIssue, soon } = await scaling(6, 60);
+  for (const n of nums) {
+    assert.equal(waitNotes(n).length, n === blockedIssue ? 0 : 1, `#${n}`);
+  }
+  const rels = await prodReleases();
+  for (let i = 0; i < nums.length; i++) {
+    assert.equal(rels[200 + i].retryAt, soon, "the scheduled time is unchanged");
+    assert.equal(rels[200 + i].waitNoted, soon);
+  }
+  assert.equal(agentCalls().filter((c) => c[1] === "verify").length, 0, "nothing is verified early");
+  await run(2);
+  for (const n of nums) assert.equal(waitNotes(n).length, n === blockedIssue ? 0 : 1, `#${n} is not told again`);
+});

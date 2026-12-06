@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../dist/config.js";
-import { confineStartRefusal } from "../dist/session/confine.js";
+import { confineStartRefusal, createSessionHome, sweepSessionHomes } from "../dist/session/confine.js";
 import { setStateDir, stateDir } from "../dist/state-dir.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -124,9 +124,60 @@ test("AI_AGENT_CONFINE_SESSIONS overrides the file, and a value that is not a bo
   }
 });
 
-test("daemon start sweeps leftover session homes", async () => {
-  mkdirSync(join(homes(), "s-crashed", ".claude"), { recursive: true });
-  writeFileSync(join(homes(), "s-crashed", ".claude", "x.jsonl"), "{}");
+test("the sweep removes a dead daemon's homes and a pre-pid-naming home, and keeps every live daemon's", async () => {
+  const dead = spawnSync(process.execPath, ["-e", "0"]); // an exited child: its pid is no longer running
+  assert.equal(dead.status, 0);
+  const deadPid = dead.pid;
+  const mk = (name) => { mkdirSync(join(homes(), name, ".claude"), { recursive: true }); writeFileSync(join(homes(), name, ".claude", "x.jsonl"), "{}"); };
+  mk(`s-${deadPid}-crash`);
+  mk("s-legacy");
+  mk(`s-${process.ppid}-other-scope`); // another live process (this test's parent): a daemon on another scope
+  mk(`s-${process.pid}-mine`);
   assert.equal(await confineStartRefusal({ confineSessions: true }, { AI_AGENT_CONFINE_BWRAP: stub }), null);
-  assert.ok(!existsSync(homes()), "the stranded home is gone");
+  assert.ok(existsSync(join(homes(), `s-${deadPid}-crash`)), "the start gate itself deletes nothing");
+  await sweepSessionHomes();
+  assert.ok(!existsSync(join(homes(), `s-${deadPid}-crash`)), "the dead daemon's home is gone");
+  assert.ok(!existsSync(join(homes(), "s-legacy")), "an unowned home is gone");
+  assert.ok(existsSync(join(homes(), `s-${process.ppid}-other-scope`)), "a live process's home stays");
+  assert.ok(existsSync(join(homes(), `s-${process.pid}-mine`)), "this daemon's own home stays");
+  rmSync(homes(), { recursive: true, force: true });
+});
+
+test("a created home is named for its owner's pid", async () => {
+  const home = await createSessionHome();
+  assert.match(basename(home), new RegExp(`^s-${process.pid}-`));
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("the sweep runs in the daemon branch only after the PID claim has passed", () => {
+  const cli = readFileSync(join(root, "src", "cli.ts"), "utf8");
+  const daemon = cli.slice(cli.indexOf("// Daemon mode."));
+  const claim = daemon.indexOf("claimPidFile(");
+  const sweep = daemon.indexOf("await sweepSessionHomes()");
+  assert.ok(claim > 0 && sweep > claim, "sweepSessionHomes follows claimPidFile");
+  assert.ok(daemon.indexOf("process.exit(1)", claim) < sweep, "after the refusal's exit");
+});
+
+test("a refused duplicate start leaves the running daemon's session home intact", () => {
+  const cfg = configFile({ confineSessions: true });
+  const repo = JSON.parse(readFileSync(cfg, "utf8")).repos[0].name;
+  const cliState = join(tmp, "dup-state");
+  // A home owned by a live pid, and a PID file naming a live process: a daemon already runs for this scope.
+  const home = join(cliState, "session-homes", `s-${process.pid}-live`);
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  writeFileSync(join(home, ".claude", "x.jsonl"), "{}");
+  const pidFile = join(root, `.agent-${repo}.pid`);
+  writeFileSync(pidFile, String(process.pid));
+  try {
+    const vars = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FOREMAN_GITHUB_TOKEN: "test-fake",
+      GH_TOKEN: "", GITHUB_TOKEN: "", AI_AGENT_CONFINE_BWRAP: stub, FOREMAN_STATE_DIR: cliState };
+    for (const k of Object.keys(vars)) if (k.startsWith("AI_AGENT_") && k !== "AI_AGENT_CONFINE_BWRAP") delete vars[k];
+    const run = spawnSync(process.execPath, [join(root, "dist", "cli.js"), "--config", cfg, "--repo", repo],
+      { cwd: tmp, env: vars, encoding: "utf8", timeout: 60_000 });
+    assert.equal(run.status, 1, `exit ${run.status}\n${run.stdout}\n${run.stderr}`);
+    assert.match(run.stdout + run.stderr, /A daemon is already running for this scope/);
+    assert.ok(existsSync(join(home, ".claude", "x.jsonl")), "the running daemon's home is untouched");
+  } finally {
+    rmSync(pidFile, { force: true });
+  }
 });

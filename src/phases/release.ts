@@ -329,12 +329,21 @@ export function withoutShedRows(v: Verdict, shed: readonly number[], retained: r
   return { ...v, ...(rows.length > 0 ? { rows } : { rows: undefined }) };
 }
 
-/** The release's issues a write may touch: not blocked by a person (an SRE sweep hold was already taken over). */
-async function writable(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<number[]> {
-  const blocked = new Set(
+/** The open issues a person blocked: one inspection of the snapshot, shared by every release a pass writes to. */
+async function blockedByPerson(repoConfig: RepoConfig, logger: Logger): Promise<Set<number>> {
+  return new Set(
     (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger))
       .filter((i) => codeHost().hasLabel(i, repoConfig.github.blockedLabel)).map((i) => i.number),
   );
+}
+
+/**
+ * The release's issues a write may touch: not blocked by a person (an SRE sweep hold was already taken over).
+ * `blockedSet` is the pass's one indexed snapshot (`blockedByPerson`): a caller writing to many releases passes it,
+ * so each release costs its own members, never the whole snapshot (O(releases + issues), not their product).
+ */
+async function writable(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger, blockedSet?: ReadonlySet<number>): Promise<number[]> {
+  const blocked = blockedSet ?? await blockedByPerson(repoConfig, logger);
   const skip = rel.issues.filter((n) => blocked.has(n));
   if (skip.length > 0) logger.info(`Release PR #${rel.pr}: leaving ${skip.map((n) => `#${n}`).join(", ")} alone (blocked by a person)`);
   return rel.issues.filter((n) => !blocked.has(n));
@@ -1276,9 +1285,10 @@ async function settleWait(
  */
 async function announceWait(
   rt: ForemanRuntime, repoConfig: RepoConfig, rel: ProdRelease, v: Extract<Verdict, { kind: "wait" }>, logger: Logger,
+  blockedSet?: ReadonlySet<number>,
 ): Promise<void> {
   if (rel.waitNoted === v.retryAt) return;
-  const issues = await writable(repoConfig, rel, logger);
+  const issues = await writable(repoConfig, rel, logger, blockedSet);
   if (!(await putRelease(rt, repoConfig, { ...rel, waitNoted: v.retryAt }, logger))) return;
   const at = utcMinute(v.retryAt);
   const stated = statedReason(v.reason, v.hold);
@@ -1941,11 +1951,14 @@ export async function tryRelease(
   // saved before waits were announced: say so now, once. It is not an action: nothing is verified early and the
   // time is unchanged. A wait past 24 hours is converted above instead, never announced, unless its booking failed:
   // each announcement reads the repo's open issues, so announcing a backlog of far waits is releases x backlog.
-  for (const w of current.filter((r) => r.phase === "merged" && r.retryAt && !due(r.retryAt) && r.waitNoted !== r.retryAt
-    && (unbooked.has(r.pr) || (ready(r) && !far(r))))) {
+  const toAnnounce = current.filter((r) => r.phase === "merged" && r.retryAt && !due(r.retryAt) && r.waitNoted !== r.retryAt
+    && (unbooked.has(r.pr) || (ready(r) && !far(r))));
+  // The snapshot is indexed once for the whole backfill; a failed read leaves it unset and each announcement reads it itself.
+  const blockedIndex = toAnnounce.length > 1 ? await blockedByPerson(repoConfig, rlog).catch(() => undefined) : undefined;
+  for (const w of toAnnounce) {
     try {
       const evidence = await evidenceFor(repoConfig, w.pr, rlog);
-      await announceWait(rt, repoConfig, w, { kind: "wait", retryAt: w.retryAt!, hold: "", ...(evidence ? { evidence } : {}) }, rlog);
+      await announceWait(rt, repoConfig, w, { kind: "wait", retryAt: w.retryAt!, hold: "", ...(evidence ? { evidence } : {}) }, rlog, blockedIndex);
     } catch (err) {
       rlog.warn(`Release PR #${w.pr}: could not announce its wait: ${errText(err)}`);
     }
