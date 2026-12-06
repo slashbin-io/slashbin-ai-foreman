@@ -326,10 +326,13 @@ async function runStage(
     // --- Review open feature PRs (invokes the configured review skill). The
     //    outcome-label reconcile (reviewLabelReconcile) runs inside tryReview. ---
     case "review":
-      // Every open PR's structural state is read first, whether or not the review will be offered it: a
-      // BEHIND head is updated (strict protection never clears it by waiting) and any other refusal repeated
-      // across cycles warns. Best effort: a failed read never blocks the review.
-      try { await codeHost().sweepOpenPrStates(repoConfig.githubRepo, repoConfig.baseBranch, repoConfig.productionBranch, repoConfig.repoPath, base); } catch { /* the next cycle retries */ }
+      // Every open Foreman-owned PR's structural state is read first, whether or not the review will be offered
+      // it: a BEHIND head is updated (strict protection never clears it by waiting) and any other refusal repeated
+      // across cycles warns. Best effort: a failed read never blocks the review. A sync-only repo's PRs are people's:
+      // its review lane is the intake alone and writes to no branch, so it is never swept.
+      if (!repoConfig.syncOnly) {
+        try { await codeHost().sweepOpenPrStates(repoConfig.githubRepo, repoConfig.baseBranch, repoConfig.productionBranch, repoConfig.repoPath, base, repoConfig); } catch { /* the next cycle retries */ }
+      }
       if (await tryReview(rt, repoConfig, config, base, cycleNumber, events)) processed++;
       break;
 

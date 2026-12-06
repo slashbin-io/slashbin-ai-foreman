@@ -8,7 +8,7 @@ import type { RepoConfig } from "./config.js";
 
 export const DEFAULT_BRANCH_PREFIX = "foreman/";
 
-type OwnershipConfig = Pick<RepoConfig, "featureBranch"> & { branchPrefix?: string };
+export type OwnershipConfig = Pick<RepoConfig, "featureBranch"> & { branchPrefix?: string };
 
 /** The configured prefix; the default when the config predates it. Never empty. */
 export function branchPrefixOf(config: { branchPrefix?: string }): string {

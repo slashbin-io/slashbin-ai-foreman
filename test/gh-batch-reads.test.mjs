@@ -46,7 +46,7 @@ test("the sweep of many repos is one GraphQL read, and a pass inside the window 
   } }));
   await fleetState.openPrs("a/x"); await fleetState.openPrs("a/y"); await fleetState.openPrs("a/z");
   writeFileSync(log, "");
-  for (let pass = 0; pass < 3; pass++) for (const r of ["a/x", "a/y", "a/z"]) await sweepOpenPrStates(r, "develop", "main", tmpdir(), logger);
+  for (let pass = 0; pass < 3; pass++) for (const r of ["a/x", "a/y", "a/z"]) await sweepOpenPrStates(r, "develop", "main", tmpdir(), logger, { featureBranch: "features", branchPrefix: "f" });
   assert.deepEqual(calls(), ["api graphql -f"], "nine repo passes, one GraphQL read, no pr list");
 });
 
@@ -60,11 +60,11 @@ test("a repo the batch could not read, and a write to a repo, fall back to a liv
   const { dropSweepSnapshot } = await import("../dist/github/sweep-snapshot.js");
   dropSweepSnapshot();
   writeFileSync(log, "");
-  await sweepOpenPrStates("a/y", "develop", "main", tmpdir(), logger);
+  await sweepOpenPrStates("a/y", "develop", "main", tmpdir(), logger, { featureBranch: "features", branchPrefix: "f" });
   assert.deepEqual(calls().map((c) => c.split(" ").slice(0, 2).join(" ")), ["api graphql", "pr list"], "a/y was not in the batch: read live");
   writeFileSync(log, "");
   dropSweeps("a/x");
-  await sweepOpenPrStates("a/x", "develop", "main", tmpdir(), logger);
+  await sweepOpenPrStates("a/x", "develop", "main", tmpdir(), logger, { featureBranch: "features", branchPrefix: "f" });
   assert.deepEqual(calls().map((c) => c.split(" ").slice(0, 2).join(" ")), ["pr list"], "a written repo reads live until the next window");
 });
 
