@@ -6,6 +6,9 @@
 
 - [When a PR is reviewed](#when-a-pr-is-reviewed)
 - [The CI gate](#the-ci-gate)
+- [Empty diffs and review attempts](#empty-diffs-and-review-attempts)
+- [Review-only repos (intake)](#review-only-repos-intake)
+- [The review bar](#the-review-bar)
 - [QA before the merge](#qa-before-the-merge)
 - [Outcome-label reconciliation](#outcome-label-reconciliation)
 - [Declaring a deliberate hold](#declaring-a-deliberate-hold)
@@ -63,6 +66,32 @@ called, the Foreman reads the PR's checks (`src/github/ci-gate.ts`):
   `pr pending actions`. This is allowed `backoff.maxCiBounces` times (default 2) since the last review;
   after that the PR is reviewed anyway, so a reviewer sees it.
 - **Green, or no checks**: review proceeds.
+
+## Empty diffs and review attempts
+
+A PR that changes no files against `baseBranch` is not reviewed: it goes to revise with a
+comment (marker `<!-- foreman-empty-diff sha=<head> -->`, once per head) that points the builder at the
+newest `**EM scope ruling`. A review of one PR head is admitted at most 3 times
+(`MAX_REVIEW_ATTEMPTS_PER_HEAD`, `src/step-attempts.ts`), counted on the PR's record before it starts; a
+forced re-judge (a PR returned to review with no new commit) has its own count of 3. After that the PR is
+held for the EM (`needs-ruling`) until a push or a scope ruling resumes it.
+
+## Review-only repos (intake)
+
+A repo whose registry process mode is `review-only` is never built or merged by the Foreman, yet each
+open PR head needs the Tech Lead's `techlead/review` commit status. On such a repo the review lane runs
+intake instead of the review above (`src/review-intake.ts`): for each open head with no status, a `pending`
+one older than `reviewMaxDurationMs`, or a `failure` that is not a REQUEST_CHANGES verdict, it offers the head to
+the Tech Lead (`review-pr --sha <head> --no-merge`), one head per pass and at most 3 offers per head. The Tech
+Lead writes every status; the Foreman writes none. It warns once per repo when no ruleset requires the
+status as a merge gate. A registry that cannot answer skips the repo.
+
+## The review bar
+
+Before an implement or revise session starts, the Foreman reads the Tech Lead's published review bar
+(`bar/published/` on `develop` of the Tech Lead's repo, `src/github/review-bar.ts`) and puts it in the
+prompt, so the builder meets what the reviewer will apply. It fails closed: with no bar, no session
+starts (`src/review-bar.ts`).
 
 ## QA before the merge
 
@@ -139,6 +168,7 @@ value wins. Every key in full: [configuration.md#review-phase](configuration.md#
 | `reviewModel` | — | Model override for review runs (independent of `model`) |
 | `reviewMaxTurns` | `200` | Max turns (review + verify is long-running) |
 | `reviewMaxDurationMs` | `3600000` (60 min) | Max review duration |
+| `reviewCheckoutRoot` | `~/.foreman/review-checkouts` | Where the review's managed checkout of the repo lives. Env: `AI_AGENT_REVIEW_CHECKOUT_ROOT` |
 | `reviewAllowedTools` | `Read, Write, Edit, Bash, Glob, Grep, WebFetch` (a deployment adds its MCP servers in `.ai-agent.json`) | Tool surface for the review skill |
 | `reviewerLogin` | — | GitHub login the review runs as (freshness guard). Unset = a verdict by any reviewer counts as current |
 | `reviewLabelReconcile` | `true` | Set the outcome label from the run's own trailer when the skill merged without labeling. Env: `AI_AGENT_REVIEW_LABEL_RECONCILE` |

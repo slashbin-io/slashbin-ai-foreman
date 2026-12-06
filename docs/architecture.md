@@ -50,7 +50,7 @@ the EM) is a **plugin** behind one contract, `src/plugins/contract.ts`.
 
 Every state change is a named move in `src/lifecycle.ts`, emitted once through
 `src/work-source.ts`. The **work source** (GitHub issues today) turns each move into its
-labels; every enabled **observer** (the optional Paperclip board, the metrics log) hears
+labels; every enabled **observer** (the optional Paperclip board, the metrics log, OpenTelemetry traces) hears
 the same event, best-effort, and an observer that fails never stops the Foreman. The
 full picture: [lifecycle.md](lifecycle.md).
 
@@ -76,6 +76,12 @@ plugin. Each plugin, its roles and the key that turns it on: [README](../README.
 | `qa` | Checks a change before or after merge, for the repos it covers | `qaFor(repo, config)` | Optional |
 | `unstick` | Takes stuck work to someone who can move it | `roleFor("unstick", config)` | Optional |
 | `changeSignal` | Says which repos changed since a cursor, so quiet ones skip polling ([plugins](plugins.md)) | `changeSignal()` | Optional |
+
+A plugin also carries a `catalog` entry (its purpose, the setting that turns it on, what it needs,
+what happens when it is off), the source of [capabilities.md](capabilities.md). A plugin that fills
+several roles may implement `fills(role, config)` to take only some of them (GitHub as work source,
+as code host, or both). Plugins named in the config's `plugins` list are imported at startup and
+registered after the built-ins ([plugins.md](plugins.md)).
 
 With no work source or no code host, startup refuses (exit 78) and `npm run doctor`
 fails. A stage whose agent role has no plugin does not run, and startup warnings read
@@ -111,6 +117,8 @@ The built-in plugins:
 - **Metrics** (`metrics.ts`) is an observer, off unless `metrics.enabled`. It logs each
   work item's events to a local SQLite file, and adds `metrics:report`
   ([metrics.md](metrics.md)).
+- **OpenTelemetry** (`otel.ts`) is an observer, off unless `otel.enabled`. It exports one trace
+  per agent session over OTLP/HTTP and never decides anything ([otel.md](otel.md)).
 - **Agents**, each on when its path key is set: the Tech Lead is the `reviewer`
   (`tech-lead.ts`, `techLeadPath`), the SRE the `verifier` and `deployer` (`sre.ts`,
   `srePath`), slashbin_ai_qa the `qa` (`qa.ts`, `qaPath`, covering `qaRepos`) and the EM
@@ -149,7 +157,8 @@ There is no local state file. What the Foreman must remember across restarts is 
   never re-runs a failed or held issue.
 - On GitHub (`src/github/record-store.ts`), a record is one marker comment
   (`<!-- foreman:record v1 -->`, JSON inside) written by the Foreman's own login and
-  edited in place. A repo's record sits on one closed anchor issue the Foreman creates.
+  edited in place. A repo's record sits on one closed anchor issue the Foreman creates. A write
+  carries the comment's ETag, so a re-read after a restart is a free 304.
   `src/record-store.ts` holds the source-neutral pieces and an in-memory store.
 - `src/legacy-records.ts` is a one-time import: a leftover `.agent-state.json` from an
   older install is moved into records on a repo's first pass and then deleted.
@@ -171,7 +180,8 @@ Local files are caches or logs, safe to delete: the GitHub snapshot cache
 
 In memory only, reset on restart (safe: it only retries sooner or repeats one note): the
 per-phase memory (`src/phase-memory.ts`: failure counts, waits, "already announced" sets),
-the upstream back-off state, and the locks.
+the upstream back-off state, the GitHub quota guard (`src/gh-budget.ts`), the short read memo
+(`src/read-memo.ts`), the stall clock's per-pass state, and the locks.
 
 ## The runtime
 
@@ -244,6 +254,19 @@ src/
 ├── foreman-branch.ts  # Per-issue branch naming and the one ownership test
 ├── backoff.ts         # Every retry wait: the `backoff` config block and the one formula
 ├── upstream-backoff.ts # Daemon-wide GitHub / Claude limit back-off
+├── refusal.ts         # A runner that refused work (limit, no tokens) told apart from one that failed
+├── gh-budget.ts       # Proactive GitHub quota guard: an idle lane naps longer when quota runs low
+├── gh-usage.ts        # Per-interval count of spawned gh processes, by quota bucket
+├── read-memo.ts       # Short-lived memo for GitHub reads several lanes repeat
+├── step-attempts.ts   # STEP_INPUTS and the per-input attempt ledger
+├── stall-clock.ts     # One start per stall; the `stalled` unstick kind (dark: FOREMAN_STALL_CLOCK)
+├── stage-stalls.ts    # Stage stalls: a card waiting in a stage nobody else covers gets an owner
+├── unstick.ts         # The unstick kinds, lifecycles and the alert shape
+├── unblock.ts         # The blocked queue's way out: checks that a block's cause is gone
+├── review-intake.ts   # Review-only repos: offer each open head to the Tech Lead
+├── review-bar.ts      # The Tech Lead's published review bar, put in builder prompts (fail closed)
+├── review-checkout.ts # The review's managed checkout of a repo
+├── contract/          # The versioned result and usage contracts agents are held to
 ├── onboarding.ts      # A repo's missing labels, created before its first lane pass
 ├── skill-sync.ts      # Each repo's skill copies kept on a golden source
 ├── claude-trust.ts    # Claude Code workspace trust for every checkout

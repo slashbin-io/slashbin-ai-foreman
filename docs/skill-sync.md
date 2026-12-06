@@ -27,8 +27,11 @@ with its next approved issue, in that issue's own PR.
 - **Syncs at implement time.** When an approved issue is picked up for a stale repo,
   the Foreman's code (never the session) copies the golden files byte for byte into
   the checkout, under the checkout lock.
-  - It commits them on the local base branch; the issue's own branch is cut from it, and the base is moved back once the session ends:
-    `chore(skills): sync <names> from <source>@<version> (#<issue>)`.
+  - It commits them on the local base branch as
+    `chore(skills): sync <names> from <source>@<version> (#<issue>)`. The session is handed that commit's
+    sha as its start ref (`FOREMAN_START_REF`), so the issue's own branch is cut from it, not from the
+    local base. When the session ends the local base is moved back to `origin/<base>`, whether or not
+    the commit was pushed (`settleSkillSync`, `src/skill-sync.ts`).
   - Skill files are added with `git add --force`, so a repo that ignores `.claude/` still gets
     them, and a file the golden no longer has is removed. The commit skips repo hooks
     (`--no-verify`): it is a reviewed copy, and CI still runs on the PR.
@@ -41,8 +44,8 @@ with its next approved issue, in that issue's own PR.
   - the checkout has uncommitted changes, or local commits that origin doesn't have
   - any git step fails (a warning is logged; the index and the skill files are put back exactly
     as found, so a failed sync never leaves uncommitted changes that would block the next one)
-- **Leaves no strays.** If the session pushes nothing, the sync commit is taken back
-  off the local branch, and the next issue syncs again.
+- **Leaves no strays.** The sync commit never stays on the local base: if the session pushed
+  nothing, it is dropped and the next issue syncs again.
 - **Not in revise.** A revision answers review using the skill it was built with.
 - **Doctor.** `npm run doctor` shows WARN for each repo whose copy is behind, reading
   refs as last fetched.

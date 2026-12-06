@@ -515,7 +515,9 @@ carries none: the session runs on the seat that already holds the card. On a car
 owns (\`ownsCards\`), the description gets the same action as a third line,
 \`Next: <role name> — <action>\`. SLA-1550 (2026-10-15): a card reached the EM at
 \`pendingVerification\` saying only "Dev verification passed" and "approved", and the release
-gate sat.
+gate sat. A card at \`pendingVerification\` whose issue carries the shipped-dark label gets a
+variant (\`shippedDark\`): the code is in production with its flag off, so the action is to hold it
+on its enablement, naming the step and its owner, and to sign it when that step is done.
 
 ### Live sessions
 
@@ -558,11 +560,13 @@ Release the block on GitHub, where the Foreman looks, and the card follows on it
 A card labelled ${code(HUMAN_HOLD_LABEL)} waits on a person, not on a stage's owner. The plugin
 never reads GitHub; the work source's cards carry each open issue's labels, and the card sync
 (\`syncCard\` in \`snapshot-sync.ts\`, with \`ownsCards\` on) asks \`assigneeFor(cfg, { labels, repo })\` in
-\`board.ts\` who holds a card that is in no lifecycle stage. A closed card stays nobody's.
+\`board.ts\` who holds a card that is in no lifecycle stage, or at the \`blocked\` stage with a
+\`personHoldLabels\` label. A closed card stays nobody's.
 
 | The item | Assignee |
 |---|---|
 | labelled ${code(HUMAN_HOLD_LABEL)} | the Paperclip user \`humanUserId\` |
+| at the \`blocked\` stage, labelled with a key of \`personHoldLabels\` | that label's user (the first in config order when several match); the label or \`blocked\` coming off returns the card to its normal placement |
 | anything else | no assignment: the stage's owner holds it |
 
 Paperclip allows one assignee, so the answer sets \`assigneeUserId\` and leaves

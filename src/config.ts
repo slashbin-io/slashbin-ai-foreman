@@ -137,8 +137,9 @@ export const configSchema = z.object({
   skillOverlayPath: z.string().optional(),
   // The same, for the revise prompt.
   revisionSkillOverlayPath: z.string().optional(),
-  // A full custom prompt template in place of the built-in one (docs/skills.md "Prompt
-  // template variables"). The Foreman adds nothing to it.
+  // A full custom implement prompt in place of the built-in one, sent as written with no
+  // placeholder substitution (docs/skills.md "Prompt template variables"). The overlay, review
+  // bar and branch protocols are still appended.
   prompt: z.string().optional(),
 
   // --- Multi-repo ---

@@ -37,9 +37,11 @@ The CLI itself: `node dist/cli.js [--config <path>] [--repo <name>] [--once]`, a
 `restart` go through `systemctl --user` (unit name `slashbin-foreman.service`, or
 `FOREMAN_SYSTEMD_UNIT`), and `scripts/restart-drained.sh` restarts it through the drain
 and exits 0 only once the new process logs `Daemon starting` (it waits up to 70 minutes,
-and refuses first if the checkout is not `origin/features`, `dist/build-info.json` names a
-commit other than the checked-out
-commit, `node_modules` is a symlink, or `dist/config.js` cannot load).
+and refuses first if `origin/features` cannot be fetched or the checkout is not at it,
+`dist/build-info.json` names a commit other than the checked-out commit, `node_modules` is a
+symlink, `dist/config.js` cannot load, or `tsc --noEmit` fails). It defaults the user bus
+variables, so it also works from a plain shell, and warns if the drain window elapses
+before the new daemon starts.
 
 The daemon writes `.agent[-<repo>].pid` itself at startup, before it does any
 work — not just when launched via `npm start`. A daemon started any other way
@@ -64,7 +66,8 @@ want a different window, for example a fast, work-destroying stop.
 source's records: one comment per issue or PR, written by the Foreman's own login, and a
 closed bookkeeping issue per repo (created on first save) for repo-level state. A restart,
 or a different machine, picks up where it left off. The only local files are
-`.github-state.json`, a snapshot cache that is rebuilt if lost, and, on a machine upgraded
+`.github-state.json` (the fleet-state snapshot) and `.github-records.json` (a cache of the
+records), both rebuilt if lost, and, on a machine upgraded
 from the old release, the legacy `.agent-state.json`, which is imported once and then
 deleted ([upgrading.md](upgrading.md#what-happens-to-existing-state-on-first-start)).
 Both live in the state directory: the daemon's working directory, or `FOREMAN_STATE_DIR`
@@ -79,12 +82,18 @@ The daemon exits 78 (`EX_CONFIG`: a restart cannot fix it, and the example unit'
   to `github`; any other value is refused), `src/cli.ts`;
 - `dist/` was built from an uncommitted tree, or the build stamp is missing
   (`dist/build-info.json`, written by `npm run build`), `src/build-info.ts`;
+- the metrics log is enabled (`metrics.enabled`) and the company-record shipper's
+  environment is missing (not checked in `--once`), `src/credentials.ts`;
+- `confineSessions` (default true) is on and the sandbox cannot start: `bubblewrap` is
+  missing, or github.com does not resolve inside it (daemon mode only),
+  `src/session/confine.ts`;
 - a required GitHub token is unset (`FOREMAN_GITHUB_TOKEN` always, `EM_GITHUB_TOKEN` when
   `emRepoPath` is set), or GitHub answers 401 for it, `src/credentials.ts`. This runs after the
   work-source and code-host check and before the PID file is claimed, in `--once` too. When GitHub cannot be
   reached to check a token, it logs a warning and starts anyway.
 
-It exits 1 when the PID file names a live process, and a leftover `profile` key stops startup.
+It exits 1 when the PID file names a live process, when the config is invalid or a leftover
+`profile` key is present, and when `--repo` names a repo not in the config.
 
 ## Back-offs
 
@@ -95,11 +104,12 @@ and only trouble that lasts gets the long ones.
 
 | Group | When it waits | Default waits |
 |---|---|---|
-| `skip` | The implement session declined an issue on purpose | 5 min, doubling to 4 h |
+| `skip` | The implement session declined an issue on purpose | Held until the issue changes; `maxAttempts` 3, then a person. `hold: false` is the timed retry, 5 min doubling to 4 h |
 | `verifyRetry` | A dev verification failed (`maxAttempts` 3, then a person) | 10 min, then 20 min |
 | `agentUnavailable` | The Tech Lead or the SRE could not run at all | 2 min, doubling to 30 min |
 | `repoFailure` | A repo's sessions failed `maxFailures` (2) times in a row | 5 min, doubling to 1 h |
 | `upstream` | GitHub's rate limit or Claude's session limit refused work | 2 min, doubling to 1 h |
+| `search` | GitHub's search bucket (30 requests a minute) refused work | 65 s, doubling to 5 min |
 | `gh` | One `gh` call failed on a network error or 5xx (`maxAttempts` 3) | 1 s, then 3 s |
 
 Override only what you need; the rest keep their defaults. Every field also has an env
@@ -117,7 +127,8 @@ override, e.g. `AI_AGENT_BACKOFF_SKIP_BASE_MS`.
 
 The older top-level `skipBackoffMs`, `upstreamBackoffBaseMs` and `upstreamBackoffCapMs`
 still work. Every group (including `approvedUnmerged`, `releaseRetry`,
-`prodVerifyRetry`, `handoff`, `paperclip` and `registry`), field and env name: [configuration.md](configuration.md#back-offs).
+`prodVerifyRetry`, `policyBlock`, `handoff`, `paperclip` and `registry`), the standalone
+`predeployStopRecheckMs`, `holdMaxAgeMs`, `stuckMergeGraceMs` and `maxCiBounces`, field and env name: [configuration.md](configuration.md#back-offs).
 
 Code: `src/backoff.ts`.
 
@@ -133,39 +144,33 @@ Code: `src/backoff.ts`.
 
 ## GitHub API budget
 
-Each poll cycle spends **one GraphQL request per repo** for issue discovery. GitHub's
-GraphQL limit is **5,000 requests/hour per token**, so the discovery floor is:
+Discovery is one bulk GraphQL query for the whole fleet, not one per repo. The fleet state
+(`src/github-state.ts`) is refreshed in full at startup and every `fullRefreshMs` (15 min),
+with cheap delta refreshes between, and a repo a change signal reports quiet is skipped.
+GitHub's GraphQL limit is **5,000 points/hour per token**. The daemon logs
+`estDiscoveryGraphQlPerHour` on startup, an estimate of the discovery spend; check it
+against 5,000 after adding repos or lowering the poll interval. Merges, reviews and
+promotions spend more, but only when there is work.
 
-```
-repos × (3600000 / pollIntervalMs)   requests/hour
-```
+What keeps the spend down:
 
-The daemon logs this as `estDiscoveryGraphQlPerHour` on startup — check it against
-5,000 after adding repos or lowering the poll interval. 20 repos at a 60 s interval is
-1,200/hour; the same 20 repos would need an interval under ~15 s before discovery alone
-threatened the ceiling. Merges, reviews, and promotions spend additional requests on
-top, but only when there is work.
-
-This budget is why the discovery phases share **one open-issue snapshot per repo per
-cycle** rather than issuing a query per label. Before that change, six lookups each ran
-their own `gh issue list` — 20 repos on a 60 s interval came to ~7,200 requests/hour,
-which permanently exhausted the token and made roughly one lookup in six fail. A failed
-lookup silently skips that phase for that repo that cycle, so `approved` issues sat
-unimplemented with nothing but generic errors in the log.
-
-Two consequences worth knowing:
-
+- **One snapshot per repo per cycle.** The discovery phases share one open-issue snapshot
+  instead of a query per label. `issueSnapshotLimit` (default 500) caps the open issues
+  fetched; it must exceed a repo's open-issue count, and truncation is logged.
+- **A read memo.** The same question asked twice in one pass is answered once.
+- **`laneIntervalsMs`** bounds the lanes that poll REST per repo.
+- **The budget guard** (`src/gh-budget.ts`). It reads GitHub's `rate_limit` endpoint once a
+  minute (that call is free). When the GraphQL or core quota falls below a 40% reserve, an
+  idle lane's nap is stretched, by up to 8 times.
 - **Keep `issueCacheTtlMs` below `pollIntervalMs`**, or a cycle can be served entirely
   from the previous cycle's snapshot and an externally-applied `approved` label waits an
   extra cycle. The daemon warns at startup if you cross that line.
-- **Rate-limit rejections are logged as `[gh] RATE LIMIT EXHAUSTED`** and are
-  deliberately not retried — the budget is already spent. If you see them, raise
-  `pollIntervalMs` or reduce the repo count.
 
-Idle spend (no work in flight) is also bounded by the fleet-state refresh (at most one bulk query per
-30 s, and none for a repo a change signal reports quiet), by `laneIntervalsMs` for the lanes that
-poll REST per repo, and by the verify scan no longer forcing a refresh on every pass. See
-[plugins](plugins.md).
+Rate-limit rejections are logged as `[gh] RATE LIMIT EXHAUSTED` and are deliberately not
+retried: the budget is already spent. They pause work on the `upstream` back-off (a search
+trip on `search`). If you see them, raise `pollIntervalMs` or reduce the repo count.
 
-`issueSnapshotLimit` (default 500) caps the open issues fetched per snapshot; it must
-exceed a repo's open-issue count, and truncation is logged.
+**Where it went.** Once an hour the daemon logs a `gh-usage` line: call counts, a
+breakdown per endpoint and per caller, the GraphQL points spent on fleet state against
+the bucket's measured use, and the EM unstick counts (`src/gh-usage.ts`). Read it before
+guessing which stage is spending.
