@@ -88,6 +88,26 @@ export class CardIndex {
    * then an in-flight stage move put it back in review, assigned to the Foreman).
    */
   readonly retired = new Set<string>();
+  /** Writes to a card that are sent and not yet answered, so a retire can wait them out. */
+  private readonly inflight = new Map<string, Set<Promise<unknown>>>();
+
+  /**
+   * The one gate every write to a card goes through: refused for a retired card, checked with
+   * nothing awaited before the send, and tracked until answered so a retire lands after it.
+   */
+  async write<T>(id: string, send: () => Promise<T>): Promise<T | null> {
+    if (this.retired.has(id)) return null;
+    const sent = send();
+    let set = this.inflight.get(id);
+    if (!set) this.inflight.set(id, (set = new Set()));
+    set.add(sent);
+    try {
+      return await sent;
+    } finally {
+      set.delete(sent);
+      if (!set.size) this.inflight.delete(id);
+    }
+  }
   /** Every second card the last scan found, for housekeeping to retire (`ownsCards`). */
   private readonly dupsByRepo = new Map<string, Duplicate[]>();
   get duplicates(): Duplicate[] { return [...this.dupsByRepo.values()].flat(); }
@@ -485,8 +505,10 @@ export class CardIndex {
       if (left-- <= 0) break; // the rest stay listed and retire on a later pass
       if (!this.mirroredKey(d.repo)) continue;
       const tag = `[duplicate of ${d.winner}] `;
-      // Marked before the PATCH: a move already past its guards checks this at its own PATCH.
+      // Marked first, so no new write is sent; then every write already sent is answered before the
+      // cancel, so none can land after it (SLA-6373).
       this.retired.add(d.id);
+      for (let set; (set = this.inflight.get(d.id)); ) await Promise.allSettled([...set]);
       const r = await this.env.safeCall("retire duplicate", () => this.env.client.updateIssue(d.id, {
         status: cancelled,
         assigneeAgentId: null,
