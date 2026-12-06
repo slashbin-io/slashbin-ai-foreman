@@ -45,6 +45,9 @@ import { backoffDelay, backoffSettings } from "./backoff.js";
 /** `"github"`, or a runner's configured name. */
 export type Upstream = string;
 
+/** The EM's own runner as an upstream. */
+export const EM_UPSTREAM: Upstream = "EM";
+
 /** Thrown by `runGhAsync` while GitHub is backing off — no `gh` process was spawned. */
 export class UpstreamBackoffError extends Error {
   constructor(message: string) {
@@ -165,6 +168,15 @@ function schedule(u: Upstream, windowMs: number): void {
   s.timer.unref?.();
 }
 
+/**
+ * GitHub's search bucket refills every minute (docs.github.com/en/rest/search/search#rate-limit), so a search trip
+ * waits one minute and a bit, then probes resources.search; the hour-scale upstream window is for core and GraphQL.
+ * 2026-11-18: search trips took the hour window and stopped every lane each hour after a restart.
+ */
+/** A search-bucket trip waits on the `search` group, never `upstream`'s. */
+const searchWindow = (consecutive: number): number => backoffDelay(consecutive, backoffSettings().search);
+const searchTrip = (u: Upstream): boolean => u === "github" && stateOf(u).trippedResource === "search";
+
 function enter(u: Upstream, reason: string, resetAtMs?: number): void {
   const s = stateOf(u);
   const now = Date.now();
@@ -174,7 +186,7 @@ function enter(u: Upstream, reason: string, resetAtMs?: number): void {
   s.state = "blocked";
   s.probeOut = false;
   s.resetAtMs = resetAtMs !== undefined && resetAtMs > now ? resetAtMs : undefined;
-  const windowMs = windowFor(s.consecutive);
+  const windowMs = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
   schedule(u, windowMs);
   notify(`Foreman backing off ${nameOf(u)} for ${formatDuration(windowMs)} — ${reason}`, "warn");
   // Not awaited: the state machine is synchronous and must not wait on an
@@ -191,7 +203,8 @@ function extend(u: Upstream, resetAtMs?: number): void {
   s.probeOut = false;
   const stated = resetAtMs !== undefined && resetAtMs > now ? resetAtMs : undefined;
   s.resetAtMs = u !== "github" ? stated : undefined;
-  const windowMs = Math.max(windowFor(s.consecutive), stated !== undefined ? stated - now : 0);
+  const base = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
+  const windowMs = Math.max(base, stated !== undefined ? stated - now : 0);
   schedule(u, windowMs);
   notify(
     `Foreman still limited by ${nameOf(u)} — backing off ${formatDuration(windowMs)} (until ${formatClock(now + windowMs)})`,
@@ -343,3 +356,49 @@ export function reportRunResult(u: Upstream, limited: boolean, reason?: string, 
   if (limited) extend(u, resetAtMs);
   else clear(u);
 }
+
+/** Epoch ms of each recent policy block, per runner, across cards: the burst counter. */
+const policyBlocks = new Map<Upstream, number[]>();
+
+/** Test hook: forget every counted policy block. */
+export function resetPolicyBlocks(): void { policyBlocks.clear(); }
+
+/**
+ * Report a finished launch on runner `u` with what `detectRefusal` found (or nothing). An account limit is
+ * `reportRunResult(limited)`. A policy block is NOT a runner limit: it never pauses the runner by itself (the caller
+ * holds the one card), but `backoff.policyBlock.threshold` of them within `windowMs` escalate to the shared back-off,
+ * because a burst of blocks is the pattern that got a customer's model rate-limited. Returns true when that burst tripped.
+ */
+export function reportRefusal(u: Upstream, refusal: { kind?: "policy_block"; reason: string; resetAtMs?: number } | undefined, now = Date.now()): boolean {
+  if (refusal?.kind !== "policy_block") {
+    reportRunResult(u, !!refusal, refusal?.reason, refusal?.resetAtMs);
+    return false;
+  }
+  const { windowMs, threshold } = backoffSettings().policyBlock;
+  const recent = [...(policyBlocks.get(u) ?? []).filter((t) => now - t < windowMs), now];
+  const tripped = recent.length >= threshold;
+  policyBlocks.set(u, tripped ? [] : recent);
+  if (tripped) reportRunResult(u, true, `${nameOf(u)} policy blocks: ${recent.length} within ${Math.round(windowMs / 60_000)} min`);
+  else reportRunResult(u, false);
+  return tripped;
+}
+
+/**
+ * A hard hold on `u` until `atMs` (epoch ms): no admission whatever the half-open probe says. For a limit that is
+ * keyed to an account rather than a runner window (the EM's GitHub account: its reset is known, a probe before it fails).
+ */
+const holds = new Map<Upstream, number>();
+
+/** Hold `u` until `atMs`; a later deadline replaces an earlier one, an earlier one never shortens it. */
+export function holdUpstreamUntil(u: Upstream, atMs: number): void {
+  holds.set(u, Math.max(atMs, holds.get(u) ?? 0));
+}
+
+/** The hold deadline on `u` (epoch ms) while it is in force, otherwise null. */
+export function upstreamHeldUntil(u: Upstream): number | null {
+  const at = holds.get(u) ?? 0;
+  return at > Date.now() ? at : null;
+}
+
+/** Drop the hold on `u` (tests). */
+export function clearUpstreamHold(u: Upstream): void { holds.delete(u); }

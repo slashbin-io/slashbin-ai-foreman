@@ -10,13 +10,12 @@ import { configureBackoff, DEFAULT_BACKOFF } from "../dist/backoff.js";
 import { defaultLifecycleLabels } from "../dist/config.js";
 import { paperclipBoardDefaults } from "../dist/paperclip/config.js";
 import { issueStage } from "../dist/github-work-source.js";
-import { slashbinProfile } from "../dist/profiles/slashbin.js";
 
 // Tiny retry waits so the clients' retries run at once; the real windows are backoff.paperclip / backoff.registry.
 configureBackoff({ ...DEFAULT_BACKOFF, paperclip: { ...DEFAULT_BACKOFF.paperclip, baseMs: 1, capMs: 2 }, registry: { ...DEFAULT_BACKOFF.registry, baseMs: 1, capMs: 2 } });
 
-/** The credit header Slashbin's Paperclip fork reads (`paperclip.commentAuthorHeader`, from its profile). */
-const HEADER = slashbinProfile.paperclip.commentAuthorHeader;
+/** A credit header a Paperclip fork reads (`paperclip.commentAuthorHeader`, set in the deployment config). */
+const HEADER = "x-comment-author";
 
 // GitHub reads every issue the existing tests snapshot as open: a card moves
 // only on a confirmed state (the closed-issue cases are in paperclip-closed-cards).
@@ -507,7 +506,7 @@ test("each step hands the card to its configured agent with exactly one stage la
   assert.deepEqual(at(), ["in_review", "agent-lead", ["bug", "Awaiting release"]]);
   await mirror.onRelease(release("merged", 12, [7]), logger());
   assert.deepEqual(at(), ["done", null, ["bug"]], "done is nobody's (Foreman #112) and drops the stage label");
-  assert.equal(fake.labels.length, 14, "the twelve stage labels and the issue label created once");
+  assert.equal(fake.labels.length, 15, "the thirteen stage labels and the issue label created once");
   assert.equal(hasIssue(fake, r), true, "the issue label stays through done");
   assert.equal(r.labelIds.filter((id) => fake.labels.find((l) => l.id === id)?.name === "issue").length, 1, "never twice");
 });
@@ -745,6 +744,39 @@ test("snapshot: a block GitHub's blocked label made is released when the label g
   assert.equal(fake.rows[0].status, "blocked", "the label blocks it");
   await onSnap(mirror, "example/r", snap([{ number: 7, labels: ["approved"] }]), logger());
   assert.equal(fake.rows[0].status, "todo", "the label is gone: back to the queue");
+});
+
+test("snapshot: an existing Blocked card of a release-held issue takes the Release parked label once, keeps it, and returns to Releasing when the stop lifts (Foreman #420)", async () => {
+  const fake = fakePaperclip([row7("blocked", { unblockDescriptor: { action: "blocked: needs attention" } })]);
+  const { mirror } = mirrorOn(fake);
+  const held = [{ number: 7, labels: ["release pending", "blocked"] }];
+  await onSnap(mirror, "example/r", snap(held), logger());
+  assert.deepEqual(labelName(fake, fake.rows[0]), ["Release parked"], "the first snapshot labels it");
+  await onSnap(mirror, "example/r", snap(held), logger());
+  assert.deepEqual(labelName(fake, fake.rows[0]), ["Release parked"], "the second keeps it");
+  assert.equal(fake.rows[0].status, "blocked");
+  await onSnap(mirror, "example/r", snap([{ number: 7, labels: ["release pending"] }]), logger());
+  assert.notEqual(fake.rows[0].status, "blocked", "the stop lifted: back to the release stage");
+  assert.ok(!labelName(fake, fake.rows[0]).includes("Release parked"));
+});
+
+test("snapshot: a parked card is placed once across unchanged snapshots, and a restore to a stage in the same bucket sheds the parked label once (Foreman review of 420)", async () => {
+  const fake = fakePaperclip([row7("blocked", { unblockDescriptor: { action: "blocked: needs attention" } })]);
+  const { mirror } = mirrorOn(fake);
+  const patches = () => fake.calls.filter((c) => c.method === "PATCH").length;
+  const held = [{ number: 7, labels: ["release pending", "blocked"] }];
+  await onSnap(mirror, "example/r", snap(held), logger());
+  const first = patches();
+  assert.ok(first > 0);
+  for (let i = 0; i < 4; i++) await onSnap(mirror, "example/r", snap(held), logger());
+  assert.equal(patches(), first, "unchanged parked snapshots write nothing more");
+  const gated = [{ item: { issueNumber: 7, repo: "example/r" }, stage: "awaitingSignoff", detail: "release pending" }];
+  await onSnap(mirror, "example/r", gated, logger());
+  assert.ok(!labelName(fake, fake.rows[0]).includes("Release parked"), "restored to sign-off: the parked label is gone");
+  const restored = patches();
+  assert.ok(restored > first);
+  await onSnap(mirror, "example/r", gated, logger());
+  assert.equal(patches(), restored, "and placed once");
 });
 
 test("snapshot: after a restart, a label-made block (its last note the sync note) is released; a Foreman block is kept", async () => {
@@ -1217,8 +1249,8 @@ test("ownsCards: a closed issue with no card gets none; a cancelled card is neve
 });
 
 const HOLD = {
-  action: "blocked: on GitHub — waiting on legal (ray, 2026-10-14) https://github.com/example/r/issues/7#c2",
-  comment: "Held on GitHub by ray, 2026-10-14:\n\nwaiting on legal\n\nhttps://github.com/example/r/issues/7#c2",
+  action: "blocked: on GitHub — waiting on legal (alice, 2026-10-14) https://github.com/example/r/issues/7#c2",
+  comment: "Held on GitHub by alice, 2026-10-14:\n\nwaiting on legal\n\nhttps://github.com/example/r/issues/7#c2",
   commentUrl: "https://github.com/example/r/issues/7#c2",
 };
 
@@ -1255,7 +1287,7 @@ test("ownsCards: a generic hold is rewritten to the holder's reason; a Foreman r
 
 test("ownsCards: the holder's comment is credited to the agent whose githubLogin it is; a person's stays the key's user", async () => {
   const EM = "agent-em";
-  const held = (by) => ({ ...HOLD, author: by, comment: HOLD.comment.replace("ray", by), action: `${HOLD.action} ${by}` });
+  const held = (by) => ({ ...HOLD, author: by, comment: HOLD.comment.replace("alice", by), action: `${HOLD.action} ${by}` });
   for (const [by, want] of [["Slashbin-Engineering-Manager", `agent:${EM}`], ["owner-login", null]]) {
     const fake = fakePaperclip([ownedRow("todo", { description: `source: example/r#7\nGitHub: open · stage blocked\n\n${URL7}` })]);
     fake.boardAgents.push({ id: EM, name: "EM", metadata: { githubLogin: "slashbin-engineering-manager" } }, { id: "gone", name: "Old", status: "terminated", metadata: { githubLogin: "owner-login" } });
@@ -1391,6 +1423,15 @@ test("handoff: an owned card at another seat's stage says the next action under 
   assert.equal(lines[2], "Next: Engineering Manager — run the release gate for example/r#7, then apply `ready for prod release`");
 });
 
+test("handoff: a shipped-dark card holds on its enablement, never the release gate (SLA-5216)", async () => {
+  const fake = fakePaperclip([]);
+  const { mirror } = mirrorOn(fake, { ...OWNED, ...SEATS });
+  const labels = ["approved", "pr approved", "shipped dark"];
+  const c = { item: { issueNumber: 7, repo: "example/r" }, title: "issue 7", url: URL7, state: "open", stage: "pendingVerification", labels };
+  await mirror.onEvent({ kind: "snapshot", states: allOpen, repo: "example/r", items: snap([{ number: 7, labels }]), cards: [c] }, logger());
+  assert.equal(fake.rows[0].description.split("\n")[2], "Next: Engineering Manager — hold example/r#7 on its enablement — name the enablement step and its owner");
+});
+
 test("a dev-verification wait stays in review, never Blocked; the same reason twice writes nothing (ops_portal#18)", async () => {
   const fake = fakePaperclip();
   const { mirror } = mirrorOn(fake);
@@ -1414,6 +1455,40 @@ test("a card a wait finds in Blocked comes back to review", async () => {
   assert.equal(fake.rows[0].status, "blocked");
   await mirror.onEvent({ kind: "verifyWaiting", item, reason: "deploy building" }, logger());
   assert.equal(fake.rows[0].status, "in_review");
+});
+
+test("an escalated tooling hold stays Blocked through its re-asks' verify sessions (cardHeld); unblocked releases it", async () => {
+  // slashbin-ai-foreman#350: the escalating run blocks the card inside its session (restored on the end); later
+  // re-asks are verify sessions too (the metrics ledger records them) but carry the card in `cardHeld`.
+  const fake = fakePaperclip();
+  const { mirror } = mirrorOn(fake);
+  await mirror.onClaim(item, repoConfig, logger());
+  const run = (runId, extra = {}) => ({ phase: "verify", repo: "example/r", pr: 11, items: [item], reviewer: "SRE", runId, ...extra });
+  const why = "dev verification of PR #11 has been on a tooling hold (evidence-check-failed) for 3 h, past the 2 h bound";
+  await mirror.onEvent({ kind: "session", session: { ...run("a"), status: "started" } }, logger());
+  await mirror.onEvent({ kind: "blocked", item, reason: why }, logger());
+  await mirror.onEvent({ kind: "session", session: { ...run("a"), status: "failed", outcome: "failed", workedItems: [item] } }, logger());
+  assert.equal(fake.rows[0].status, "blocked", "the escalation blocks the card");
+  const patches = () => fake.calls.filter((c) => c.method === "PATCH" && c.body && "status" in c.body).length;
+  const before = patches();
+  for (const id of ["b", "c"]) {
+    await mirror.onEvent({ kind: "session", session: { ...run(id, { cardHeld: [7] }), status: "started" } }, logger());
+    await mirror.onEvent({ kind: "session", session: { ...run(id, { cardHeld: [7] }), status: "failed", outcome: "failed", workedItems: [item] } }, logger());
+    assert.equal(fake.rows[0].status, "blocked", `re-ask ${id} leaves it Blocked`);
+  }
+  assert.equal(patches(), before, "the re-asks move nothing");
+  // Without cardHeld the same re-ask is what lost the block (the review's reproduction).
+  const fake2 = fakePaperclip();
+  const m2 = mirrorOn(fake2).mirror;
+  await m2.onClaim(item, repoConfig, logger());
+  await m2.onEvent({ kind: "blocked", item, reason: why }, logger());
+  await m2.onEvent({ kind: "session", session: { ...run("d"), status: "started" } }, logger());
+  assert.notEqual(fake2.rows[0].status, "blocked");
+  // A pass: unblocked, then the advance; the card leaves Blocked.
+  await mirror.onEvent({ kind: "session", session: { ...run("e", { cardHeld: [7] }), status: "started" } }, logger());
+  await mirror.onEvent({ kind: "unblocked", item, reason: "dev verification returned a verdict" }, logger());
+  await mirror.onEvent({ kind: "session", session: { ...run("e", { cardHeld: [7] }), status: "finished", outcome: "completed", workedItems: [item] } }, logger());
+  assert.notEqual(fake.rows[0].status, "blocked", "a verdict releases the card");
 });
 
 test("a blocked event owned by the sre goes to the SRE seat with the deploy-failed handoff; unowned keeps the stage owner", async () => {
@@ -1450,7 +1525,7 @@ test("ownsCards: a closed issue's Blocked card goes to done or cancelled, whatev
   const fake = fakePaperclip([
     heldRow(7, "blocked: review of PR #8 failed 4× — paused 1 h"),
     heldRow(8, "waiting on branch features to free up"),
-    heldRow(9, "blocked: on GitHub — waiting on legal (ray, 2026-10-14) https://github.com/example/r/issues/9#c2"),
+    heldRow(9, "blocked: on GitHub — waiting on legal (alice, 2026-10-14) https://github.com/example/r/issues/9#c2"),
   ]);
   const { mirror } = mirrorOn(fake, OWNED);
   await mirror.onEvent({ kind: "snapshot", states: allOpen, repo: "example/r", items: [], cards: [card(7, { state: "completed" }), card(8, { state: "not_planned" }), card(9, { state: "completed" })] }, logger());
@@ -1575,7 +1650,7 @@ test("a deferred move never undoes the escalation the run it waited for made (SL
   await mirror.onState(item, "approved", "inReview", repoConfig, logger());
   assert.equal(fake.rows[0].status, "in_progress", "the move is deferred while the EM seat's run is in flight");
   // The EM seat's run escalates to the owner and ends: Blocked, on the EM, with the hop's descriptor.
-  const hop = { owner: { agentId: "em-agent" }, action: "Escalation in progress (process.escalate request_ray_action): the owner card: SLA-4310" };
+  const hop = { owner: { agentId: "em-agent" }, action: "Escalation in progress (process.escalate request_owner_action): the owner card: SLA-4310" };
   Object.assign(fake.rows[0], { status: "blocked", assigneeAgentId: "em-agent", unblockDescriptor: hop, executionRunId: null, checkoutRunId: null });
   const before = statusPatches(fake).length;
   await onSnap(mirror, "example/r", [], logger());
@@ -1601,7 +1676,7 @@ test("a deferred move GitHub has since moved past is dropped; the snapshot place
 });
 
 const escalateDuringRun = (row) => {
-  const hop = { owner: { agentId: "em-agent" }, action: "Escalation in progress (process.escalate request_ray_action): the owner card: SLA-4310" };
+  const hop = { owner: { agentId: "em-agent" }, action: "Escalation in progress (process.escalate request_owner_action): the owner card: SLA-4310" };
   Object.assign(row, { status: "blocked", assigneeAgentId: "em-agent", unblockDescriptor: hop, executionRunId: null, checkoutRunId: null });
   return hop;
 };
@@ -2024,4 +2099,102 @@ test("customer label: undefined labels, no registry client and a registry outage
     assert.deepEqual(labelName(fk, fk.rows[0]), []);
   }
   assert.equal(out.log.lines.filter(([l, m]) => l === "warn" && /registry customer labels unavailable/.test(m)).length, 1);
+});
+
+test("a prodExpired transition notes the unresolved close, never 'verified in production'", async () => {
+  const fake = fakePaperclip();
+  const { mirror } = mirrorOn(fake);
+  await mirror.onClaim(item, repoConfig, logger());
+  await mirror.onState(item, "prodVerifyHeld", "released", repoConfig, logger(), "prodExpired");
+  const notes = (fake.comments["row-1"] ?? []).join("\n");
+  assert.match(notes, /verification unresolved/);
+  assert.doesNotMatch(notes, /verified in production; closed/);
+});
+
+test("ownsCards: a second card retired while a move of it is in flight stays retired (SLA-6373)", async (t) => {
+  // SLA-6373, 2026-11-30: the original card was done while its issue sat open at `prod verification held`, so a
+  // snapshot created a second card; another writer reopened the original; housekeeping retired the second card
+  // (cancelled 23:36:53.612) while a stage move of it was between its guard and its PATCH, which landed after
+  // (cancelled -> in_review, assigned to the Foreman). Housekeeping only stops overlapping itself, not moves.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-30T23:00:00Z") });
+  const fake = fakePaperclip([]);
+  let mirror;
+  let race = null;
+  const fetch = fake.fetch;
+  fake.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (race && (init.method ?? "GET") === "GET" && u.pathname === "/api/issues/row-1") {
+      const go = race;
+      race = null;
+      await go();
+    }
+    return fetch(url, init);
+  };
+  ({ mirror } = mirrorOn(fake, { ...OWNED, repos: ["example/r"] }));
+  const snapAt = (stage) => mirror.onEvent({ kind: "snapshot", states: allOpen, repo: "example/r", items: stage ? [{ item, stage, detail: stage, foremanHeld: false }] : [], cards: [card(7, { stage })] }, logger());
+  await snapAt(null);
+  assert.equal(fake.rows.length, 1);
+  const created = fake.rows[0];
+  created.createdAt = "2026-11-30T23:00:00Z";
+  t.mock.timers.tick(60_000);
+  // Mid-move: another writer reopens the older card, and a housekeeping pass retires this one.
+  race = async () => {
+    fake.rows.push({ id: "older", identifier: "SLA-1", title: "r#7 issue 7", status: "backlog", description: `source: example/r#7\nGitHub: open · approved\n\n${URL7}`, createdAt: "2026-11-29T18:50:00Z" });
+    await mirror.housekeep();
+  };
+  await snapAt("inReview");
+  assert.equal(race, null, "the race ran");
+  assert.match(created.title, /^\[duplicate of SLA-1\] /);
+  assert.equal(created.status, "cancelled");
+  assert.equal(created.assigneeAgentId, null);
+  // Nothing moves it again on later passes.
+  t.mock.timers.tick(60 * 60_000);
+  await snapAt("inReview");
+  await mirror.housekeep();
+  assert.equal(created.status, "cancelled");
+  assert.equal(fake.rows.find((r) => r.id === "older").status, "in_review", "the card that stays is the one placed");
+});
+
+test("ownsCards: a move's PATCH already sent when a retire starts never lands after the cancel (SLA-6373)", async (t) => {
+  // The move's PATCH is on the wire when housekeeping retires the card; the retire must wait it out, so its cancel
+  // is the last write. Without that wait the cancel lands first and the move puts the card back in review.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-30T23:00:00Z") });
+  const fake = fakePaperclip([]);
+  let mirror;
+  let race = null;
+  let hk = null;
+  const fetch = fake.fetch;
+  fake.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (race && init.method === "PATCH" && u.pathname === "/api/issues/row-1" && JSON.parse(init.body).status === "in_review") {
+      race();
+      race = null;
+      // Hold the sent PATCH until the retire has cancelled the card, or long enough that it would have.
+      for (let i = 0; i < 200 && fake.rows[0].status !== "cancelled"; i++) await new Promise((r) => setImmediate(r));
+    }
+    return fetch(url, init);
+  };
+  ({ mirror } = mirrorOn(fake, { ...OWNED, repos: ["example/r"] }));
+  const snapAt = (stage) => mirror.onEvent({ kind: "snapshot", states: allOpen, repo: "example/r", items: stage ? [{ item, stage, detail: stage, foremanHeld: false }] : [], cards: [card(7, { stage })] }, logger());
+  await snapAt(null);
+  const created = fake.rows[0];
+  created.createdAt = "2026-11-30T23:00:00Z";
+  t.mock.timers.tick(60_000);
+  race = () => {
+    fake.rows.push({ id: "older", identifier: "SLA-1", title: "r#7 issue 7", status: "backlog", description: `source: example/r#7\nGitHub: open · approved\n\n${URL7}`, createdAt: "2026-11-29T18:50:00Z" });
+    hk = mirror.housekeep();
+  };
+  await snapAt("inReview");
+  assert.ok(hk, "the retire started while the PATCH was in flight");
+  await hk;
+  assert.match(created.title, /^\[duplicate of SLA-1\] /);
+  assert.equal(created.status, "cancelled");
+  assert.equal(created.assigneeAgentId, null);
+  assert.equal(created.assigneeUserId ?? null, null);
+  t.mock.timers.tick(60 * 60_000);
+  await snapAt("inReview");
+  await mirror.housekeep();
+  assert.equal(created.status, "cancelled");
+  assert.equal(created.assigneeAgentId, null);
+  assert.equal(fake.rows.find((r) => r.id === "older").status, "in_review", "the card that stays is the one placed");
 });

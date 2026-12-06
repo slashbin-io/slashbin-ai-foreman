@@ -57,14 +57,21 @@ golden source, one repo at a time, as approved work comes through: see
 
 ## Prompt template variables
 
-A full custom `prompt` (config key `prompt`, env `AI_AGENT_PROMPT`) replaces the
-built-in one. It supports these placeholders:
+A session's environment carries `FOREMAN_TRIGGER_LABEL`, `FOREMAN_LIFECYCLE_LABELS`,
+`FOREMAN_BLOCKED_LABEL` and `FOREMAN_PRIORITY_LABELS` (`src/session/env.ts`). An implement session
+also gets `FOREMAN_BRANCHES` (a JSON map, issue number to its own branch),
+`FOREMAN_BRANCH_PREFIX` and `FOREMAN_START_REF` (the exact ref each branch is cut from:
+`src/phases/implement-workflow.ts`).
 
-- `{{issue_number}}` — GitHub issue number
-- `{{issue_title}}` — Issue title
-- `{{issue_body}}` — Issue body (markdown)
+Every implement and revise prompt ends with the same parts, whichever skill mode it is in: the
+overlay, the Tech Lead's review bar (the session does not start when the bar cannot be read:
+[review.md](review.md#the-review-bar)), and, for implement, the branch contract, the skip
+protocol and the nothing-to-land protocol.
 
-The Foreman adds nothing to a custom prompt — including the image handling below.
+A full custom `prompt` (config key `prompt`, env `AI_AGENT_PROMPT`) replaces the built-in
+implement prompt when `skillPath` is not set; revise has no custom prompt. It is sent as written,
+with no placeholder substitution: the Foreman does not fill in `{{issue_number}}` or any other
+variable. It gets none of the image handling below. It still receives the parts above.
 
 ## Image handling in issue bodies
 
@@ -80,7 +87,7 @@ fetch uses `GH_TOKEN`-authed `curl`. For public CDN URLs (e.g.
 
 This is automatic for the built-in prompts (`skillPath` and the default implement/revise
 prompts). If you supply a fully custom `prompt` in config, include your own
-image-handling guidance — the Foreman does not modify custom prompts.
+image-handling guidance.
 
 ## Skills in this repo
 

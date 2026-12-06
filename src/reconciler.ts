@@ -13,6 +13,8 @@ export interface ReconciliationResult {
   error?: string;
   /** Branches the reconciler refused to recreate a PR for — see `RejectedBranch`. */
   rejected?: RejectedBranch[];
+  /** `origin/<baseBranch>` as this pass's fetch left it (40-char sha); null when the fetch failed or the ref could not be read. */
+  baseHead: string | null;
 }
 
 /**
@@ -138,6 +140,8 @@ async function hasOpenPR(
   featureBranch: string,
   baseBranch: string,
   cwd: string,
+  /** The caller only DELETES on "none" (never opens a PR), so the fleet state's word that none is open is enough. */
+  trustStateAbsence = false,
 ): Promise<{ number: number; url: string } | null | "unknown"> {
   try {
     // Every cycle, for every branch with commits waiting on review, this asks
@@ -145,6 +149,8 @@ async function hasOpenPR(
     // answers that without a request; only "not known open" goes to GitHub.
     const known = await codeHost().knownOpenPr(githubRepo, featureBranch, baseBranch);
     if (known) return { number: known.number, url: known.url };
+    // Live only where the state cannot answer: it is off, it may be cut short, or the caller may open a PR on "none".
+    if (trustStateAbsence && await codeHost().knownNoOpenPr(githubRepo, featureBranch, baseBranch)) return null;
     const prs = await codeHost().openPrsForBranch(githubRepo, featureBranch, baseBranch, cwd);
     return prs.length > 0 ? prs[0] : null;
   } catch {
@@ -203,7 +209,7 @@ export async function pruneMergedBranches(config: RepoConfig, logger: Logger, br
   for (const branch of branches) {
     if (!branch.startsWith(branchPrefixOf(config))) continue;
     try {
-      const open = await hasOpenPR(config.githubRepo, branch, config.baseBranch, config.repoPath);
+      const open = await hasOpenPR(config.githubRepo, branch, config.baseBranch, config.repoPath, true);
       if (open !== null) continue; // open, or unknown: delete nothing
       const closed = await readClosedPrs(config.githubRepo, branch, config.baseBranch, config.repoPath);
       if (closed === "unknown") continue;
@@ -279,9 +285,28 @@ export async function reconcileRepo(
     } else {
       logger.warn("git fetch failed, skipping reconciliation", { repo: config.name, ...failure });
     }
-    return { reconciled: false, issueNumbers: [], commitCount: 0 };
+    return { reconciled: false, issueNumbers: [], commitCount: 0, baseHead: null };
   }
 
+  const baseHead = await readBaseHead(config);
+  return { ...(await reconcileOwnedBranches(config, logger)), baseHead };
+}
+
+/** `origin/<baseBranch>` after a fetch, as a full sha; null when it cannot be read. */
+async function readBaseHead(config: RepoConfig): Promise<string | null> {
+  try {
+    const sha = (await gitAsync(["rev-parse", "--verify", `refs/remotes/origin/${config.baseBranch}^{commit}`], config.repoPath)).trim();
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The orphaned-commit scan of the Foreman-owned heads, after `reconcileRepo`'s fetch. */
+async function reconcileOwnedBranches(
+  config: RepoConfig,
+  logger: Logger,
+): Promise<Omit<ReconciliationResult, "baseHead">> {
   // Only Foreman-owned heads are scanned (per-issue branches, plus the legacy shared one).
   const featureBranches = await getRemoteOwnedBranches(config);
   if (featureBranches.length === 0) {

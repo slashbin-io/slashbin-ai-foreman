@@ -11,12 +11,11 @@ import { tryUnstick } from "../dist/phases/unstick.js";
 import { epicRefs, epicChildClosedAlert, UNSTICK_KINDS } from "../dist/unstick.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
 import { memoryRecords } from "./issue-records.mjs";
-import { slashbinProfile } from "../dist/profiles/slashbin.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 let rt = new ForemanRuntime();
 
-/** The epic label Slashbin's issues use (`epicRefLabel`, from its profile). */
-const LABEL = slashbinProfile.epicRefLabel;
+/** The epic label Slashbin's issues use (`epicRefLabel`, set in the deployment config). */
+const LABEL = "engineering-manager";
 
 await startAgentPlugins();
 
@@ -27,6 +26,10 @@ test("epic-ready-to-close is an unstick kind, and an epic is read from the Refer
   assert.ok(UNSTICK_KINDS.includes("epic-ready-to-close"));
   assert.deepEqual(epicRefs("## References\n- engineering-manager #880\n- slashbin-engineering-manager #880, engineering-manager #12", LABEL), [880, 12]);
   assert.deepEqual(epicRefs("follow-up to #1538", LABEL), []);
+  // A dependency epic named in Preconditions and References is not the parent.
+  assert.deepEqual(epicRefs("**Preconditions:** none. engineering-manager #88 (theme dependency, not a child of it) is met.\n## References\n- engineering-manager #93\n- engineering-manager #88 (theme dependency, met; not a child of it)", LABEL), [93]);
+  assert.deepEqual(epicRefs("Blocked-by: engineering-manager #88\n## References\n- engineering-manager #93", LABEL), [93]);
+  assert.deepEqual(epicRefs("blocked by engineering-manager #88", LABEL), []);
 });
 
 test("no epicRefLabel: no epic is parsed from any body", () => {

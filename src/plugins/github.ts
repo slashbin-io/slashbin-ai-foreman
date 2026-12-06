@@ -1,11 +1,15 @@
 import type { CodeHost } from "../code-host.js";
 import type { AgentConfig } from "../config.js";
 import * as branch from "../github/branch.js";
+import * as reviewBar from "../github/review-bar.js";
+import { dirname, join } from "node:path";
+import { setRecordCachePath } from "../github/record-store.js";
 import * as cache from "../github/cache.js";
 import * as ciGate from "../github/ci-gate.js";
 import * as deadBlocker from "../github/dead-blocker.js";
 import * as dependencies from "../github/dependencies.js";
 import * as discovery from "../github/discovery.js";
+import * as evidence from "../github/evidence.js";
 import * as lifecycleScan from "../github/lifecycle-scan.js";
 import * as prComments from "../github/pr-comments.js";
 import * as prBody from "../github/pr-body.js";
@@ -19,9 +23,13 @@ import * as reports from "../github/reports.js";
 import * as reviewQueue from "../github/review-queue.js";
 import { BackoffTracker } from "../backoff.js";
 import * as reviewFreshness from "../github/review-freshness.js";
+import * as reviewIntakeReads from "../github/review-intake-reads.js";
 import * as skipHold from "../github/skip-hold.js";
 import * as coreReads from "../github/core-reads.js";
 import * as corrections from "../github/corrections.js";
+import * as darkFlag from "../github/dark-flag.js";
+import * as checkDefects from "../github/check-defect.js";
+import { canonicalRepo } from "../github/repo-identity.js";
 import { ghAsync } from "../github/gh.js";
 import { probeToken } from "../github/token-probe.js";
 import { fleetState } from "../github-state.js";
@@ -47,10 +55,13 @@ export function githubCodeHost(
   return {
     configureIssueCache: cache.configureIssueCache,
     // The fleet state reads with the Foreman token from the daemon's cwd, as before.
-    configureState: (opts) => fleetState.configure({
-      ...opts,
-      runAsync: (args) => ghAsync(args, process.cwd()),
-    }),
+    configureState: ({ carryGate, carryViewsGate, driftGate, sweepGate, ...opts }) => {
+      releaseCarry.configureCarryGate(carryGate ?? null, carryViewsGate ?? null);
+      branch.configureDriftGate(driftGate ?? null);
+      branch.configureSweepGate(sweepGate ?? null);
+      if (opts.persistPath) setRecordCachePath(join(dirname(opts.persistPath), ".github-records.json"));
+      fleetState.configure({ ...opts, runAsync: (args) => ghAsync(args, process.cwd()) });
+    },
     setStateRepos: (repos) => fleetState.setRepos(repos),
     warmState: () => fleetState.warm(),
     takeStateUsage: () => fleetState.takeUsage(),
@@ -76,17 +87,24 @@ export function githubCodeHost(
     createSyncPR: branch.createSyncPR,
     findOpenSyncPR: branch.findOpenSyncPR,
     getRemoteBranchSha: branch.getRemoteBranchSha,
+    readReviewBar: (repo) => reviewBar.fetchReviewBar(repo),
     productionDriftFiles: branch.productionDriftFiles,
     tryMergeSyncPR: branch.tryMergeSyncPR,
+    sweepOpenPrStates: branch.sweepOpenPrStates,
     forgetOpenPrs: cache.forgetOpenPrs,
+    dropIssueSnapshot: cache.dropIssueSnapshot,
     formatGhError: cache.formatGhError,
     getOpenIssues: cache.getOpenIssues,
     hasLabel: cache.hasLabel,
     isPrOpen: cache.isPrOpen,
     knownOpenPr: cache.knownOpenPr,
+    knownNoOpenPr: cache.knownNoOpenPr,
     openIssueLabels: cache.openIssueLabels,
     bounceForRedCI: ciGate.bounceForRedCI,
     commentOnIssue: ciGate.commentOnIssue,
+    lastIssueActivity: evidence.lastIssueActivity,
+    mergedPromotionsMentioning: evidence.mergedPromotionsMentioning,
+    retireLabelledIssue: evidence.retireLabelledIssue,
     countCiBouncesSinceReview: ciGate.countCiBouncesSinceReview,
     getPRCheckVerdict: ciGate.getPRCheckVerdict,
     announceDeadBlocker: deadBlocker.announceDeadBlocker,
@@ -94,7 +112,7 @@ export function githubCodeHost(
     holdBlocker: deadBlocker.holdBlocker,
     isDeadBlockerReason: deadBlocker.isDeadBlockerReason,
     buildDependencyBatchIssue: dependencies.buildDependencyBatchIssue,
-    createDependencyBatchIssue: dependencies.createDependencyBatchIssue,
+    createIssue: dependencies.createDependencyBatchIssue,
     dependencyBatchBases: dependencies.dependencyBatchBases,
     describeDependencyPR: dependencies.describeDependencyPR,
     fetchOpenAlertPackages: dependencies.fetchOpenAlertPackages,
@@ -133,14 +151,23 @@ export function githubCodeHost(
     readIssueBody: readiness.readIssueBody,
     readIssueState: readiness.readIssueState,
     relationsOf: corrections.relationsOf,
+    correctorsOf: corrections.correctorsOf,
+    foreignBlockerClosedSince: corrections.foreignBlockerClosedSince,
+    correctivesOf: corrections.correctivesOf,
+    darkIssues: darkFlag.darkIssues,
+    markShippedDark: darkFlag.markShippedDark,
+    canonicalRepoOf: (config) => canonicalRepo(config.githubRepo, config.repoPath),
+    checkDefectOf: checkDefects.checkDefectOf,
     adoptCarried: releaseCarry.adoptCarried,
     noteCarried: releaseCarry.noteCarried,
     foremanAppliedOrHold: (config, logger) => signoff.foremanAppliedOrHold(config, logger),
-    syncSignoff: (config, pr, headSha, unsigned, logger, unresolved) => signoff.syncSignoff(config, pr, headSha, unsigned, logger, unresolved),
+    syncSignoff: (config, pr, headSha, unsigned, logger, unresolved, dark) => signoff.syncSignoff(config, pr, headSha, unsigned, logger, unresolved, dark),
     unsignedInHead: async (config, logger) => await signoff.unsignedInHead(config, logger),
     unsignedIssues: releaseSignoff.unsignedIssues,
     RELEASE_STOP_MARK: release.RELEASE_STOP_MARK,
     addBlockedLabel: release.addBlockedLabel,
+    blockedByPerson: release.blockedByPerson,
+    readPredeployDiagnosis: release.readPredeployDiagnosis,
     addReleasePrIssues: release.addReleasePrIssues,
     ensureReleaseTag: release.ensureReleaseTag,
     findPvComment: release.findPvComment,
@@ -151,6 +178,7 @@ export function githubCodeHost(
     readPvResult: release.readPvResult,
     recentMergedReleasePrs: release.recentMergedReleasePrs,
     removeBlockedLabel: release.removeBlockedLabel,
+    closedNotPlannedBefore: release.closedNotPlannedBefore,
     viewIssue: release.viewIssue,
     viewReleasePr: release.viewReleasePr,
     issueTitles: reports.issueTitles,
@@ -166,6 +194,9 @@ export function githubCodeHost(
     readPrState: reviewFreshness.readPrState,
     readPrStanding: reviewFreshness.readPrStanding,
     hasPendingRevisions: reviewQueue.hasPendingRevisions,
+    listOpenPrHeads: reviewIntakeReads.listOpenPrHeads,
+    readHeadStatus: reviewIntakeReads.readHeadStatus,
+    requiresStatusCheck: reviewIntakeReads.requiresStatusCheck,
     escalatedReason: skipHold.escalatedReason,
     foremanLogin: async (cwd) => await identity.login(cwd),
     heldReason: skipHold.heldReason,

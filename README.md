@@ -63,7 +63,7 @@ release needs both. The [starter setup](#start-with-one-repo) begins with PRs.
 | Repo onboarding | Automatically create missing trigger, lifecycle, and blocked labels before a repo's first work, leaving existing labels unchanged. Pick up newly configured repos without a restart. | [Automatic label setup](docs/onboarding.md) |
 | Your own labels and GitHub names | Configure trigger, lifecycle, blocked, and priority labels, plus PR titles, tag names, and signatures. | [Labels](docs/config-guide.md#lifecycle-labels), [GitHub conventions](docs/configuration.md#github-conventions-github) |
 | Retry back-offs | Tune retry waits and attempt limits for declined work, failed verification, unavailable agents, and upstream limits. | [Retry policies](docs/running.md#back-offs) |
-| GitHub API budget | Share issue snapshots across discovery phases and log the estimated discovery request rate so you can size repo polling intervals. | [API budget](docs/running.md#github-api-budget) |
+| GitHub API budget | Discover through one bulk fleet query, stretch idle polling when quota runs low, and log hourly usage by endpoint and caller so you can size repo polling intervals. | [API budget](docs/running.md#github-api-budget) |
 | Full configuration reference | Look up every setting, its default, and its environment override in a reference generated from source. | [Configuration](docs/configuration.md) |
 | Guided setup | Ask Claude Code to gather your repo configuration, or run setup by hand to install, build, create missing labels, and check readiness. | [Setup](docs/setup.md) |
 | Doctor | Run a read-only readiness check that names what is ready and what to fix, including tools, credentials, checkouts, branches, skills, and labels. | [Readiness check](docs/setup.md#3-run-setup) |
@@ -78,7 +78,6 @@ release needs both. The [starter setup](#start-with-one-repo) begins with PRs.
 | Discord *(not used by the daemon)* | Follow work through GitHub, logs, and the optional board without Discord. An exported bridge client is available for other agents. | [Discord client](docs/config-guide.md#discord-notifications) |
 | Programmatic usage | Start the daemon or run a pass from your own Node code through the package exports. | [Programmatic usage](docs/architecture.md#programmatic-usage) |
 | Plugins | GitHub, Paperclip and each agent sit behind one plugin contract; the core reaches none of them directly, so any can be replaced or left off. | [Plugins](#plugins), [architecture](docs/architecture.md#plugins) |
-| Config profiles | Keep one operator's logins, repo names and tool lists in a named profile instead of in the core. | [Profiles](docs/config-guide.md#profiles) |
 
 Sessions run unattended with Claude Code permission prompts disabled. Foreman limits
 the session environment, blocks common secret-printing operations, and redacts its
@@ -158,7 +157,7 @@ Set `FOREMAN_GITHUB_TOKEN` in the daemon's environment: a dedicated GitHub accou
 write access. The daemon needs it and refuses GitHub calls without it. Keep tokens out of the config file.
 
 ```bash
-git clone https://github.com/slashbin-io/slashbin-ai-foreman.git
+git clone <this repository's clone URL> slashbin-ai-foreman
 cd slashbin-ai-foreman
 ```
 
@@ -265,6 +264,7 @@ that names one. The core never imports GitHub or Paperclip code and never runs `
 | GitHub | `workSource`, `codeHost` | [`src/plugins/github.ts`](src/plugins/github.ts) | `workSource` / `codeHost` is `github` (the default) |
 | Paperclip | `observer` | [`src/plugins/paperclip.ts`](src/plugins/paperclip.ts) | `paperclip.enabled`, with `companyId` and `agentId` |
 | Metrics | `observer` | [`src/plugins/metrics.ts`](src/plugins/metrics.ts) | `metrics.enabled` ([docs](docs/metrics.md)) |
+| OpenTelemetry | `observer` | [`src/plugins/otel.ts`](src/plugins/otel.ts) | `otel.enabled` ([docs](docs/otel.md)) |
 | Tech Lead | `reviewer` | [`src/plugins/tech-lead.ts`](src/plugins/tech-lead.ts) | `techLeadPath` is set |
 | SRE | `verifier`, `deployer` | [`src/plugins/sre.ts`](src/plugins/sre.ts) | `srePath` is set |
 | QA | `qa` | [`src/plugins/qa.ts`](src/plugins/qa.ts) | `qaPath` is set (covers `qaRepos`) |
@@ -273,11 +273,11 @@ that names one. The core never imports GitHub or Paperclip code and never runs `
 [`docs/capabilities.md`](docs/capabilities.md) is generated from each plugin's catalog: what each
 role needs and what happens with it off. A stage whose role no plugin fills does not run: with no reviewer, a person merges. With
 no work source or code host, startup refuses. An operator's own values (logins, repo
-names, MCP tool lists) live in a profile under `src/profiles/`, selected with
-`"profile"`; each key resolves as neutral default, then profile, then `.ai-agent.json`,
-then env ([profiles](docs/config-guide.md#profiles)). Foreman keeps no local state file:
-what it must remember across restarts is stored as records in the work source (on GitHub, a
-marker comment per issue and PR), so a restart resumes where it left off
+names, MCP tool lists) live only in its git-ignored `.ai-agent.json`; each key resolves as
+neutral default, then `.ai-agent.json`, then env
+([a deployment's own values](docs/config-guide.md#a-deployments-own-values)). What Foreman must remember across
+restarts is stored as records in the work source (on GitHub, a marker comment per issue and
+PR); its only local files are rebuildable caches, so a restart resumes where it left off
 ([where state lives](docs/architecture.md#where-state-lives)).
 
 ## Why we built it
@@ -287,7 +287,7 @@ We built Foreman to carry implementation work across the repos behind
 review feedback back to the builder, and following changes past the first PR.
 Foreman puts those handoffs into a loop with a visible record.
 
-[Slashbin AI Team](https://github.com/acme/team-bot) and Foreman serve
+[Slashbin AI Team](https://github.com/slashbin-io/slashbin-ai-team) and Foreman serve
 different parts of that workflow. AI Team gives agents roles, context, tools, and
 ways to receive work through Paperclip, Discord, or both. Foreman runs the GitHub
 implementation pipeline. You can use Foreman without the AI Team harness or a

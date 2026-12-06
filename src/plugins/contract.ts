@@ -24,7 +24,40 @@ export type PluginRole =
   | "verifier" // verifies a merge on dev, and production
   | "deployer" // ships a release
   | "qa" // checks a change before or after merge
-  | "unstick"; // takes stuck work to someone who can move it
+  | "unstick" // takes stuck work to someone who can move it
+  | "changeSignal"; // says which repos changed, so quiet ones are polled less (ChangeSignal)
+
+/** The bounds of a scheduled deferred check (ISO UTC, `Z`, whole seconds). */
+export interface FollowUpOrigin { readonly originatedAt: string; readonly endpoint: string; readonly epic: number | null }
+
+/** What a change signal answers: the repos that changed since the cursor it was given, and the cursor to ask with next. */
+export interface ChangeReport {
+  /** `owner/name` of each repo that changed since the cursor, or `"all"` when it cannot tell (the first call, a gap). A repo it has no events for must be reported on every call, so it is polled in full. */
+  readonly changed: readonly string[] | "all";
+  /** Opaque; handed back unchanged on the next call. */
+  readonly cursor: string;
+  /**
+   * Optional, finer: the branches that moved (a push) since the cursor, per repo, as bare branch names
+   * (`main`, not `refs/heads/main`). A consumer that depends only on branch heads (the branch-drift
+   * compare) skips a repo whose other traffic (comments, checks, labels) changed nothing it reads.
+   * Omitted: every repo in `changed` counts as every branch moved, exactly as before. A signal that sets
+   * it must list every push it saw, and branch `*` for a repo whose pushes it cannot see (one it always
+   * reports as changed): every branch of that repo moved.
+   */
+  readonly moved?: ReadonlyArray<{ readonly repo: string; readonly branch: string }>;
+}
+
+/**
+ * An optional source of "which repos changed" (a webhook feed, an event table), so the core can poll a
+ * quiet repo less. The core only ever uses it to SKIP work: with none installed, or when it throws, every
+ * repo is polled as it always was, and a quiet repo is still checked in full at least every
+ * `changeSignal.forceCheckMs`, so a missed event delays work by at most that. It must be cheap, and must
+ * not call GitHub.
+ */
+export interface ChangeSignal {
+  /** The repos among `repos` that changed since `cursor` (null on the first call). Rejects when it cannot answer: the core then polls everything. */
+  changedSince(cursor: string | null, repos: readonly string[]): Promise<ChangeReport>;
+}
 
 /** What a plugin is handed when it starts or reloads. */
 export interface PluginContext {
@@ -54,6 +87,11 @@ export type ReviewFallback = {
    * (foreman#180).
    */
   unavailable?: true;
+  /**
+   * The unavailable cause is an empty response on the review POST: the write may or may not have landed.
+   * The core bounds this one defer (it spends `repoFailure.maxFailures` waits, then the ordinary failure path).
+   */
+  ambiguousPost?: true;
 };
 
 /** How a reviewer answered a promotion approval. */
@@ -63,6 +101,23 @@ export type PromotionApproval =
   | { kind: "refused"; reason: string }
   /** It could not run, an error, a timeout: ask again later. */
   | { kind: "retry"; reason: string };
+
+/** The reviewer's verdict on commits that landed on the base branch. */
+export type LandedVerdict = "COVERED" | "APPROVE" | "REQUEST_CHANGES";
+
+/** How a reviewer answered a landed-range review. */
+export type LandedReview =
+  /** The range `from..to` was judged: approved PRs cover it (COVERED), or its review approved or asked for changes. */
+  | { kind: "checked"; verdict: LandedVerdict }
+  /** No verdict for this range (it could not run, a usage error, a failed write, a timeout, a trailer for another range): ask again later. */
+  | { kind: "retry"; reason: string };
+
+/** The outcome of one review-only head offer: `done` the review ran; `retry` nothing was written; `refused`/`failed` it did not complete. */
+export type HeadReview =
+  | { kind: "done" }
+  | { kind: "retry"; reason: string }
+  | { kind: "refused"; reason: string }
+  | { kind: "failed"; reason: string };
 
 export interface Reviewer {
   /**
@@ -74,12 +129,30 @@ export interface Reviewer {
     repo: RepoConfig, config: AgentConfig, pr: number, logger: Logger,
     abortSignal?: AbortSignal, transcriptPath?: string, onProgress?: (m: ReviewMilestone) => void,
     noMerge?: boolean, mergeApprovedSha?: string,
+    /** `--rejudge`: judge a head the reviewer's own CHANGES_REQUESTED already sits on (returned to review with no new commit). */
+    rejudge?: boolean,
   ): Promise<ReviewResult | ReviewFallback>;
   /** Approve release PR `pr` at exactly `sha`; the deployer refuses one without it. */
   approvePromotion(
     repo: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger,
     abortSignal?: AbortSignal, transcriptPath?: string,
   ): Promise<PromotionApproval>;
+  /**
+   * Judge the commits `from..to` (full shas) that landed on the repo's base branch: whether approved PRs cover them,
+   * and when not, a review of the range. The provenance rule is the reviewer's; the caller only reads the verdict.
+   */
+  reviewLanded(
+    repo: RepoConfig, config: AgentConfig, from: string, to: string, logger: Logger,
+    abortSignal?: AbortSignal, transcriptPath?: string,
+  ): Promise<LandedReview>;
+  /**
+   * Start a review-only review of PR `pr` at exactly `sha` (never merges). The reviewer writes the head's status
+   * itself; the caller writes none. Optional: a reviewer without it cannot serve a review-only repo.
+   */
+  reviewHead?(
+    repo: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger,
+    abortSignal?: AbortSignal, transcriptPath?: string,
+  ): Promise<HeadReview>;
 }
 
 /** Errors a verifier excluded from a verification, with the evidence links beside them. */
@@ -141,12 +214,23 @@ export type DeployResult =
   /** It could not run, a timeout or any other failure: nothing merged that the Foreman knows of; ask again later. */
   | { kind: "retry"; reason: string };
 
+/** What a prerequisite preview came back with. It is never merge evidence: nothing that approves, merges or verifies reads it. */
+export type PreviewResult =
+  /** The SRE computed it and posted its `## Production Prerequisites (preview)` comment. */
+  | { kind: "posted" }
+  /** Refused (flag off, PR not open, head moved): nothing was written, and the sign-off wait is unchanged. */
+  | { kind: "refused"; reason: string }
+  /** It could not run: nothing was posted; ask again next scan, no attempt charged. */
+  | { kind: "retry"; reason: string };
+
 export interface Deployer {
   /** Merge release PR `pr` at `sha`, wait for the deploy and verify production. Never tags, relabels or closes. */
   deploy(
     repo: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger,
     abortSignal?: AbortSignal, transcriptPath?: string,
   ): Promise<DeployResult>;
+  /** Optional: the read-only production-prerequisites preview of release PR `pr` at `sha`, run while it waits on sign-off. Never rejects. */
+  previewPrerequisites?(repo: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger, abortSignal?: AbortSignal): Promise<PreviewResult>;
 }
 
 export interface QaRunner {
@@ -162,7 +246,20 @@ export interface QaRunner {
   check(
     repo: RepoConfig, config: AgentConfig, args: { repo: string; pr: number; out: string; local: boolean }, logger: Logger,
   ): Promise<QaOutcome>;
+  /**
+   * Optional: the builder's fast deterministic check of its own branch (`qa.mjs preflight --local`): page overflow and
+   * clipping at every viewport, no model call, never a verdict. `ref` is a sha QA can fetch from origin. Never rejects.
+   */
+  preflight?(
+    repo: RepoConfig, config: AgentConfig, args: { repo: string; ref: string; out: string }, logger: Logger,
+  ): Promise<PreflightOutcome>;
 }
+
+/** What a preflight run said. `summary` is QA's compact per-finding text (findings) or the reason (could-not-run). */
+export type PreflightOutcome =
+  | { kind: "clean"; summary: string }
+  | { kind: "findings"; summary: string }
+  | { kind: "could-not-run"; summary: string };
 
 /** How an unstick call was answered. The Foreman never clears a block on any of them. */
 export type UnstickOutcome =
@@ -171,6 +268,12 @@ export type UnstickOutcome =
   /** It escalated to a person; no retry until the reason changes. */
   | { kind: "escalated"; detail: string }
   | { kind: "declined"; detail: string }
+  /**
+   * Claude's safety layer blocked the request (a policy block, src/refusal.ts). Spends no attempt and changes no recall
+   * count; the same question is not asked again until its reason changes or a person removes its entry. The card is
+   * labelled blocked and told why.
+   */
+  | { kind: "held"; detail: string }
   /** Anything else (error, timeout, not configured): retried up to the attempt cap. */
   | { kind: "failed"; detail: string }
   /**
@@ -179,6 +282,32 @@ export type UnstickOutcome =
    * lifts (`resetAtMs` when the runner stated it, else the upstream window).
    */
   | { kind: "refused"; detail: string; resetAtMs?: number };
+
+/** What the receiver needs to file the follow-up for a shipped hold that stayed unresolved. */
+export interface VerifyFollowUpInput {
+  /** The merged PR the hold waits on; 0 when there is none. */
+  prNumber: number;
+  /** The held card's issue number. */
+  card: number;
+  /** When the hold first began: ISO UTC, "Z", whole seconds (`VerifyHold.originatedAt`). */
+  originatedAt: string;
+  /** `VerifyHold.reason`, verbatim. */
+  reason: string;
+  /** `VerifyHold.decision.verdict`; "" when no decision is recorded. */
+  verdict: string;
+  /** `VerifyHold.decision.evidence`; [] when none. */
+  evidence: readonly string[];
+  /** The card's epic, or null when it has none. */
+  epic: number | null;
+  /** Who owns the follow-up. */
+  owner: string;
+  /** Why it is filed: `expired` (the default, a hold past its maximum age) or `failed` (an EM-owned step is owed now). */
+  outcome?: "expired" | "failed";
+}
+
+export type VerifyFollowUpOutcome =
+  | { kind: "filed" | "existing"; issue: number; url: string }
+  | { kind: "failed"; detail: string };
 
 export interface Unsticker {
   unstick(
@@ -191,10 +320,30 @@ export interface Unsticker {
    */
   grantState?(repo: RepoConfig, config: AgentConfig, issue: number, logger: Logger): Promise<string | null>;
   /**
+   * The epics the EM says are due for a breakdown (open, `approved`, no child), oldest approval first. Null when it
+   * could not be read; never throws. The "no child" test is the EM's own (`epic-coverage.mjs`), never copied here.
+   */
+  epicDecompose?(config: AgentConfig, logger: Logger): Promise<readonly { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number }[] | null>;
+  /**
    * The kinds the receiver says it accepts, published by the receiver itself so the sender's list is checked against
    * it and never kept as a second copy (foreman#232). Null when it could not be read; never throws.
    */
   publishedKinds?(config: AgentConfig, logger: Logger): Promise<readonly string[] | null>;
+  /**
+   * Book a scheduled follow-up that re-runs a release's production verification at `at` (ISO UTC), for a check that
+   * cannot be observed within the next 24 hours, so the release's issues can close now (owner, 2026-11-15). Returns
+   * what was booked (one line, for the issues' close comment), or null when nothing was; never throws.
+   * `origin` bounds the follow-up: when the release deployed, the last instant the check may still run, and the epic
+   * the issues belong to (null for none). The receiver cannot move the endpoint.
+   */
+  scheduleProdFollowUp?(repo: RepoConfig, config: AgentConfig, pr: number, issues: readonly number[], at: string, origin: FollowUpOrigin, logger: Logger): Promise<string | null>;
+  /**
+   * File the follow-up card for a shipped verify hold that stayed unresolved past its maximum age, so the card can
+   * close as "shipped, verification unresolved" without the open question being lost. `existing` means the same hold
+   * was already filed (the filing is idempotent); `failed` means nothing was filed, and the caller must NOT close the
+   * card. Never throws.
+   */
+  fileVerifyFollowUp?(repo: RepoConfig, config: AgentConfig, input: VerifyFollowUpInput, logger: Logger): Promise<VerifyFollowUpOutcome>;
 }
 
 /** The agent roles, each named as its field on ForemanPlugin. */
@@ -248,4 +397,5 @@ export interface ForemanPlugin {
   readonly deployer?: Deployer;
   readonly qa?: QaRunner;
   readonly unstick?: Unsticker;
+  readonly changeSignal?: ChangeSignal;
 }

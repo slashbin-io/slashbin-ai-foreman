@@ -1,21 +1,23 @@
 // The revise phase: address review feedback on an open PR.
 
+import { preflightBeforeReview } from "./preflight-gate.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { SessionEvent, SessionReport } from "../adapters.js";
 import { emit, advance, wantsSessionReports } from "../work-source.js";
 import { revisePRFeedback } from "./revise-workflow.js";
 import { latestQaFailLines, qaBeforeMergeApplies, qaRerunVoidsHead, trustedQaComments } from "../qa-report.js";
-import { isUpstreamBlocked, tryAcquire, reportRunResult } from "../upstream-backoff.js";
+import { isUpstreamBlocked, tryAcquire, reportRefusal } from "../upstream-backoff.js";
 import { runnerName } from "../refusal.js";
 import { type BlockKind } from "../unblock.js";
 import { MAX_CONSECUTIVE_NO_COMMIT, noCommitCount, isUnconfirmed, stalemateHead, rulingAnswersStalemate } from "../no-commit-streak.js";
-import { CycleEvent, REVIEW_ROUNDS_ALERT, activeRuns, itemOf, pausedByBlockedLabel, prReport, releaseIfResolved, stoppedReason } from "./common.js";
+import { CycleEvent, REVIEW_ROUNDS_ALERT, activeRuns, itemOf, pausedByBlockedLabel, prReport, releaseIfResolved, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { reportLaunchThrew } from "./implement.js";
 import { codeHost } from "../plugins/registry.js";
 import type { PendingRevisionInfo } from "../code-host.js";
 import { isForemanOwnedHead } from "../foreman-branch.js";
 import type { ForemanRuntime } from "../runtime.js";
+import { newRunId, NO_RESULT, stamp, type SessionEnd } from "../session-run.js";
 
 export async function tryRevision(
   rt: ForemanRuntime,
@@ -49,6 +51,7 @@ export async function tryRevision(
     if (failures > 0) rt.memory.revisionFailureCount.set(repoName, 0);
     rt.memory.revisionEscalated.delete(repoName);
     rt.memory.revisionStoppedHead.delete(repoName);
+    rt.memory.revisionExhaustedAt.delete(repoName);
     await forgetClosedPrStreaks(rt, repoConfig, revLogger);
     return null;
   }
@@ -79,6 +82,7 @@ export async function tryRevision(
     if (rerun) {
       revLogger.warn(`PR #${prNumber} has an EM QA re-run newer than every QA Report for ${head.slice(0, 7)} — returning it to review for QA, no revise session`);
       rt.memory.revisionStoppedHead.delete(repoName);
+      rt.memory.revisionExhaustedAt.delete(repoName);
       rt.memory.revisionEscalated.delete(repoName);
       await rt.streaks.clear(repoConfig, prNumber);
       for (const n of pending.issueNumbers) await advance(rt, itemOf(repoConfig, n), "qaRerunRevise", repoConfig, revLogger);
@@ -96,20 +100,25 @@ export async function tryRevision(
   }
   let streak = read.streak;
   const stoppedAt = rt.memory.revisionStoppedHead.get(repoName) ?? stalemateHead(streak);
-  if (stoppedAt !== undefined) {
-    const kind: BlockKind = failures >= maxFailures ? "revision-exhausted" : "revision-stalemate";
-    // An EM scope ruling posted after the stalemate's last no-commit round answers it like a push does: the
-    // reviser gets one more session against the ruling. A ruling older than that round was already answered,
-    // so it never releases again (no loop). Legacy streaks carry no time: the newest review stands in for it,
-    // and with no review either, any ruling answers it.
+  const exhausted = failures >= maxFailures;
+  if (stoppedAt !== undefined || exhausted) {
+    const kind: BlockKind = exhausted ? "revision-exhausted" : "revision-stalemate";
+    // An EM scope ruling posted after the hold answers it like a push does: the reviser gets one more session
+    // against the ruling. For a stalemate the hold is its last no-commit round; for exhausted retries it is when
+    // they ran out (EM#3983: the ruling reached the PR, but this read ran only for a stalemate, so an exhausted
+    // hold on an unchanged head never released). A ruling older than the hold was already answered, so it never
+    // releases again (no loop). Legacy streaks carry no time: the newest review stands in for it, and with no
+    // review either, any ruling answers it.
     let rulingPosted: boolean | undefined;
-    if (kind === "revision-stalemate" && streak) {
+    if (exhausted || streak) {
       const r = await codeHost().readRulingState(repoConfig.githubRepo, prNumber, repoConfig.repoPath, revLogger);
-      const since = streak.at ?? r.latestReviewAt;
+      const since = exhausted ? (rt.memory.revisionExhaustedAt.get(repoName) ?? r.latestReviewAt) : (streak?.at ?? r.latestReviewAt);
       rulingPosted = rulingAnswersStalemate(r.rulingAt, since);
     }
-    if (await releaseIfResolved(rt, kind, { prHeadMoved: head ? head !== stoppedAt : undefined, rulingPosted }, pending.issueNumbers, repoConfig, revLogger)) {
+    const prHeadMoved = head && stoppedAt !== undefined ? head !== stoppedAt : undefined;
+    if (await releaseIfResolved(rt, kind, { prHeadMoved, rulingPosted }, pending.issueNumbers, repoConfig, revLogger)) {
       rt.memory.revisionStoppedHead.delete(repoName);
+      rt.memory.revisionExhaustedAt.delete(repoName);
       rt.memory.revisionFailureCount.set(repoName, 0);
       rt.memory.revisionEscalated.delete(repoName);
       if (streak && await rt.streaks.clear(repoConfig, prNumber)) streak = undefined;
@@ -141,6 +150,15 @@ export async function tryRevision(
   // rounds (2026-10-13) because each fix answered the last finding and the
   // spec question underneath reached no one who owned the spec.
   const ruling = await codeHost().readRulingState(repoConfig.githubRepo, pending.pr.number, repoConfig.repoPath, revLogger);
+  // A ruling is a new spec the head is re-judged against, not only a release for a stalemate: one posted after
+  // the last counted no-commit round clears the streak at any count, so the ruled revise starts from 0 and a
+  // correct no-commit answer to it is a first one (it returns to review) instead of the second (EM ruling again).
+  if (streak && streak.count > 0 && rulingAnswersStalemate(ruling.rulingAt, streak.at ?? ruling.latestReviewAt)) {
+    if (await rt.streaks.clear(repoConfig, prNumber)) {
+      revLogger.info(`PR #${prNumber}: an EM scope ruling is newer than its no-commit streak (count ${streak.count}) — streak cleared`);
+      streak = undefined;
+    }
+  }
   if (ruling.roundsSinceRuling >= REVIEW_ROUNDS_ALERT || ruling.escalateRequested) {
     const roundsKey = `${repoConfig.githubRepo}#${pending.pr.number}@${ruling.latestReviewId ?? "none"}`;
     if (!rt.memory.reviewRoundsAlerted.has(roundsKey)) {
@@ -184,27 +202,27 @@ export async function tryRevision(
   activeRuns.set(runAbort, repoName);
   rt.builds.started(repoName);
   revLogger.info(`Triggering PR revision for ${repoName} — PR #${pending.pr.number}, issues: ${pending.issueNumbers.map(n => `#${n}`).join(", ")}`);
-  const session: Omit<SessionEvent, "status"> = {
+  const session: Omit<SessionEvent, "status" | "at"> = {
     phase: "revise", repo: repoConfig.githubRepo, pr: pending.pr.number,
-    items: pending.issueNumbers.map((n) => itemOf(repoConfig, n)),
+    items: pending.issueNumbers.map((n) => itemOf(repoConfig, n)), runId: newRunId(),
   };
-  let ended: { status: "finished" | "failed"; detail: string } = { status: "failed", detail: "the session ended without a result" };
+  let ended: SessionEnd = { ...NO_RESULT, detail: "the session ended without a result" };
   let report: SessionReport | undefined;
 
   try {
     // A read that fails (the branch sha after the session, the QA lines) throws out of here: the pass fails closed,
     // the marker saved at admission stays as it is (outcome unknown), and nothing is written to take back.
-    await emit(rt, { kind: "session", session: { ...session, status: "started" } }, null, revLogger);
+    await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp() } }, null, revLogger);
     // QA before the merge: its FAIL is a PR comment, not a review, so the session is handed its failing lines.
-    const qaFeedback = (await qaBeforeMergeApplies(repoConfig, config)) === true ? await latestQaFailLines(repoConfig, pending.pr.number, revLogger) : undefined;
+    const qaFeedback = (await qaBeforeMergeApplies(repoConfig, config)) === true ? await latestQaFailLines(repoConfig, pending.pr.number, head, revLogger) : undefined;
     const result = await revisePRFeedback(
       rt.trust, repoConfig, revLogger, runAbort.signal,
       pending.pr.number, pending.issueNumbers, qaFeedback, beforeSha, headBranch,
     ).catch(reportLaunchThrew);
-    reportRunResult(runnerName(), !!result.upstreamLimit, result.upstreamLimit?.reason, result.upstreamLimit?.resetAtMs);
+    reportRefusal(runnerName(), result.upstreamLimit);
     ended = result.success
-      ? { status: "finished", detail: result.noCommit ? `no commit: ${result.noCommitReason ?? "branch already correct"}` : "changes pushed, back to review" }
-      : { status: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
+      ? { status: "finished", outcome: result.noCommit ? "noWork" : "completed", detail: result.noCommit ? `no commit: ${result.noCommitReason ?? "branch already correct"}` : "changes pushed, back to review" }
+      : { status: "failed", outcome: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
     if (wantsSessionReports() && result.success) {
       const pr = await prReport(repoConfig, pending.pr.number, revLogger);
       report = { ...(result.summary ? { text: result.summary } : {}), ...(pr ? { pr } : {}) };
@@ -213,6 +231,9 @@ export async function tryRevision(
     if (result.success) {
       rt.memory.revisionFailureCount.set(repoName, 0);
       rt.memory.revisionEscalated.delete(repoName);
+
+      // Builder preflight: the revision's pushed head is checked and fixed here, before the PR goes back to review.
+      if (!result.noCommit) await preflightBeforeReview(rt.trust, repoConfig, config, revLogger, runAbort.signal, { number: pending.pr.number, headBranch }, pending.issueNumbers);
 
       if (result.noCommit) {
         // The session completed and the read after it showed the head unchanged: the round counts now. A count that
@@ -273,6 +294,7 @@ export async function tryRevision(
         revLogger.error(why);
         rt.memory.revisionFailureCount.set(repoName, maxFailures);
         rt.memory.revisionEscalated.add(repoName);
+        rt.memory.revisionExhaustedAt.set(repoName, new Date().toISOString());
         const stoppedHead = pending.pr.headRefOid;
         if (stoppedHead) rt.memory.revisionStoppedHead.set(repoName, stoppedHead);
         events.push({ message: `${repoConfig.githubRepo} PR #${pending.pr.number}: ${why}`, level: "error" });
@@ -284,6 +306,7 @@ export async function tryRevision(
       // The card still goes to Blocked: the work has stopped, and the board says why.
       if (result.upstreamLimit || isUpstreamBlocked("github")) {
         const why = stoppedReason(`Revision of PR #${pending.pr.number}`, result, isUpstreamBlocked("github"));
+        await holdPolicyBlocked(repoConfig, pending.issueNumbers, result.upstreamLimit, revLogger);
         for (const n of pending.issueNumbers) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, revLogger);
         return null;
       }
@@ -301,6 +324,7 @@ export async function tryRevision(
       // only discovered by someone thinking to look.
       if (newCount >= maxFailures && !rt.memory.revisionEscalated.has(repoName)) {
         rt.memory.revisionEscalated.add(repoName);
+        rt.memory.revisionExhaustedAt.set(repoName, new Date().toISOString());
         const issues = pending.issueNumbers.map((n) => `#${n}`).join(", ");
         revLogger.error(
           `Revision retries exhausted on PR #${pending.pr.number} — no further attempts will be made ` +
@@ -325,7 +349,7 @@ export async function tryRevision(
   } finally {
     activeRuns.delete(runAbort);
     rt.builds.ended(repoName);
-    await emit(rt, { kind: "session", session: { ...session, ...ended, ...(report ? { report } : {}) } }, null, revLogger);
+    await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems: session.items, ...(report ? { report } : {}) } }, null, revLogger);
   }
 }
 

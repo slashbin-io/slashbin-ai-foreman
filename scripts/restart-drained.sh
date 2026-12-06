@@ -21,9 +21,39 @@ UNIT=slashbin-foreman.service
 # worktree setup left node_modules a symlink to itself; dist/config.js could not find
 # zod, and the restart already draining would have come back crash-looping.
 cd "$(dirname "$0")/.."
+# Refuse a checkout or build behind what was merged. 2026-11-19 1:49 pm: the restart
+# after PR #359 merged reloaded the old code; this script never pulled, and "restarted"
+# read as deployed for 40 minutes. This repo ships from features (CLAUDE.md), so a
+# restart's job is to run origin/features.
+if git fetch -q origin features 2>/dev/null; then
+  head=$(git rev-parse HEAD); want=$(git rev-parse origin/features)
+  if [ "$head" != "$want" ]; then
+    echo "refused: the checkout is at ${head:0:7}, origin/features is ${want:0:7}; run git checkout --detach origin/features && npm ci && npm run build"; exit 1
+  fi
+else
+  echo "refused: could not fetch origin features to confirm the checkout is current"; exit 1
+fi
+# dist/build-info.json (scripts/stamp-build.mjs) names the commit dist/ was compiled from;
+# a timestamp cannot, since an old checkout built late looks fresh.
+built=$(node -e 'try{process.stdout.write(require("./dist/build-info.json").commit||"")}catch{}' 2>/dev/null)
+if [ "$built" != "$head" ]; then
+  short=${built:0:7}
+  echo "refused: dist/ was built from ${short:-an unknown commit}, not the checkout ${head:0:7}; run npm ci && npm run build"; exit 1
+fi
 if [ -L node_modules ] || ! node -e 'import("./dist/config.js")' >/dev/null 2>&1; then
   echo "refused: dist/ cannot load its dependencies (node_modules is a symlink or broken); run npm ci && npm run build"; exit 1
 fi
+# Refuse a build that does not type-check. 2026-11-14 8:03 pm: a deploy ran tsc with
+# three @opentelemetry packages missing from node_modules; tsc still emitted dist/,
+# dist/config.js loaded, and the Foreman restarted into a crash (down ~2.5 min).
+if ! npx --no-install tsc --noEmit -p . >/dev/null 2>&1; then
+  echo "refused: the source does not type-check against node_modules (npx tsc --noEmit); run npm ci && npm run build"; exit 1
+fi
+# A headless caller (the EM seat, a cron) has no login session, so neither variable is
+# set and `set -u` killed the script here before the restart (2026-11-28 2:50 pm).
+# Both have one standard value for this user; default to it.
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 since=$(date "+%Y-%m-%d %H:%M:%S")
 env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
   systemctl --user --no-block restart "$UNIT" || { echo "restart failed"; exit 1; }

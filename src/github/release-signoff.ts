@@ -52,6 +52,9 @@ export async function unsignedIssues(
   return out.sort((a, b) => a - b);
 }
 
+/** How long a "never adopted" answer is trusted before the comments are read again. */
+export const NOT_ADOPTED_TTL_MS = 30 * 60_000;
+
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
 
@@ -63,6 +66,14 @@ const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
 export class ReleaseSignoff {
   /** `repo#N` whose sign-off a human applied; never re-read. */
   private readonly humanSigned = new Set<string>();
+  /**
+   * `repo#N` → when a "no carried comment" answer expires. 2026-11-14 this read ran
+   * for every signed issue in every open release, every 60 s pass: 2,536 of the
+   * Foreman's 3,103 REST calls in an hour. The carried comment is only written
+   * when an issue is adopted, before it is signed, so an answer of "never adopted"
+   * on a signed issue holds; the expiry bounds it anyway.
+   */
+  private readonly notAdopted = new Map<string, number>();
   /** `repo#PR` → the head and sets last posted. */
   private readonly posted = new Map<string, string>();
 
@@ -78,12 +89,16 @@ export class ReleaseSignoff {
   async foremanApplied(config: RepoConfig, n: number): Promise<boolean> {
     const key = `${config.githubRepo}#${n}`;
     if (this.humanSigned.has(key)) return false;
+    if ((this.notAdopted.get(key) ?? 0) > Date.now()) return false;
     const rows = (await ghAsync([
       "api", `repos/${config.githubRepo}/issues/${n}/comments?per_page=100`, "--paginate",
       "--jq", ".[] | {body: .body, by: .user.login} | @json",
     ], config.repoPath)).split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { body?: string; by?: string });
     const adopted = rows.find((r) => (r.body ?? "").includes(CARRIED_MARK));
-    if (!adopted?.by) return false;
+    if (!adopted?.by) {
+      this.notAdopted.set(key, Date.now() + NOT_ADOPTED_TTL_MS);
+      return false;
+    }
     const events = (await ghAsync([
       "api", `repos/${config.githubRepo}/issues/${n}/events?per_page=100`, "--paginate",
       "--jq", '.[] | select(.event=="labeled") | {label: .label.name, by: .actor.login} | @json',
@@ -126,17 +141,18 @@ export class ReleaseSignoff {
    * the unsigned set changed since the last post, and comments once per set.
    * A failed write is logged and retried next pass; it never throws.
    */
-  async syncSignoff(config: RepoConfig, pr: number, headSha: string, unsigned: number[], logger: Logger, unresolved: number[] = []): Promise<void> {
+  async syncSignoff(config: RepoConfig, pr: number, headSha: string, unsigned: number[], logger: Logger, unresolved: number[] = [], dark: readonly number[] = []): Promise<void> {
     const held = unsigned.length + unresolved.length > 0;
     const key = `${config.githubRepo}#${pr}`;
-    const state = `${headSha}|${unsigned.join(",")}|${unresolved.join(",")}`;
+    const state = `${headSha}|${unsigned.join(",")}|${unresolved.join(",")}|${dark.join(",")}`;
     if (this.posted.get(key) === state) return;
     const ctx = config.github.signoffStatusContext;
-    const description = !held
-      ? "Every issue in this release is signed off by the EM"
+    // A dark issue rides unsigned (#353): the status names it, so "every issue signed" never hides one (SLA-5216).
+    const description = (!held
+      ? (dark.length > 0 ? `Every other issue signed off by the EM; shipped dark, unsigned: ${list([...dark])}` : "Every issue in this release is signed off by the EM")
       : (unsigned.length > 0
         ? `Awaiting EM sign-off (ready for prod release): ${list(unsigned)}`
-        : `Cannot read merged PR ${list(unresolved)}; sign-off unknown`).slice(0, 140);
+        : `Cannot read merged PR ${list(unresolved)}; sign-off unknown`)).slice(0, 140);
     try {
       await ghAsync([
         "api", "--method", "POST", `repos/${config.githubRepo}/statuses/${headSha}`,

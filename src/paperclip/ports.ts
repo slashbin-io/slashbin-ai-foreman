@@ -19,6 +19,7 @@ export interface IndexPort {
   readonly rowContent: Map<string, RowContent>;
   readonly blockAction: Map<string, string>;
   readonly closedCards: Set<string>;
+  write<T>(id: string, send: () => Promise<T>): Promise<T | null>;
   readonly servedRepos: Set<string>;
   duplicates: Duplicate[];
   keyNow(repo: string): string;
@@ -36,7 +37,7 @@ export interface IndexPort {
   markClosed(id: string): void;
   markOpen(id: string): void;
   terminal(id: string): boolean;
-  setHolder(id: string, agentId: string | null): void;
+  setHolder(id: string, agentId: string | null, userId?: string | null): void;
   repoOfCard(id: string): string | undefined;
   writtenRepo(id: string): string | null;
 }
@@ -46,6 +47,7 @@ export interface PlacementPort {
   readonly rowStage: Map<string, PaperclipStage>;
   readonly blockedReason: Map<string, string>;
   readonly blockedOwner: Map<string, string>;
+  readonly personHolds: Map<string, string>;
   readonly deferredMoves: Map<string, PaperclipStepMove>;
   readonly ghStage: Map<string, PaperclipStage | "done">;
   readonly blockedAt: Map<string, PaperclipStage | "done" | undefined>;
@@ -58,10 +60,12 @@ export interface PlacementPort {
   persistBlock(id: string): void;
   clearBlock(id: string): void;
   externalHold(id: string): boolean;
+  loadOperatorHoldLabel(now?: number): Promise<void>;
   holdStandsAt(id: string, stage: PaperclipStage | "done"): Promise<boolean>;
   holdOutranks(id: string, stage: PaperclipStage): boolean;
   rulingPending(id: string, stage: PaperclipStage): boolean;
   holderMatches(id: string, stage: PaperclipStage | "done"): boolean;
+  stageLabelMatches(id: string, stage: PaperclipStage | "done"): Promise<boolean>;
   placeHeld(id: string): Promise<void>;
   move(id: string, to: PaperclipStepMove, held?: boolean, liveOpen?: boolean): Promise<boolean>;
   retryDeferredMoves(): Promise<void>;

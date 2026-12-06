@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GitHubRecordStore, RECORD_MARKER, parseRecordBody, recordBody } from "../dist/github/record-store.js";
+import { GitHubRecordStore, RECORD_MARKER, parseRecordBody, recordBody, setRecordCachePath } from "../dist/github/record-store.js";
 import { InMemoryRecordStore } from "../dist/record-store.js";
 import { activeWorkSource } from "../dist/plugins/registry.js";
 import { startGitHubWorkSource } from "./agent-plugins.mjs";
@@ -43,12 +43,12 @@ function fakeIo({ fail = () => false } = {}) {
       if (m && args.includes("POST")) {
         const row = { id: nextId++, login: SELF, body: bodyArg };
         board.set(m[1], [...(board.get(m[1]) ?? []), row]);
-        return String(row.id);
+        return `HTTP/2.0 201 Created\nEtag: W/"w-${row.id}"\n\n${JSON.stringify({ id: row.id })}`;
       }
       const e = url.match(/^repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/);
       if (e && args.includes("PATCH")) {
         for (const rows of board.values()) for (const c of rows) if (c.id === Number(e[1])) c.body = bodyArg;
-        return "";
+        return `HTTP/2.0 200 OK\nEtag: W/"w-${e[1]}"\n\n{}`;
       }
       throw new Error(`unexpected gh ${args.join(" ")}`);
     },
@@ -247,10 +247,10 @@ if ((m = url.match(/issues\\/(\\d+)\\/comments/)) && !a.includes("-X")) {
   process.stdout.write((S.board[m[1]] || []).filter((c) => c.body.startsWith("${RECORD_MARKER}")).map((c) => JSON.stringify(c)).join("\\n"));
 } else if (m && a.includes("POST")) {
   const row = { id: 500 + S.log.length, login: "${SELF}", body };
-  (S.board[m[1]] = S.board[m[1]] || []).push(row); save(); process.stdout.write(String(row.id));
+  (S.board[m[1]] = S.board[m[1]] || []).push(row); save(); process.stdout.write("HTTP/2.0 201 Created\\nEtag: W/w-" + row.id + "\\n\\n" + JSON.stringify({ id: row.id }));
 } else if ((m = url.match(/issues\\/comments\\/(\\d+)$/)) && a.includes("PATCH")) {
   for (const rows of Object.values(S.board)) for (const c of rows) if (c.id === Number(m[1])) c.body = body;
-  save();
+  save(); process.stdout.write("HTTP/2.0 200 OK\\nEtag: W/w-" + m[1] + "\\n\\n{}");
 } else { process.stderr.write("unexpected " + a.join(" ") + "\\n"); process.exit(1); }
 `);
   chmodSync(join(bin, "gh"), 0o755);
@@ -303,4 +303,120 @@ test("a hung read of one item does not hold up another item's load", async () =>
   assert.deepEqual(await store.loadRecord(issue(31), cfg), { status: "found", record: { ok: true } });
   hang();
   assert.deepEqual(await stuck, { status: "absent" });
+});
+
+// A restart must not re-read every item: the cache file plus If-None-Match turns each read into a free 304.
+function etagIo(board) {
+  const calls = [];
+  const etagOf = (c) => `W/"${c.id}-${c.body.length}"`;
+  const io = {
+    login: () => SELF,
+    run(args) {
+      calls.push(args);
+      const url = args.find((a) => a.startsWith("repos/")) ?? "";
+      const inm = args.find((a) => a.startsWith("If-None-Match: "))?.slice(15);
+      const e = url.match(/issues\/comments\/(\d+)$/);
+      if (e && args.includes("-i")) {
+        const c = [...board.values()].flat().find((x) => x.id === Number(e[1]));
+        if (inm === etagOf(c)) { const err = new Error("gh: HTTP 304"); err.stdout = "HTTP/2.0 304 Not Modified\n\n"; throw err; }
+        return `HTTP/2.0 200 OK\nEtag: ${etagOf(c)}\n\n${JSON.stringify({ id: c.id, body: c.body, user: { login: c.login } })}`;
+      }
+      const l = url.match(/issues\/(\d+)\/comments\?per_page=100$/);
+      if (l && args.includes("-i")) {
+        const rows = board.get(l[1]) ?? [];
+        const tag = `W/"list-${l[1]}-${rows.length}"`;
+        if (inm === tag) { const err = new Error("gh: HTTP 304"); err.stdout = "HTTP/2.0 304 Not Modified\n\n"; throw err; }
+        return `HTTP/2.0 200 OK\nEtag: ${tag}\n\n${JSON.stringify(rows.map((c) => ({ id: c.id, body: c.body, user: { login: c.login } })))}`;
+      }
+      if (l && args.includes("--paginate")) {
+        return (board.get(l[1]) ?? []).filter((c) => c.body.startsWith(RECORD_MARKER)).map((c) => JSON.stringify(c)).join("\n");
+      }
+      throw new Error(`unexpected gh ${args.join(" ")}`);
+    },
+  };
+  return { io, calls };
+}
+
+test("a restart revalidates cached records with conditional reads and trusts a 304", async () => {
+  const board = new Map([["7", [{ id: 70, login: SELF, body: recordBody({ a: 1 }) }]]]);
+  const path = join(mkTmp("recache"), "records.json");
+  const first = etagIo(board);
+  const s1 = new GitHubRecordStore(first.io, 0, path);
+  assert.equal((await s1.loadRecord(issue(7), cfg)).status, "found");
+  assert.equal((await s1.loadRecord(issue(8), cfg)).status, "absent");
+  s1.flush();
+  // Restart 1: no etag yet, so a 200 (one call each, as before) which records the etags.
+  const second = etagIo(board);
+  const s2 = new GitHubRecordStore(second.io, 0, path);
+  assert.deepEqual((await s2.loadRecord(issue(7), cfg)).record, { a: 1 });
+  assert.equal((await s2.loadRecord(issue(8), cfg)).status, "absent");
+  assert.equal(second.calls.filter((a) => a.includes("--paginate")).length, 0);
+  s2.flush();
+  // Restart 2: every read is a 304.
+  const third = etagIo(board);
+  const s3 = new GitHubRecordStore(third.io, 0, path);
+  assert.deepEqual((await s3.loadRecord(issue(7), cfg)).record, { a: 1 });
+  assert.equal((await s3.loadRecord(issue(8), cfg)).status, "absent");
+  assert.ok(third.calls.every((a) => a.some((x) => x.startsWith("If-None-Match: "))));
+});
+
+test("a record edited while the Foreman was down is read fresh after a restart", async () => {
+  const board = new Map([["7", [{ id: 70, login: SELF, body: recordBody({ a: 1 }) }]]]);
+  const path = join(mkTmp("recache2"), "records.json");
+  const s1 = new GitHubRecordStore(etagIo(board).io, 0, path);
+  await s1.loadRecord(issue(7), cfg); s1.flush();
+  board.get("7")[0].body = recordBody({ a: 2, longer: true });
+  const s2 = new GitHubRecordStore(etagIo(board).io, 0, path);
+  assert.deepEqual((await s2.loadRecord(issue(7), cfg)).record, { a: 2, longer: true });
+});
+
+test("a cache file written as another login is ignored", async () => {
+  const board = new Map([["7", [{ id: 70, login: SELF, body: recordBody({ a: 1 }) }]]]);
+  const path = join(mkTmp("recache3"), "records.json");
+  const s1 = new GitHubRecordStore(etagIo(board).io, 0, path);
+  await s1.loadRecord(issue(7), cfg); s1.flush();
+  const f = JSON.parse(readFileSync(path, "utf8")); f.self = "someone-else"; writeFileSync(path, JSON.stringify(f));
+  const next = etagIo(board);
+  const warned = [];
+  const s2 = new GitHubRecordStore({ ...next.io, warn: (m) => warned.push(m) }, 0, path);
+  await s2.loadRecord(issue(7), cfg);
+  assert.equal(next.calls.filter((a) => a.includes("--paginate")).length, 1);
+  // An ignored cache costs a full read of every item: it must say so, not stay silent.
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /someone-else/);
+});
+
+// The daemon's order (2026-11-20): the Paperclip mirror loads a repo record ~0.7 s before codeHost.configureState
+// sets the path. The store read the file once, at that first load, found no path and never looked again: every
+// restart re-read all ~2,350 items in full and spent the hour's quota in under 90 s.
+test("a load before the cache path is set still revalidates once the path is set", async () => {
+  const board = new Map([["7", [{ id: 70, login: SELF, body: recordBody({ a: 1 }) }]], ["9", []]]);
+  const path = join(mkTmp("recache4"), "records.json");
+  const s1 = new GitHubRecordStore(etagIo(board).io, 0, path);
+  await s1.loadRecord(issue(7), cfg); s1.flush();
+  const next = etagIo(board);
+  const s2 = new GitHubRecordStore(next.io, 0); // no persistPath: the module-level path, as in production
+  try {
+    setRecordCachePath(null);
+    assert.equal((await s2.loadRecord(issue(9), cfg)).status, "absent"); // the mirror's early load
+    setRecordCachePath(path); // configureState
+    assert.deepEqual((await s2.loadRecord(issue(7), cfg)).record, { a: 1 });
+    const of7 = next.calls.filter((a) => a.some((x) => x.includes("issues/7/") || x.includes("comments/70")));
+    assert.equal(of7.length, 1);
+    assert.ok(of7[0].includes("-i"), "item 7 is revalidated, not read in full");
+  } finally {
+    setRecordCachePath(null);
+  }
+});
+
+test("a save keeps the ETag of the write, so the next restart revalidates the comment with a free 304", async () => {
+  const path = join(mkTmp("recache-save"), "records.json");
+  const { io, calls } = fakeIo();
+  const s1 = new GitHubRecordStore(io, 0, path);
+  assert.equal(await s1.saveRecord(issue(9), { a: 1 }, cfg), true); // POST
+  assert.equal(await s1.saveRecord(issue(9), { a: 2 }, cfg), true); // PATCH
+  assert.ok(writes(calls).every((a) => a.includes("-i")), "writes ask for the headers");
+  s1.flush();
+  const e = Object.values(JSON.parse(readFileSync(path, "utf8")).entries)[0];
+  assert.match(e.etag, /^W\/"w-\d+"$/);
 });

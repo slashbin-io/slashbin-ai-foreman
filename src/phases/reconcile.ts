@@ -6,6 +6,7 @@ import type { Logger } from "../logger.js";
 import { emit, advance } from "../work-source.js";
 import { reviewMove } from "../lifecycle.js";
 import { reconcileRepo } from "../reconciler.js";
+import { reviewLandedRange } from "./landed-range.js";
 import { roleFor } from "../plugins/registry.js";
 import { hasStage } from "../stages.js";
 import { QA_PENDING_HOLD, type ReviewTrailer } from "../session/protocol.js";
@@ -14,6 +15,8 @@ import { CycleEvent, itemOf, labelFromTrailer, notifyOnce, workStateOf } from ".
 import { codeHost } from "../plugins/registry.js";
 import type { CodeHost } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
+import { AWAITING_EVIDENCE_LABEL, expireAwaitingEvidence, shippedInPromotions } from "./evidence-expiry.js";
+import { epicRefs } from "../unstick.js";
 
 /**
  * Set the outcome label the review run reported, for issues it merged but left at
@@ -227,6 +230,50 @@ export async function resumeHumanMerges(
   return out;
 }
 
+/** How often a repo's `awaiting evidence` cards are looked at: each check reads one timeline per labelled card. */
+const EVIDENCE_CHECK_EVERY_MS = 3_600_000;
+const evidenceCheckedAt = new Map<string, number>();
+
+/**
+ * `awaiting evidence` cards expire like a production hold (`backoff.holdMaxAgeMs`; off at 0): see `evidence-expiry.ts`.
+ * Hourly per repo. Never throws.
+ */
+export async function runAwaitingEvidenceExpiry(repoConfig: RepoConfig, config: AgentConfig, logger: Logger, nowMs = Date.now()): Promise<number> {
+  const maxAge = config.backoff.holdMaxAgeMs;
+  if (!(maxAge > 0)) return 0;
+  if (nowMs - (evidenceCheckedAt.get(repoConfig.name) ?? 0) < EVIDENCE_CHECK_EVERY_MS) return 0;
+  evidenceCheckedAt.set(repoConfig.name, nowMs);
+  try {
+    const plugin = roleFor("unstick", config);
+    const host = codeHost();
+    const repo = repoConfig.githubRepo;
+    const shipped = shippedInPromotions((n) => host.mergedPromotionsMentioning(repoConfig, n));
+    const res = await expireAwaitingEvidence(nowMs, maxAge, config.unstickEscalationOwner ?? "", {
+      // A card that also carries a lifecycle or blocked label is still in the pipeline: expiry leaves it to its stage.
+      openLabeled: async () => (await host.getOpenIssues(repo, repoConfig.repoPath, logger))
+        .filter((i) => host.hasLabel(i, AWAITING_EVIDENCE_LABEL)
+          && ![...Object.values(repoConfig.lifecycleLabels), repoConfig.github.blockedLabel].some((l) => host.hasLabel(i, l)))
+        .map((i) => i.number),
+      newestEventAt: (n) => host.lastIssueActivity(repoConfig, n),
+      readBody: (n) => host.readIssueBody(repoConfig, n),
+      // Shipped means named in a merged production promotion; unknown is never shipped (see `shippedInPromotions`).
+      shipped,
+      epicOf: (body) => (repoConfig.epicRefLabel ? (epicRefs(body, repoConfig.epicRefLabel)[0] ?? null) : null),
+      fileFollowUp: async (input) => plugin?.fileVerifyFollowUp
+        ? await plugin.fileVerifyFollowUp(repoConfig, config, input, logger)
+        : { kind: "failed", detail: "no plugin files follow-ups" },
+      closeCard: (n, c) => host.retireLabelledIssue(repoConfig, n, AWAITING_EVIDENCE_LABEL, c, true),
+      releaseCard: (n, c) => host.retireLabelledIssue(repoConfig, n, AWAITING_EVIDENCE_LABEL, c, false),
+    }, logger);
+    const n = res.closed.length + res.followedUp.length;
+    if (n > 0 || res.kept.length > 0) logger.info(`\`${AWAITING_EVIDENCE_LABEL}\` expiry: closed ${res.closed.join(",") || "none"}, followed up ${res.followedUp.join(",") || "none"}, kept ${res.kept.join(",") || "none"}`);
+    return n;
+  } catch (err) {
+    logger.warn(`\`${AWAITING_EVIDENCE_LABEL}\` expiry failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 0;
+  }
+}
+
 /**
  * The reconcile stage: orphaned commits, rejected branches, and the three dead
  * zones. Returns how many items it processed. Never throws — each half catches
@@ -241,8 +288,10 @@ export async function runReconcileStage(
 ): Promise<number> {
   let processed = 0;
   const reconLogger = base.child({ phase: "reconcile" });
+  let baseHead: string | null = null;
   try {
     const result = await reconcileRepo(repoConfig, reconLogger);
+    baseHead = result.baseHead;
     if (result.reconciled) {
       // reconcileRepo opened a PR for orphaned commits; report its linked items
       // as in review so the Review phase's gate sees it. Immediately after the
@@ -443,6 +492,11 @@ export async function runReconcileStage(
     );
   }
 
+  // Last: commits that reached the base branch without an approved PR (#393). Dark behind FOREMAN_LANDED_REVIEW;
+  // never throws, and a null baseHead (the fetch failed) skips it.
+  await reviewLandedRange(rt, repoConfig, config, baseHead, reconLogger, events);
+
+  processed += await runAwaitingEvidenceExpiry(repoConfig, config, base.child({ phase: "reconcile" }));
   return processed;
 }
 

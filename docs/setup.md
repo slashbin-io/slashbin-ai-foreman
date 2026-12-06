@@ -26,6 +26,7 @@ and runs setup. This page is the same thing by hand.
 | Node.js 22.12 or newer (the handoff-contract client is an ES module loaded with `require`). The optional metrics log also needs `node:sqlite`, which Node 22.12 ships only behind a flag; without it the daemon still starts and logs a warning ([metrics.md](metrics.md#requirements)) | `node --version` |
 | Claude Code, logged in | `claude --version` |
 | GitHub CLI | `gh --version` |
+| bubblewrap (`bwrap`), while `confineSessions` is on, its default: sessions run inside it, and the daemon refuses to start without it (exit 78) | `bwrap --version` |
 
 **A checkout of every repo the Foreman will work on**, on the same machine. The
 Foreman edits code in that checkout and pushes from it.
@@ -49,6 +50,8 @@ token into a chat or into the config file.
 | `SRE_GITHUB_KEY` | `srePath` is set | The account that verifies merged work in dev. |
 | `EM_GITHUB_TOKEN` | The `unstick` stage runs (see [pipeline.md](pipeline.md)) | The Engineering Manager's account, handed to the unstick session. Also needs `emRepoPath` (the EM checkout). Required once `emRepoPath` is set: unset or rejected, the daemon refuses to start. |
 
+With `metrics.enabled` the daemon also needs the company-record shipper's three variables (receiver base URL, key, watermark key; `src/metrics/ship.ts`) and refuses to start (exit 78) without them.
+
 The Foreman's token also writes its records: one comment per issue or PR, and one closed
 bookkeeping issue per repo, created on first use. It needs permission to comment on and
 open issues in every managed repo. See [upgrading.md](upgrading.md#what-happens-to-existing-state-on-first-start).
@@ -65,9 +68,9 @@ implementation, revision, and orphan-PR recovery. The example below leaves
 and promotion are included; automated review, verification, and release require
 the additional configuration described in [pipeline.md](pipeline.md).
 
-The core ships neutral. Slashbin's own deployment defaults (who an unstick give-up
-mentions, the QA repo, the review MCP tools) come from `"profile": "slashbin"`; see
-[Profiles](config-guide.md#profiles). Other deployments leave `profile` unset.
+The core ships neutral. A deployment's own values (who an unstick give-up mentions, the
+QA repo, the review MCP tools) go in its `.ai-agent.json`; see
+[A deployment's own values](config-guide.md#a-deployments-own-values).
 
 The smallest working config using those defaults:
 

@@ -66,7 +66,7 @@ if (args[0] === "pr" && args[1] === "list") {
 const fs = require("node:fs");
 const env = {};
 for (const k of Object.keys(process.env)) if (k.startsWith("FOREMAN_STAGE_") || k === "FOREMAN_LIFECYCLE_LABELS" || k === "FOREMAN_TRIGGER_LABEL") env[k] = process.env[k];
-fs.appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: process.argv[3], cwd: process.cwd(), env }) + "\\n");
+fs.appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: fs.readFileSync(0, "utf8"), cwd: process.cwd(), env }) + "\\n");
 process.stdout.write(fs.readFileSync(${JSON.stringify(F.claudeOut)}, "utf8"));
 `);
   chmodSync(join(bin, "gh"), 0o755);
@@ -108,8 +108,17 @@ function arrange({ featurePrs = [], openPrs = [], claudeOut = "", alerts = [], a
 const lines = (f) => readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const claudeRuns = () => lines(F.claudeLog);
 const ghCalls = () => lines(F.ghLog);
-/** The promote stage's first act is listing the ready-for-prod issues. */
-const promoteRan = () => ghCalls().some((a) => a[0] === "issue" && a[1] === "list");
+/**
+ * The promote stage's first act is listing the open issues. A custom stage that launches reads the same list once right after
+ * it reads its PR (it must not launch on a card already held blocked), so that one read is not promote.
+ */
+const promoteRan = () => {
+  const calls = ghCalls();
+  const view = calls.findIndex((a) => a[0] === "pr" && a[1] === "view");
+  const rest = calls.slice(view + 1);
+  const afterPreflight = rest[0] && rest[0][0] === "issue" && rest[0][1] === "list" ? rest.slice(1) : rest;
+  return afterPreflight.some((a) => a[0] === "issue" && a[1] === "list");
+};
 
 // foreman#208: a fixture PR in `featurePrs` is the legacy shared-branch Foreman PR (head `features`, still owned) into the base `develop`.
 const SHA = "a".repeat(40);

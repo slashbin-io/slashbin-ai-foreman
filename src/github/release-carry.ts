@@ -27,6 +27,7 @@ import type { Logger } from "../logger.js";
 import { formatGhError, getOpenIssues, hasLabel } from "./cache.js";
 import { commentOnIssue } from "./ci-gate.js";
 import { ghAsync } from "./gh.js";
+import { MERGED_PR_WINDOW } from "./release.js";
 import { hasCommentContaining } from "./pr-comments.js";
 import { extractImplementedIssues, type PrCommit } from "./discovery.js";
 import type { PromotionIssue } from "./promotion.js";
@@ -57,6 +58,39 @@ export function mergedPrNumber(headline: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
+/**
+ * Whether `repo` changed since release carry last listed it; null (the default, and every test) = always.
+ * 2026-11-14: listing every carried merge each 60 s pass was ~360 of ~2,560 gh calls/hr (one compare and a
+ * `pr view` per merge). A PR edit, merge or push is a webhook, so a corrected PR body still wakes the gate
+ * and is re-read on the next pass (#90); a quiet repo reuses its last complete listing until the forced check.
+ */
+let carryGate: ((repo: string) => Promise<boolean>) | null = null;
+/** repo → its last complete listing (every merge read), reused while the gate says nothing changed. */
+const lastListing = new Map<string, CarriedMerge[]>();
+
+/**
+ * Whether `repo` changed since its merged PRs' views were last read (its own gate consumer, apart from `carryGate`,
+ * which the plain listing consumes); null = every pass reads afresh. A merged PR's title, body and commits change only by
+ * an edit or push, which is a webhook: the view is kept until this says the repo changed (or the forced check).
+ */
+let viewsGate: ((repo: string) => Promise<boolean>) | null = null;
+/** repo → its merged PRs' views from earlier passes. */
+const keptViews = new Map<string, PrViews>();
+/**
+ * repo → numbers that are not a PR. A `(#N)` suffix is usually an ISSUE number, and issues and PRs share one number
+ * space: such a number never becomes a PR, so it is asked about once, not on every pass (2026-11-30: a `pr view`
+ * that fails with "could not resolve" each pass was most of 495 GraphQL calls an hour).
+ */
+const notPrs = new Map<string, Set<number>>();
+
+export function configureCarryGate(due: ((repo: string) => Promise<boolean>) | null, views: ((repo: string) => Promise<boolean>) | null = null): void {
+  carryGate = due;
+  viewsGate = views;
+  lastListing.clear();
+  keptViews.clear();
+  notPrs.clear();
+}
+
 async function readPr(prViews: PrViews, repo: string, pr: number, cwd: string): Promise<PrView> {
   const key = `${repo}#${pr}`;
   const known = prViews.get(key);
@@ -74,6 +108,21 @@ async function readPr(prViews: PrViews, repo: string, pr: number, cwd: string): 
   return view;
 }
 
+/** Fill `prViews` for every wanted PR that one merged-PR listing holds. Never throws. */
+export async function prefetchMerged(prViews: PrViews, wanted: ReadonlySet<number>, repo: string, base: string, cwd: string): Promise<void> {
+  try {
+    const listed = JSON.parse((await ghAsync(["pr", "list", "--repo", repo, "--state", "merged", "--base", base,
+      "--json", "number,state,title,body,headRefName,commits", "--limit", String(MERGED_PR_WINDOW)], cwd)) || "[]") as (Partial<PrView> & { number: number })[];
+    for (const v of listed) {
+      if (!wanted.has(v.number) || v.state !== "MERGED") continue;
+      prViews.set(`${repo}#${v.number}`, {
+        state: v.state, title: v.title ?? "", body: v.body ?? "", headRefName: v.headRefName ?? "",
+        commits: Array.isArray(v.commits) ? v.commits : [],
+      });
+    }
+  } catch { /* each merge is read on its own below */ }
+}
+
 /**
  * The PRs merged into the base branch that production lacks, each with the
  * issues it implements. Null when GitHub could not be read: the release then
@@ -81,7 +130,15 @@ async function readPr(prViews: PrViews, repo: string, pr: number, cwd: string): 
  */
 export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, unresolved?: number[]): Promise<CarriedMerge[] | null> {
   const { githubRepo: repo, productionBranch, baseBranch, repoPath: cwd } = repoConfig;
-  const prViews: PrViews = new Map();
+  if (viewsGate !== null && await viewsGate(repo).catch(() => true)) keptViews.delete(repo);
+  const prViews: PrViews = new Map(viewsGate !== null ? keptViews.get(repo) ?? [] : []);
+  const knownNotPrs = notPrs.get(repo) ?? new Set<number>();
+  notPrs.set(repo, knownNotPrs);
+  // Only the plain listing is reused: a caller collecting `unresolved` must see every read fail or succeed now.
+  const reusable = carryGate !== null && unresolved === undefined;
+  const last = lastListing.get(repo);
+  if (reusable && last && !(await carryGate!(repo).catch(() => true))) return last;
+  let complete = true;
   try {
     const out = await ghAsync([
       "api", `repos/${repo}/compare/${productionBranch}...${baseBranch}?per_page=100`, "--paginate",
@@ -90,12 +147,21 @@ export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, 
     const prefixes = repoConfig.github.dependencyBranchPrefixes;
     const seen = new Set<number>();
     const merges: CarriedMerge[] = [];
+    // One `pr list --state merged` answers every merge it holds, where a `pr view` each cost a GraphQL call per
+    // merge per pass (601 an hour, 2026-11-28). A merge the list lacks (past its window, or not a PR) is still
+    // read, and judged, by its own `pr view` below; a failed list changes nothing.
+    const candidates = new Set<number>();
+    for (const line of out.split("\n")) {
+      try { const n = mergedPrNumber(String((JSON.parse(line) as { headline?: unknown }).headline ?? "")); if (n !== null) candidates.add(n); } catch { /* the loop below skips it */ }
+    }
+    const missing = new Set([...candidates].filter((n) => !prViews.has(`${repo}#${n}`) && !knownNotPrs.has(n)));
+    if (missing.size >= 2) await prefetchMerged(prViews, missing, repo, baseBranch, cwd);
     for (const line of out.split("\n")) {
       if (!line.trim()) continue;
       const c = JSON.parse(line) as { sha?: unknown; headline?: unknown };
       if (typeof c.sha !== "string" || typeof c.headline !== "string") continue;
       const pr = mergedPrNumber(c.headline);
-      if (pr === null || seen.has(pr)) continue;
+      if (pr === null || seen.has(pr) || knownNotPrs.has(pr)) continue;
       seen.add(pr);
       // A `(#N)` suffix on a commit inside a merge is usually an ISSUE number, so
       // the number may not be a PR at all: skip it, never abandon the inventory.
@@ -105,7 +171,10 @@ export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, 
         // unread, so the caller that must be sure of the inventory is told which one.
         const f = formatGhError(err);
         // Judge by gh's stderr alone: the error message embeds the command, so a PR numbered 404 would match.
-        if (unresolved && !/could not resolve to a pull ?request/i.test(f.stderr ?? "")) unresolved.push(pr);
+        if (!/could not resolve to a pull ?request/i.test(f.stderr ?? "")) {
+          complete = false;
+          unresolved?.push(pr);
+        } else knownNotPrs.add(pr);
         continue;
       }
       if (view.state !== "MERGED") continue;
@@ -115,8 +184,15 @@ export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, 
         (view.headRefName === productionBranch || prefixes.some((p) => view.headRefName.startsWith(p)));
       merges.push({ pr, sha: c.sha, title: view.title || c.headline, issues, exempt });
     }
+    if (viewsGate !== null) keptViews.set(repo, new Map([...prViews].filter(([, v]) => v.state === "MERGED")));
+    if (reusable) {
+      if (complete) lastListing.set(repo, merges);
+      else lastListing.delete(repo);
+    }
     return merges;
   } catch (err) {
+    // The gate counted this change as seen: a stale listing must not stand in for the read that failed.
+    if (reusable) lastListing.delete(repo);
     logger.warn(`Release carry: could not list the merges ${productionBranch}..${baseBranch} carries; releasing the authorized issues only`, {
       ...formatGhError(err), repo,
     });

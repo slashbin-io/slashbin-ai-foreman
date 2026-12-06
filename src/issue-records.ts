@@ -13,8 +13,10 @@ import type { RepoConfig } from "./config.js";
 import { canonicalJson } from "./record-store.js";
 import { activeWorkSource } from "./plugins/registry.js";
 import type { UnstickEntry } from "./unstick.js";
+import type { StallCause, StallRecord } from "./stall-clock.js";
 import type { SavedRelease } from "./release-tracker.js";
 import type { BatchHistory } from "./dependency-batch/ledger.js";
+import type { CheckDefect } from "./phases/check-defect.js";
 
 /**
  * A release the release stage is carrying (EM#578), keyed by release PR. Kept
@@ -52,6 +54,8 @@ export interface ProdRelease {
   attempts: number;
   /** ISO time before which a held release is not re-verified. */
   retryAt?: string;
+  /** The `eligible_at` a time wait was last announced for on the release's issues: one note per time, a changed time says it again. */
+  waitNoted?: string;
   /** The production branch head at the last prod verification attempt; a different head makes a held release due now. */
   verifiedHead?: string;
   /**
@@ -62,11 +66,38 @@ export interface ProdRelease {
   /** ISO time the release stage started it. */
   since: string;
   /**
+   * ISO time (UTC, Z, whole seconds) this release's production-verification hold first began: set once on the first hold, kept
+   * across every re-hold, cleared when the release passes. Its age against `backoff.holdMaxAgeMs` is the hold's age
+   * (src/phases/verify-expiry.ts). A held record written before this field is stamped once, from the pass that first sees it.
+   */
+  originatedAt?: string;
+  /**
    * Merged by someone else (a person, or before this stage existed): the
    * release stage adopted it for prod verification, soak and close, and never
    * asked the Tech Lead or the SRE to deploy it.
    */
   adopted?: boolean;
+  /**
+   * The unsigned dark issues this release ships switched off (issue number to flag), as deploy() accepted them: an
+   * interrupted deploy's recovery marks these even when the PR body has since changed (SLA-5216).
+   */
+  dark?: Record<string, string>;
+}
+
+/**
+ * The Foreman's own record that it blocked a release PR's issues for `predeploy-stop`. It is what separates
+ * that block from a person's `blocked`, which is never retried: only issues named here, whose label the Foreman
+ * itself applied, are re-checked (release.ts `predeployRecheck`).
+ */
+export interface PredeployStop {
+  /** ISO time of the last STOP: the re-check is due `backoff.predeployStopRecheckMs` after it. */
+  at: string;
+  /** The issues the Foreman blocked for it. */
+  issues: number[];
+  /** The release head the SRE stopped. */
+  head: string;
+  /** What the STOP said (evidence and reason text): an identical one is not commented again. */
+  reason: string;
 }
 
 /** Consecutive no-commit revisions on one PR head. A different head starts afresh. */
@@ -127,10 +158,24 @@ export interface HeldIssue {
   reason: string;
 }
 
+/**
+ * The `originatedAt` for a hold being written: the prior hold's own, else (a legacy record) its `heldAt`, once;
+ * `now` only when there is no prior hold. Never `now` for an existing hold, so a rewrite cannot restart its age.
+ */
+export function holdOrigin(prior: Pick<VerifyHold, "heldAt"> & { originatedAt?: string } | undefined, now: string): string {
+  return (prior?.originatedAt ?? prior?.heldAt ?? now).replace(/\.\d+Z$/, "Z");
+}
+
 /** A merged PR whose dev verification did not pass (EM#440). */
 export interface VerifyHold {
-  /** ISO timestamp of the last verify attempt. */
+  /** ISO timestamp of the last verify attempt. Resets on every rewrite; the basis of the release facts. */
   heldAt: string;
+  /**
+   * ISO timestamp (UTC, Z suffix, whole seconds, as the EM's verify-disposition marker requires) of when this hold first began. Set once, copied on every rewrite, and
+   * deleted with the hold when it releases, so a later hold starts a new one. A record written before this
+   * field existed is backfilled from its own `heldAt` (see `holdOrigin`), so its age is a lower bound.
+   */
+  originatedAt: string;
   prNumber: number;
   /** The SRE's hold slug, or the error that left no verdict. */
   reason: string;
@@ -145,6 +190,19 @@ export interface VerifyHold {
    * and the verdict tail. Set by a visual QA FAIL or a charged verification failure that returned a verdict.
    */
   decision?: { files: string[]; evidence: string[]; verdict: string };
+}
+
+/**
+ * A release-stage read (is this issue net-zero?) that failed on every scan, and since when. Cleared by the next read
+ * that succeeds; past `toolingHoldLimitMs` it is escalated once (the issue is blocked with the error and the time).
+ */
+export interface ReleaseReadHold {
+  /** The newest error text. */
+  error: string;
+  /** ISO time of the first failed read; kept while the reads keep failing. */
+  firstFailedAt: string;
+  /** ISO time the failure passed its bound and was escalated; a repeat past the bound escalates nothing. */
+  escalatedAt?: string;
 }
 
 /** A passed prod verification: the evidence the promote stage's 0-diff path may close on. */
@@ -163,8 +221,12 @@ export interface IssueRecord {
   skipped?: SkippedIssue;
   held?: HeldIssue;
   verifyHeld?: VerifyHold;
+  /** The release stage's read about this issue has failed on every scan since this time. */
+  releaseReadHeld?: ReleaseReadHold;
   /** The EM questions asked about this issue, by `unstickKey` (src/unstick.ts). */
   unstick?: Record<string, UnstickEntry>;
+  /** Stalls on this issue, one entry per cause, each with its own start (src/stall-clock.ts, slashbin-ai-foreman#364). */
+  stalls?: Partial<Record<StallCause, StallRecord>>;
   prodVerified?: ProdVerified;
   /** Closed as a net-zero issue whose merge never reached production: no release carries it (foreman#117). */
   noopClosed?: { pr: number; at: string };
@@ -187,7 +249,7 @@ export interface IssueRecords {
   readonly unavailable: ReadonlySet<number>;
 }
 
-const FIELDS: readonly IssueField[] = ["failed", "skipped", "held", "verifyHeld", "unstick", "prodVerified", "noopClosed", "promotionStallNoted", "divergenceTold"];
+const FIELDS: readonly IssueField[] = ["failed", "skipped", "held", "verifyHeld", "releaseReadHeld", "unstick", "stalls", "prodVerified", "noopClosed", "promotionStallNoted", "divergenceTold"];
 
 /** A repo's own record is addressed with this number; no issue or PR is 0. */
 const REPO_RECORD_NUMBER = 0;
@@ -220,6 +282,8 @@ export interface PrRecord {
   release?: ProdRelease;
   /** The release PR was announced open and its end is not yet announced (was the single `release` pointer). */
   tracked?: SavedRelease;
+  /** The SRE's pre-deploy check said STOP on this release PR and the Foreman blocked its issues; what lets it re-check later. */
+  predeployStop?: PredeployStop;
   /** Consecutive no-commit revisions of this PR at one head (was `noCommitStreaks[pr]`). */
   noCommit?: NoCommitStreak;
   /** This PR was the last one closed unmerged on its branch, and the EM was alerted that the branch still stands at this head (was `rejectedBranches[branch]`). */
@@ -241,7 +305,7 @@ export interface InputAttempt {
 }
 
 export type PrField = keyof PrRecord;
-const PR_FIELDS: readonly PrField[] = ["release", "tracked", "noCommit", "rejectedHead", "attempts"];
+const PR_FIELDS: readonly PrField[] = ["release", "tracked", "predeployStop", "noCommit", "rejectedHead", "attempts"];
 
 /** What a read of several PRs found. `unavailable` is never "no record": nothing may act on those PRs this cycle. */
 export interface PrRecords {
@@ -278,10 +342,22 @@ export interface RepoRecord {
   cardBlocks?: Record<string, CardBlockRecord>;
   /** What became of each dependency batch, by batch key (PRs + head SHAs): the dependency sweep's durable memory (foreman#230). */
   dependencyBatches?: Record<string, BatchHistory>;
+  /** One check that deferred two different PRs, by `checkId` (`<owner/repo>:<slug>`). Written only by `src/phases/check-defect.ts`. */
+  checkDefects?: Record<string, CheckDefect>;
+  /** Epics (numbers in `epicRepo`) holding an open `epic-unanswered` stall on the host's issue records: the durable index a restart reads, since the due list is only asked every 30 minutes. Written only by `src/phases/unstick.ts`. */
+  epicStalls?: number[];
+  /** Issues holding an open `handoff-gave-up` stall: the durable index a restart reads, since a closed issue is no longer listed. Written only by `src/phases/unstick.ts`. */
+  handoffStalls?: number[];
+  /** Issues holding an open stage stall (`src/stage-stalls.ts`): the durable index a restart reads, since a closed issue is no longer listed. Written only by `src/phases/unstick.ts`. */
+  stageStalls?: number[];
+  /** Notices the EM has taken, by unstick key, with the ISO time it did: a notice is delivered once, and a receipt keeps it from being raised again (EM#2501). Written only by `src/phases/unstick.ts`. */
+  receipts?: Record<string, string>;
+  /** The base-branch head whose landed commits were last judged (40-char sha): the next landed review starts here. Written only by `src/phases/landed-range.ts`. */
+  landedHead?: string;
 }
 
 export type RepoField = keyof RepoRecord;
-const REPO_FIELDS: readonly RepoField[] = ["unstick", "divergenceRuled", "cardBlocks", "dependencyBatches"];
+const REPO_FIELDS: readonly RepoField[] = ["unstick", "divergenceRuled", "cardBlocks", "dependencyBatches", "checkDefects", "epicStalls", "handoffStalls", "stageStalls", "receipts", "landedHead"];
 
 /** What `actionableIssues` sorts a set of issues into. */
 export interface Actionable {

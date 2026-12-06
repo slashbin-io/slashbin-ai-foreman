@@ -1,0 +1,189 @@
+import type { Logger } from "./logger.js";
+
+/**
+ * A proactive GitHub quota guard. The reactive back-off (upstream-backoff.ts) acts only after a call is refused,
+ * by which point every other seat on the account (EM, Tech Lead, SRE) is already starved. This one acts first:
+ * when what remains of the hourly GraphQL or core budget falls below a reserve, an idle lane sleeps longer, so the
+ * Foreman stops spending into the share other seats need. Work is never slowed: a pass that did work goes straight
+ * round again (daemon.ts); only the idle nap stretches.
+ *
+ * The reading is GitHub's own `rate_limit` endpoint, which does not count against the limit:
+ * https://docs.github.com/en/rest/rate-limit/rate-limit. The GraphQL bucket is reported there too.
+ *
+ * A leaf module: the code host registers how the reading is taken (`setBudgetReader`), as it does the back-off probe.
+ */
+
+export interface BucketReading {
+  remaining: number;
+  limit: number;
+  /** Epoch seconds when the bucket refills. */
+  reset?: number;
+}
+
+export interface BudgetReading {
+  graphql?: BucketReading;
+  core?: BucketReading;
+}
+
+export interface BudgetOptions {
+  /** Fraction of each bucket kept for other seats; below it, polling slows. */
+  reserveFraction: number;
+  /** The most an idle interval is stretched. */
+  maxFactor: number;
+  /** How long a reading is reused. */
+  refreshMs: number;
+}
+
+export const DEFAULT_BUDGET: BudgetOptions = { reserveFraction: 0.4, maxFactor: 8, refreshMs: 60_000 };
+
+/**
+ * How many times longer an idle lane sleeps for this reading: 1 while both buckets hold at least the reserve,
+ * then `reserve / fractionLeft`, so it reaches 2 at half the reserve and `maxFactor` near empty. Pure.
+ */
+export function pollSlowdown(reading: BudgetReading, opts: BudgetOptions = DEFAULT_BUDGET): number {
+  let left = 1;
+  for (const b of [reading.graphql, reading.core]) {
+    if (!b || !(b.limit > 0) || !Number.isFinite(b.remaining)) continue;
+    left = Math.min(left, Math.max(0, b.remaining) / b.limit);
+  }
+  if (left >= opts.reserveFraction) return 1;
+  return Math.min(opts.maxFactor, opts.reserveFraction / Math.max(left, 0.001));
+}
+
+export type BudgetReader = () => Promise<BudgetReading>;
+
+let reader: BudgetReader | undefined;
+
+/** Register how the quota is read (github/gh.ts, where gh is spawned). Unset: the guard never slows. */
+export function setBudgetReader(r: BudgetReader | undefined): void {
+  reader = r;
+}
+
+let accountReader: (() => Promise<Record<string, unknown>>) | undefined;
+
+/** Register how every account's quota is read for the hourly usage line (github/gh.ts). */
+export function setAccountQuotaReader(r: (() => Promise<Record<string, unknown>>) | undefined): void {
+  accountReader = r;
+}
+
+/** Every account's quota for the hourly usage line; empty when no reader is registered. */
+export async function readAccountQuotas(): Promise<Record<string, unknown>> {
+  return accountReader ? accountReader() : {};
+}
+
+/** What the GraphQL bucket spent over one usage interval. `graphqlPoints` is null when no reading landed in it. */
+export interface GraphqlPointUsage {
+  graphqlPoints: number | null;
+  graphqlRemaining?: number;
+  graphqlLimit?: number;
+  graphqlResetAt?: string;
+  graphqlSamples: number;
+  graphqlWindowRolls: number;
+}
+
+/**
+ * GraphQL points the token's bucket actually spent, from successive `rate_limit` readings.
+ * 2026-11-29: the hourly line counted spawned gh commands (graphql=1870) and the state query's own cost
+ * (statePoints=365), so a lockout an hour could not be split between the daemon's callers and everything else on
+ * the account. Within one window a reading's drop in `remaining` is what was spent; once the window rolls, the new
+ * window's used (`limit - remaining`) is, and what the old window spent after its last reading is not seen
+ * (`graphqlWindowRolls` says how often). The bucket is the account's, so it includes sessions on the same token.
+ */
+export class GraphqlPointMeter {
+  private prev: BucketReading | undefined;
+  private points = 0;
+  private samples = 0;
+  private rolls = 0;
+
+  observe(b: BucketReading | undefined): void {
+    if (!b || !Number.isFinite(b.remaining) || !Number.isFinite(b.limit)) return;
+    const prev = this.prev;
+    this.prev = b;
+    this.samples++;
+    if (!prev) return;
+    // A window's reset is fixed; a later one (by more than clock jitter) is a new window.
+    const rolled = b.reset !== undefined && prev.reset !== undefined ? b.reset - prev.reset > 60 : b.remaining > prev.remaining;
+    if (rolled) {
+      this.rolls++;
+      this.points += Math.max(0, b.limit - b.remaining);
+    } else {
+      this.points += Math.max(0, prev.remaining - b.remaining);
+    }
+  }
+
+  /** The interval's usage, then start the next interval from the last reading. */
+  take(): GraphqlPointUsage {
+    const last = this.prev;
+    const out: GraphqlPointUsage = {
+      graphqlPoints: this.samples > 0 && last ? this.points : null,
+      ...(last ? { graphqlRemaining: last.remaining, graphqlLimit: last.limit } : {}),
+      ...(last?.reset !== undefined ? { graphqlResetAt: new Date(last.reset * 1000).toISOString() } : {}),
+      graphqlSamples: this.samples,
+      graphqlWindowRolls: this.rolls,
+    };
+    this.points = 0;
+    this.samples = 0;
+    this.rolls = 0;
+    return out;
+  }
+}
+
+/** The daemon's one guard: every lane loop asks it, so the quota is read at most once per `refreshMs`. */
+export class BudgetGuard {
+  private reading: BudgetReading = {};
+  private at = -Infinity;
+  private inflight: Promise<void> | null = null;
+  private last = 1;
+  private readonly meter = new GraphqlPointMeter();
+
+  constructor(
+    private readonly logger: Logger,
+    private readonly opts: BudgetOptions = DEFAULT_BUDGET,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** The current slowdown factor, reading the quota first when the last reading is stale. Never throws. */
+  async factor(): Promise<number> {
+    if (!reader) return 1;
+    if (this.now() - this.at >= this.opts.refreshMs) await this.read(reader);
+    const f = pollSlowdown(this.reading, this.opts);
+    if ((f > 1) !== (this.last > 1)) {
+      const pct = (b?: BucketReading) => (b && b.limit > 0 ? `${Math.round((100 * b.remaining) / b.limit)}%` : "?");
+      if (f > 1) {
+        this.logger.warn(`GitHub budget below the ${Math.round(this.opts.reserveFraction * 100)}% reserve (graphql ${pct(this.reading.graphql)}, core ${pct(this.reading.core)} left); idle polls slowed ${f.toFixed(1)}x`);
+      } else {
+        this.logger.info("GitHub budget back above its reserve; idle polling at its normal interval");
+      }
+    }
+    this.last = f;
+    return f;
+  }
+
+  /** One reading shared by concurrent callers; every successful one is metered. */
+  private read(r: BudgetReader): Promise<void> {
+    this.inflight ??= r().then(
+      (reading) => { this.reading = reading; this.at = this.now(); this.meter.observe(reading.graphql); },
+      () => { this.at = this.now(); }, // an unreadable quota keeps the last reading, and is retried next window
+    ).finally(() => { this.inflight = null; });
+    return this.inflight;
+  }
+
+  /**
+   * The GraphQL points spent since the last call, for the hourly usage line: a fresh reading first, so the
+   * interval ends now. Never throws; with no reader registered nothing is measured.
+   */
+  async takeGraphqlUsage(): Promise<GraphqlPointUsage> {
+    if (reader) await this.read(reader).catch(() => undefined);
+    return this.meter.take();
+  }
+
+  /**
+   * Read the quota every `everyMs` whether or not a lane is idle, so a busy fleet's window roll loses at most that
+   * much of the old window's spend. `rate_limit` does not count against the limit. Returns the stop function.
+   */
+  startSampling(everyMs: number = this.opts.refreshMs): () => void {
+    const t = setInterval(() => { void this.factor().catch(() => 1); }, Math.max(1_000, everyMs));
+    t.unref?.();
+    return () => clearInterval(t);
+  }
+}

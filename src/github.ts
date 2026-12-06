@@ -15,6 +15,7 @@ export {
   isPrOpen,
   findOpenPrs,
   knownOpenPr,
+  knownNoOpenPr,
   ghKeyed,
   closedPrVersion,
 } from "./github/cache.js";
@@ -98,6 +99,7 @@ export {
   findOpenSyncPR,
   createSyncPR,
   tryMergeSyncPR,
+  sweepOpenPrStates,
 } from "./github/branch.js";
 export {
   dependencyBatchBases,
@@ -124,6 +126,7 @@ export {
 export {
   type IssueView,
   viewIssue,
+  closedNotPlannedBefore,
   type ReleasePrView,
   viewReleasePr,
   latestMergedReleasePr,

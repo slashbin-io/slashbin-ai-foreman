@@ -1,3 +1,4 @@
+import { prNumberFromUrl } from "../pr-url.js";
 // Mirrors the Foreman's work onto Paperclip (EM#417): each step the Foreman
 // reports on an issue becomes a note on that issue's Paperclip task, and the
 // step's lifecycle stage places the card: the agent holding it, its status and
@@ -229,7 +230,7 @@ export class PaperclipMirror implements WorkObserver {
     }
     switch (event.kind) {
       case "claim": return this.onClaim(event.item);
-      case "transition": return this.onState(event.item, event.from, event.to);
+      case "transition": return this.onState(event.item, event.from, event.to, undefined, undefined, event.move);
       case "prLink": return this.onPrLink(event.item, event.prUrl);
       case "blocked": return this.onBlocked(event.item, event.reason, undefined, undefined, PAPERCLIP_STEPS.blocked, "changesRequested", event.owner, event.at);
       case "escalated": return this.onBlocked(event.item, event.reason, undefined, undefined, PAPERCLIP_STEPS.escalated, event.at);
@@ -245,6 +246,8 @@ export class PaperclipMirror implements WorkObserver {
       // A promotion PR owns the item; its card moves on the release event, not here.
       case "promoted": return;
       case "promotionStall": return;
+      // No card carries a repo-level notice; the daemon logs it.
+      case "repoNotice": return;
       default: {
         const never: never = event;
         return never;
@@ -270,8 +273,9 @@ export class PaperclipMirror implements WorkObserver {
     await this.note(id, retry ? PAPERCLIP_RETRY_NOTE : step.note, { event: "implementStart" });
   }
 
-  async onState(item: WorkItem, _from: PriorState, to: WorkState, _repoConfig?: unknown, _logger?: Logger): Promise<void> {
-    const step = STATE_STEP[to];
+  async onState(item: WorkItem, _from: PriorState, to: WorkState, _repoConfig?: unknown, _logger?: Logger, move?: string): Promise<void> {
+    // An expired hold lands at `released` like a verified one, but nothing was verified: its own note says so.
+    const step = move === "prodExpired" ? PAPERCLIP_STEPS.prodExpired : STATE_STEP[to];
     if (!step) return;
     if (to !== "queued" && sameItem(this.building, item)) this.building = null;
     if (to !== "queued") this.claimed.delete(this.keyOf(item));
@@ -300,8 +304,8 @@ export class PaperclipMirror implements WorkObserver {
   async onPrLink(item: WorkItem, prUrl: string, _repoConfig?: unknown, _logger?: Logger): Promise<void> {
     const id = await this.resolve(item, false);
     if (!id) return;
-    const n = /\/pull\/(\d+)/.exec(prUrl)?.[1];
-    if (n) this.prOf.set(id, { number: Number(n), url: prUrl });
+    const n = prNumberFromUrl(prUrl);
+    if (n !== undefined) this.prOf.set(id, { number: n, url: prUrl });
     await this.note(id, fill(PAPERCLIP_STEPS.prLink.note, { prUrl }), { event: "progress", tag: "prLink" });
   }
 
@@ -398,10 +402,11 @@ export class PaperclipMirror implements WorkObserver {
    * merge with no PR is work found already in production (→ done).
    */
   async onRelease(event: ReleaseEvent, _logger: Logger): Promise<void> {
-    const vars = { pr: event.pr === undefined ? "?" : String(event.pr), branch: event.productionBranch };
+    const vars = { pr: event.pr === undefined ? "?" : String(event.pr), branch: event.productionBranch, at: event.waitUntil ?? "", reason: event.waitReason ?? "" };
     // An owned release PR's items are `releasing` (the SRE's seat): an `open` re-announce
     // (a restart, a changed issue list) must not pull them back to `awaitingRelease`.
-    const step = event.state === "open" ? (event.owned ? PAPERCLIP_STEPS.releaseQueued : PAPERCLIP_STEPS.releaseWaiting)
+    const step = event.state === "waiting" ? PAPERCLIP_STEPS.releaseVerifyWait
+      : event.state === "open" ? (event.owned ? PAPERCLIP_STEPS.releaseQueued : PAPERCLIP_STEPS.releaseWaiting)
       : event.state === "closed" ? PAPERCLIP_STEPS.releaseClosed
       : event.pr === undefined ? PAPERCLIP_STEPS.inProduction : PAPERCLIP_STEPS.released;
     for (const item of event.issues) {

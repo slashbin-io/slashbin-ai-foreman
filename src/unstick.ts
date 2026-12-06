@@ -22,6 +22,7 @@
 import { createHash } from "node:crypto";
 import { escapeRegex } from "./regex.js";
 import type { RepoConfig } from "./config.js";
+import type { WaitReason } from "./adapters.js";
 import type { IssueRecordStore, SkippedIssue, VerifyHold } from "./issue-records.js";
 import { codeHost } from "./plugins/registry.js";
 import { backoffDelay, type BackoffWindow } from "./backoff.js";
@@ -47,8 +48,60 @@ export const UNSTICK_KINDS = [
   "epic-ready-to-close",
   "dependency-batch-loop",
   "unlinked-fix",
+  "epic-decompose",
+  "corrective-chain",
+  "check-defect",
+  "stalled",
+  "landed-changes-requested",
 ] as const;
 export type UnstickKind = (typeof UNSTICK_KINDS)[number];
+
+/**
+ * How a kind's question ends, declared once per kind (EM#2501):
+ *  - `notice`: tells the EM something. One call delivers it; the answer leaves a receipt on the repo record and the
+ *    entry is deleted, so it is never asked again and never holds a place in the table.
+ *  - `handoff`: hands the EM a question whose answer arrives by another route (a grant). One call asks it; the
+ *    entry stands until the reason changes or the condition ends.
+ *  - `blocker`: a hold that stays until it is resolved; asked on the back-off and given up on by `nextStep`.
+ */
+export type UnstickLifecycle = "notice" | "handoff" | "blocker";
+
+/** Every kind's lifecycle. Exhaustive by type: a new kind does not compile until it names one. */
+export const UNSTICK_LIFECYCLES: Readonly<Record<UnstickKind, UnstickLifecycle>> = {
+  skip: "blocker",
+  divergence: "blocker",
+  "verify-held": "blocker",
+  "verify-exhausted": "blocker",
+  "verify-no-pr": "blocker",
+  "revision-exhausted": "blocker",
+  "revision-stalemate": "blocker",
+  "needs-ruling": "blocker",
+  "dead-zone": "blocker",
+  "deploy-failed": "blocker",
+  "release-gate": "handoff",
+  "rework-decision": "blocker",
+  "unrelated-error": "notice",
+  "epic-ready-to-close": "notice",
+  "dependency-batch-loop": "blocker",
+  "unlinked-fix": "blocker",
+  "epic-decompose": "blocker",
+  "corrective-chain": "blocker",
+  "check-defect": "blocker",
+  stalled: "blocker",
+  "landed-changes-requested": "notice",
+};
+
+export const lifecycleOf = (kind: UnstickKind): UnstickLifecycle => UNSTICK_LIFECYCLES[kind];
+
+type NoticeLike = { kind: UnstickKind; status: UnstickStatus; issue: number };
+const isNotice = (e: NoticeLike): boolean => e.issue <= 0 && lifecycleOf(e.kind) === "notice";
+
+/** A stored repo-level notice the EM took (invoked) or refused as already answered (declined): the one-time move to
+ *  receipts takes only these. A stored escalated entry keeps its reason and details for the operator's escalation chain (EM#2501, #384). */
+export const noticeTaken = (e: NoticeLike): boolean => isNotice(e) && (e.status === "invoked" || e.status === "declined");
+
+/** An outcome the EM just returned for a notice that ends it: taken, declined or escalated. Its entry becomes a receipt. */
+export const noticeHandled = (e: NoticeLike): boolean => noticeTaken(e) || (isNotice(e) && e.status === "escalated");
 
 /** The kinds the Foreman sends that the receiver does not list. Pure: the whole of the contract check. */
 export function missingKinds(published: readonly string[], ours: readonly string[] = UNSTICK_KINDS): string[] {
@@ -58,9 +111,10 @@ export function missingKinds(published: readonly string[], ours: readonly string
 
 /**
  * `pending` not yet called · `invoked` EM exit 0 · `escalated` exit 2 · `declined` exit 3 ·
- * `refused` the EM's runner refused the work (a limit; no attempt spent) · `failed` anything else.
+ * `refused` the EM's runner refused the work (a limit; no attempt spent) · `held` Claude's policy block stopped the
+ * request (no attempt spent, never retried until the reason changes) · `failed` anything else.
  */
-export type UnstickStatus = "pending" | "invoked" | "escalated" | "declined" | "refused" | "failed";
+export type UnstickStatus = "pending" | "invoked" | "escalated" | "declined" | "refused" | "held" | "failed";
 
 /** Calls spent on one reason before a failing call stops being retried. */
 export const UNSTICK_MAX_ATTEMPTS = 3;
@@ -121,33 +175,123 @@ export interface UnstickCandidate {
 
 export const unstickKey = (issue: number, kind: UnstickKind, tag?: string): string => `${issue}:${kind}${tag ? `:${tag}` : ""}`;
 
+/**
+ * The holds that stand on one open PR: the revise and review stages raise them, and they release only from that PR
+ * (a push, a ruling). A PR that merged or closed takes neither, so without a check here the hold stood forever and the
+ * card sat in Blocked after the work had shipped (2026-11-28: a docs card sat Blocked after its PR merged with a stalemate standing).
+ */
+export const PR_HOLD_KINDS: ReadonlySet<UnstickKind> = new Set<UnstickKind>(["revision-stalemate", "revision-exhausted", "needs-ruling"]);
+
+/** The PR a PR hold stands on, read from its reason (every raiser names it first: "... PR #N ..."), or null. Pure. */
+export function prHoldPr(entry: Pick<UnstickEntry, "kind" | "reason">): number | null {
+  if (!PR_HOLD_KINDS.has(entry.kind)) return null;
+  const m = /\bPR #(\d+)\b/.exec(entry.reason);
+  return m ? Number(m[1]) : null;
+}
+
 /** The kinds only an event can report: there is no persisted condition to read them from. */
 /** Immutable constant (not state): the kinds only an event can report. */
 export const EVENT_KINDS: ReadonlySet<UnstickKind> = new Set<UnstickKind>([
-  "needs-ruling", "dead-zone", "revision-exhausted", "revision-stalemate", "verify-held", "unrelated-error", "epic-ready-to-close", "dependency-batch-loop", "unlinked-fix",
+  "needs-ruling", "dead-zone", "revision-exhausted", "revision-stalemate", "verify-held", "unrelated-error", "epic-ready-to-close", "dependency-batch-loop", "unlinked-fix", "epic-decompose", "corrective-chain", "check-defect", "stalled", "landed-changes-requested",
 ]);
 
 /** The reason the release-gate call carries: stable, so one `pr approved` costs one call. */
 export const RELEASE_GATE_REASON = "at `pr approved` — dev verification passed, awaiting the EM outcome gate (`ready for prod release`)";
 
 /**
+ * The `**Release not before:** YYYY-MM-DD` date an issue body names (UTC), or null when the line is missing or the
+ * date is not a real calendar day. Pure, exported for tests.
+ */
+export function releaseNotBefore(body: string | null | undefined): string | null {
+  const m = /^\s*\*\*Release not before:\*\*\s*(\d{4}-\d{2}-\d{2})\s*$/im.exec(body ?? "");
+  if (!m) return null;
+  const d = new Date(`${m[1]}T00:00:00Z`);
+  return Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== m[1] ? null : m[1]!;
+}
+
+const NOT_BEFORE_SUFFIX = / \[(?:not-before|release-date-reached) \d{4}-\d{2}-\d{2}\]$/;
+
+/**
+ * The suffix a not-before date adds to the reason: ` [not-before DATE]` while it is ahead (UTC), ` [release-date-reached DATE]`
+ * on or after it. The reached form is its own text, so the date passing never restores a reason the EM already answered
+ * (dropping the suffix would bring back the pre-date reason and its answered-marker, and the gate would never rerun).
+ */
+export function notBeforeSuffix(notBefore: string | null | undefined, now: Date = new Date()): string {
+  if (!notBefore) return "";
+  return now.toISOString().slice(0, 10) < notBefore ? ` [not-before ${notBefore}]` : ` [release-date-reached ${notBefore}]`;
+}
+
+/**
  * The release-gate reason for one issue: the stable text, the issue's labels (sorted), and the EM's own
  * `em.mjs grant-state` answer when it gave one (opaque: the Foreman does not know where a grant can live). A grant
  * landing anywhere changes the answer, so the reason changes, `nextStep` calls the EM again and its answered-marker
- * no longer matches. The Foreman does not decide whether the release may go.
+ * no longer matches. The Foreman does not decide whether the release may go. A `**Release not before:**` date still
+ * ahead (UTC) adds ` [not-before DATE]`; the date arriving turns it into ` [release-date-reached DATE]`, so the gate is called again that day.
  */
-export function releaseGateReason(labels: readonly string[], grantState?: string | null): string {
+export function releaseGateReason(labels: readonly string[], grantState?: string | null, notBefore?: string | null, now: Date = new Date()): string {
   const set = [...new Set(labels)].sort();
-  return (set.length ? `${RELEASE_GATE_REASON} [labels: ${set.join(", ")}]` : RELEASE_GATE_REASON) + (grantState ? ` [grant: ${grantState}]` : "");
+  return (set.length ? `${RELEASE_GATE_REASON} [labels: ${set.join(", ")}]` : RELEASE_GATE_REASON) + (grantState ? ` [grant: ${grantState}]` : "") + notBeforeSuffix(notBefore, now);
 }
 
 /**
  * The reason a release-gate candidate carries this pass. A grant state the EM could not give (null) keeps the
  * prior entry's reason, so a flaky read is not a new question; with no prior entry it is the reason without the grant part.
+ * The not-before part is recomputed on the kept reason (a date passing must still change it); `notBefore` undefined
+ * (the body could not be read) keeps the prior's not-before part too.
  */
-export function releaseGateCandidateReason(labels: readonly string[], grantState: string | null, priorReason?: string): string {
-  if (grantState === null && priorReason !== undefined) return priorReason;
-  return releaseGateReason(labels, grantState);
+export function releaseGateCandidateReason(labels: readonly string[], grantState: string | null, priorReason?: string, notBefore?: string | null, now: Date = new Date()): string {
+  if (grantState === null && priorReason !== undefined) {
+    const kept = priorReason.replace(NOT_BEFORE_SUFFIX, "");
+    return notBefore === undefined ? priorReason : kept + notBeforeSuffix(notBefore, now);
+  }
+  const base = releaseGateReason(labels, grantState, notBefore, now);
+  return notBefore === undefined && priorReason !== undefined ? base + (NOT_BEFORE_SUFFIX.exec(priorReason)?.[0] ?? "") : base;
+}
+
+/**
+ * Why a card waits on the EM seat's release gate, from what the Foreman already holds: the issue's `release-gate`
+ * unstick entry (its reason carries the EM's own `grant-state` answer, `{"granted": bool, ...}`, and its status says how
+ * the last EM call ended). Pure; recorded by the metrics plugin as the `hold` event's `reason`.
+ *
+ *  - `grant`: the EM reported no production grant. A missing grant wins over everything: the gate cannot pass.
+ *  - `seat-failed`: the EM call failed or was refused (a limit): the gate never ran.
+ *  - `seat-silent`: the EM took it (exit 0) and the issue has not moved for `silentAfterMs` since: the seat that took
+ *    it may have stopped. The Foreman never asks a taken gate again (a `handoff` is delivered once, EM#2501), so this
+ *    is a read of the clock, not of recalls or a give-up: the card stays visible, owned by the EM seat that took it,
+ *    for as long as the reason stands. Also an entry still `pending`, once it has stood past `silentAfterMs`.
+ *  - `gate-failed`: the EM ran the gate and did not sign: it escalated (exit 2), declined (exit 3), or took it within
+ *    the last `silentAfterMs` (the hold comment is the usual outcome of a gate that fails).
+ *  - `other`: no entry, or a state none of those names.
+ *
+ * `awaitingSignoff` has no release-gate entry (the issue left `pr approved`): it is `gate-failed` when the issue is
+ * among the release PR's unsigned issues (`unsigned`, a set built once per release PR), else `other`.
+ */
+export function gateWaitReason(
+  stage: "pendingVerification" | "awaitingSignoff",
+  issue: number,
+  entry: Pick<UnstickEntry, "reason" | "status" | "lastCallAt" | "since"> | undefined,
+  unsigned: ReadonlySet<number> | undefined,
+  nowMs: number,
+  silentAfterMs = 60 * 60_000,
+): WaitReason {
+  if (stage === "awaitingSignoff") return unsigned?.has(issue) ? "gate-failed" : "other";
+  if (!entry) return "other";
+  const grant = /\[grant: (\{.*\})\]/.exec(entry.reason)?.[1];
+  if (grant) {
+    try {
+      if ((JSON.parse(grant) as { granted?: unknown }).granted === false) return "grant";
+    } catch { /* an answer that is not JSON says nothing about the grant */ }
+  }
+  switch (entry.status) {
+    case "failed":
+    case "refused": return "seat-failed";
+    case "held":
+    case "escalated":
+    case "declined": return "gate-failed";
+    case "invoked": return nowMs - Date.parse(entry.lastCallAt ?? entry.since) >= silentAfterMs ? "seat-silent" : "gate-failed";
+    case "pending": return nowMs - Date.parse(entry.since) >= silentAfterMs ? "seat-silent" : "other";
+    default: return "other";
+  }
 }
 
 /**
@@ -243,11 +387,12 @@ const NO_HANDOFF_WATCH: UnstickPolicy["handoff"] = Object.freeze({ baseMs: 0, ca
  * What the unstick stage does with a standing question this pass. Pure apart from `now` (epoch ms).
  *
  *  - `call`: ask the agent (again), including a question whose calls were all spent, one call at a time on the `SPENT_QUESTION_REARM` back-off.
- *  - `give-up`: a handoff was made `maxRecalls + 1` times and the issue never
- *    moved; tell the escalation owner, once.
+ *  - `give-up`: a blocker handoff was made `maxRecalls + 1` times and the issue never
+ *    moved; tell the escalation owner, once. A `handoff` kind (`lifecycleOf`) is never given up on.
  *  - `wait`: nothing to do yet.
  *
- * An `invoked` answer on an issue is a handoff, not a resolution (a repo-level entry, issue 0, has no issue to watch
+ * An `invoked` answer on a `handoff` kind is delivered: it is `wait` until the reason changes (EM#2501, #385). An
+ * `invoked` answer on an issue for a blocker kind is a handoff, not a resolution (a repo-level entry, issue 0, has no issue to watch
  * and is terminal once taken): the seat that took it can
  * die (out of tokens, crashed) and leave the issue where it was. While the
  * question still stands, it is called again after `handoff` window n since the
@@ -265,7 +410,7 @@ export function nextStep(entry: UnstickEntry | undefined, c: UnstickCandidate, n
       const h = policy.handoff;
       // The watch re-asks when an ISSUE is still stuck after a handoff. A repo-level entry (issue 0) is an event with no
       // issue to watch: once the EM took it, it is delivered and terminal.
-      if (entry.issue <= 0 || h.maxRecalls <= 0 || entry.gaveUpAt || !entry.lastCallAt) return "wait";
+      if (entry.issue <= 0 || lifecycleOf(entry.kind) === "handoff" || h.maxRecalls <= 0 || entry.gaveUpAt || !entry.lastCallAt) return "wait";
       const recalls = entry.recalls ?? 0;
       if (now < Date.parse(entry.lastCallAt) + backoffDelay(recalls + 1, h)) return "wait";
       return recalls < h.maxRecalls ? "call" : "give-up";
@@ -351,7 +496,9 @@ export interface FreshUnrelated {
 /** `label` with every regex metacharacter escaped. */
 
 /** Words on a reference line that say the epic named there is not this issue's own. */
-const NOT_OWN_EPIC = /\b(sibling|predecessor|successor|supersed\w*|split (?:from|out of)|follow-?up (?:of|to))\b/i;
+// "not a child of it" / "theme dependency": an epic this issue depends on is a precondition, not its parent
+// (two children naming a theme epic as a dependency each raised it on 2026-11-26).
+const NOT_OWN_EPIC = /\b(sibling|predecessor|successor|supersed\w*|split (?:from|out of)|follow-?up (?:of|to)|not (?:a )?(?:child|part) of|depend(?:s|ency|ent|s on)|blocked[- ]by|precondition)\b/i;
 
 /**
  * The epics an issue body names as `<label> #N` (config `epicRefLabel`, the
@@ -403,6 +550,54 @@ export function epicChildClosedAlert(githubRepo: string, issue: number, epic: nu
 }
 
 /**
+ * An epic the EM reports due for breakdown: open, `approved`, and either no child or at a feature boundary (every filed
+ * child closed, the plan still listing unfiled features). `approvedAt` is its last `labeled approved` event; `after` is
+ * the last-filed child (`owner/repo#N`) at a boundary, absent when the epic has no child; `afterClosedAt` is when that
+ * child closed (the moment the epic became due, the start of its stall clock).
+ */
+export interface DecomposeCandidate { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number }
+
+/**
+ * The question's identity: one per approval, at a boundary one per last-filed child, and one per time the EM
+ * escalated it and the epic's Paperclip card was later cleared (`requeue`, counted by the EM from its own markers; a
+ * blocked card is never a candidate, so a requeue is only ever the card leaving `blocked`).
+ */
+export const decomposeTag = (c: DecomposeCandidate): string =>
+  `${c.epic}-${c.approvedAt}${c.after ? `-${c.after}` : ""}${c.requeue ? `-r${c.requeue}` : ""}`;
+
+/**
+ * An approved epic with no child waits on a breakdown nothing else starts (EM#387 sat 20 days). One alert per
+ * epic and approval: `approvedAt` is in the reason, so a re-approval is a new question and a standing one is never
+ * asked twice. The answer lands on the epic itself (bin/em.mjs `answerTarget`).
+ */
+export function epicDecomposeAlert(label: string, c: DecomposeCandidate): Alert {
+  const again = c.requeue ? ` The EM escalated this ${c.requeue === 1 ? "once" : `${c.requeue} times`} before and its card was cleared (requeue ${c.requeue}): read that escalation first.` : "";
+  return {
+    kind: "epic-decompose", subject: 0, dedupeKey: decomposeTag(c),
+    reason: (c.after
+      ? `${label} #${c.epic} was approved at ${c.approvedAt}; every child it has is closed (last filed child: ${c.after}) and its plan lists features not filed yet. Break down the next one with /decompose-epic, one feature at a time.`
+      : `${label} #${c.epic} was approved at ${c.approvedAt} and has no child issue. Break it down with /decompose-epic, one feature at a time.`) + again,
+  };
+}
+
+/** Whether an epic-decompose call is still open: pending, refused, or failed with attempts left. */
+export function decomposeInFlight(table: Readonly<Record<string, UnstickEntry>>, maxAttempts: number = UNSTICK_MAX_ATTEMPTS): boolean {
+  return Object.values(table).some((e) => e.kind === "epic-decompose" && (e.status === "pending" || e.status === "refused" || (e.status === "failed" && e.attempts < maxAttempts)));
+}
+
+/**
+ * Which epic to hand the EM next: at most one at a time. Nothing while one is in flight; else the oldest approval that has no entry yet, whatever its status (an answered or
+ * escalated epic is never asked again for the same approval). `table` is the repo record's questions; `due` is oldest first.
+ */
+export function nextDecompose(due: readonly DecomposeCandidate[], table: Readonly<Record<string, UnstickEntry>>, label: string, maxAttempts: number = UNSTICK_MAX_ATTEMPTS): Alert | null {
+  if (decomposeInFlight(table, maxAttempts)) return null;
+  const mine = Object.values(table).filter((e) => e.kind === "epic-decompose");
+  const seen = new Set(mine.map((e) => e.tag));
+  const next = due.find((c) => !seen.has(decomposeTag(c)));
+  return next ? epicDecomposeAlert(label, next) : null;
+}
+
+/**
  * The outbox of what the Foreman tells the EM, written to the work source's records. `raise` is the one way an
  * alert enters it; the unstick stage reads the entries back and delivers them, and `nextStep` owns the delivery
  * policy for every kind.
@@ -435,11 +630,12 @@ export class EmHandoffs {
     let added = 0;
     for (const [subject, group] of bySubject) {
       let fresh = 0;
-      const change = (d: { unstick?: Record<string, UnstickEntry> }): void => {
+      const change = (d: { unstick?: Record<string, UnstickEntry>; receipts?: Record<string, string> }): void => {
         const table = { ...(d.unstick ?? {}) };
         fresh = 0;
         for (const a of group) {
           const key = unstickKey(subject, a.kind, a.dedupeKey || undefined);
+          if (subject <= 0 && lifecycleOf(a.kind) === "notice" && d.receipts?.[key]) continue; // delivered once: a receipt stands
           const standing = table[key];
           if (standing && a.dedupeKey) continue; // named question: kept as it is
           const next = openEntry(standing, { issue: subject, kind: a.kind, reason: a.reason, ...(a.dedupeKey ? { tag: a.dedupeKey } : {}) }, now);

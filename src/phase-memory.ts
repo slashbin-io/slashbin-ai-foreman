@@ -50,6 +50,12 @@ export class PhaseMemory {
    * stalemate's head is persisted with its streak (src/no-commit-streak.ts).
    */
   readonly revisionStoppedHead = new Map<string, string>();
+  /**
+   * When revision retries were exhausted on a repo's PR (ISO). An `**EM scope ruling` newer than it releases the
+   * `revision-exhausted` hold on the unchanged head (`rulingPosted`); an older one was already answered, so it never
+   * releases twice. Cleared with `revisionStoppedHead`.
+   */
+  readonly revisionExhaustedAt = new Map<string, string>();
   /** PRs already escalated for too many review rounds (REVIEW_ROUNDS_ALERT), once per PR per newest review. */
   readonly reviewRoundsAlerted = new Set<string>();
   readonly reviewFailureCount = new Map<string, number>();
@@ -95,8 +101,12 @@ export class PhaseMemory {
 
   /** Per `repo#pr`: a release waiting after a passing failure (backoff.releaseRetry). */
   readonly releaseBackoff = new BackoffTracker();
+  /** `repo#pr#issue` whose `blocked` label is a person's (release.ts `predeployRecheck`): read once per process, never retried. */
+  readonly personBlocked = new Set<string>();
   /** Per repo: when it was last scanned for releases to adopt. */
   readonly lastAdoptScan = new Map<string, number>();
+  /** repo → when its next EM QA re-run read is due (verify.ts `QA_RERUN_POLL_MS`). */
+  readonly qaRerunDueAt = new Map<string, number>();
   /** Per repo: when a held release last compared the production head with the one it was verified at. */
   readonly lastHeadProbe = new Map<string, number>();
   /** Per repo: the production head this pass already read, so a hold in the same pass records it without a second read. */
@@ -115,7 +125,8 @@ export class PhaseMemory {
    * the pass loop polls every minute, and re-running the same skill on the same
    * code each time would spend a session per poll to learn nothing new.
    */
-  readonly customStageVerdicts = new Map<string, { headSha: string; outcome: "ok" | "blocked" | "failed"; reason?: string }>();
+  /** `policyHeld`: the cards a Claude policy block labelled blocked; the stage runs again only once none carries the label. */
+  readonly customStageVerdicts = new Map<string, { headSha: string; outcome: "ok" | "blocked" | "failed"; reason?: string; policyHeld?: number[] }>();
   /**
    * Pass counter per (repo, lane). The fleet-wide `cycle=N` alone became
    * unreadable the moment repos ran concurrently, so every line carries

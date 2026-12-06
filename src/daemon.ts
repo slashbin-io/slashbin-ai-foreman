@@ -1,17 +1,22 @@
 import type { AgentConfig } from "./config.js";
-import { concurrencyWarning, loadConfig, releaseStageWarning } from "./config.js";
+import { concurrencyWarning, laneIntervalMs, loadConfig, releaseStageWarning } from "./config.js";
 import type { Logger } from "./logger.js";
 import { runLanePass, drainInFlight, requestShutdown } from "./orchestrator.js";
 import { lanesFor, setSessionLimit } from "./lanes.js";
 import { stageName } from "./stages.js";
-import { join } from "node:path";
-import { codeHost } from "./plugins/registry.js";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildCommit } from "./build-info.js";
+import { changeSignal, codeHost } from "./plugins/registry.js";
+import { ChangeGate } from "./change-gate.js";
 import { addObserver } from "./work-source.js";
 import { stateDir } from "./state-dir.js";
 import { configureBackoff } from "./backoff.js";
 import { configureRunner } from "./refusal.js";
 import { configureUpstreamBackoff, isUpstreamBlocked, whenUpstreamClear, UpstreamBackoffError } from "./upstream-backoff.js";
 import { configureGhUsage } from "./gh-usage.js";
+import { BudgetGuard, readAccountQuotas } from "./gh-budget.js";
+import { configureReadMemo } from "./read-memo.js";
 import type { ForemanRuntime } from "./runtime.js";
 import { startEventLoopMonitor } from "./event-loop-delay.js";
 import { checkKindContract } from "./unstick-contract.js";
@@ -52,6 +57,16 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
   rt.trust.trustManagedRepos(config.repos, logger);
 
   const host = codeHost();
+  // A plugin's change signal, when one is installed, lets a quiet repo skip its fleet-state refresh and
+  // the lanes in `changeSignal.lanes` until a change or the forced check; with none installed the gate
+  // says every repo is always due and nothing here differs from polling on the clock.
+  const gate = new ChangeGate({
+    signal: changeSignal,
+    forceMs: () => activeConfig.changeSignal?.forceCheckMs ?? 300_000,
+    repos: () => activeConfig.repos.map((r) => r.githubRepo),
+    logger,
+  });
+  const gatedLanes = (): ReadonlySet<string> => new Set(activeConfig.changeSignal?.lanes ?? ["branch-sync", "dependabot"]);
   host.configureIssueCache({
     ttlMs: config.issueCacheTtlMs,
     snapshotLimit: config.issueSnapshotLimit,
@@ -65,6 +80,11 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
     issueLimit: config.issueSnapshotLimit,
     persistPath: join(stateDir(), ".github-state.json"),
     logger,
+    refreshGate: (repos) => gate.dueRepos("state", repos),
+    carryGate: (repo) => gate.due("carry", repo),
+    carryViewsGate: (repo) => gate.due("carry-views", repo),
+    driftGate: (repo, branches) => gate.branchesDue("drift", repo, branches),
+    sweepGate: (repo, branches) => gate.branchesDue("sweep", repo, branches),
   });
 
   // The Foreman's own in-flight work, beside the GitHub view: every step the work
@@ -92,9 +112,21 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
     logger,
   });
 
+  // Lanes and stages that ask GitHub the same question within one pass share one answer (src/read-memo.ts); half
+  // a poll interval at most, so a change is still read by the next pass.
+  configureReadMemo(Math.min(30_000, Math.floor(config.pollIntervalMs / 2)));
+  const budget = new BudgetGuard(logger);
+  // Read the quota once a minute even while every lane is busy, so the GraphQL points metered below miss little.
+  budget.startSampling();
+
   // One info line per hour: spawned gh calls by quota bucket and subcommand.
   // statePoints: what the fleet state's bulk queries actually cost, as GitHub reported it.
-  configureGhUsage({ intervalMs: 3_600_000, logger, extra: () => host.takeStateUsage() });
+  // graphqlPoints: what the token's GraphQL bucket actually spent over the hour, from rate_limit readings.
+  const runningCommit = buildCommit(dirname(fileURLToPath(import.meta.url)));
+  configureGhUsage({
+    intervalMs: 3_600_000, logger,
+    extra: async () => ({ commit: runningCommit, ...host.takeStateUsage(), ...(await budget.takeGraphqlUsage()), ...(await readAccountQuotas()) }),
+  });
 
   // A TTL at or above the poll interval means a cycle can be served entirely
   // from the previous cycle's snapshot, so an externally-applied `approved`
@@ -116,8 +148,6 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
   // The EM publishes the alert kinds it accepts; a kind the Foreman sends that it lacks is an alert nobody receives.
   void checkKindContract(config, logger);
 
-  logger.info(config.profile ? `Config profile: ${config.profile}` : "Config profile: none (neutral defaults)");
-
   const repoNames = config.repos.map((r) => r.name).join(", ");
   const startLanes = lanesFor(config.stages);
   logger.info("Daemon starting", {
@@ -127,6 +157,7 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
     // One loop per (repo, lane): each lane runs one item per repo at a time.
     lanes: startLanes.map((l) => `${l.name}[${l.stages.map(stageName).join(">")}]`).join(" "),
     laneLoops: startLanes.length * config.repos.length,
+    ...(Object.keys(config.laneIntervalsMs ?? {}).length > 0 ? { laneIntervalsMs: JSON.stringify(config.laneIntervalsMs) } : {}),
     maxConcurrentSessions: config.maxConcurrentSessions || "unbounded",
     issueCacheTtlMs: config.issueCacheTtlMs,
     // Requests/hour the discovery phases will now spend, so the budget is
@@ -135,6 +166,10 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
       config.repos.length * (3600_000 / config.pollIntervalMs),
     ),
   });
+
+  for (const lane of Object.keys(config.laneIntervalsMs ?? {})) {
+    if (!startLanes.some((l) => l.name === lane)) logger.warn(`laneIntervalsMs names "${lane}", which is not a lane of the configured stages — it changes nothing`);
+  }
 
   for (const repo of config.repos) {
     logger.info(`  repo: ${repo.name}`, {
@@ -211,6 +246,19 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
     let loopStopping = false;
     let wake: (() => void) | null = null;
     const key = loopKey(repoName, laneName);
+    // Sleep this lane's own interval; stop() wakes it.
+    // An idle lane's nap is stretched while the GitHub budget is under its reserve (src/gh-budget.ts); a pass
+    // that did work never naps, so work is never slowed.
+    const nap = (): Promise<void> => new Promise<void>((resolve) => {
+      wake = resolve;
+      void budget.factor().catch(() => 1).then((factor) => {
+        if (wake !== resolve) return; // stop() already woke it
+        setTimeout(() => {
+          wake = null;
+          resolve();
+        }, Math.round(laneIntervalMs(activeConfig, laneName) * factor));
+      });
+    });
 
     const run = async (): Promise<void> => {
       const repoLogger = logger.child({ repo: repoName, lane: laneName });
@@ -239,6 +287,13 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
           repoLogger.info(repoConfig ? "Lane no longer in the configured stages — stopping its loop" : "Repo no longer in config — stopping its loop");
           laneLoops.delete(key);
           return;
+        }
+
+        // A quiet repo's pass of a state-only lane is skipped until a change or the forced check.
+        if (gatedLanes().has(laneName) && gate.active() && !(await gate.due(`lane:${laneName}`, repoConfig.githubRepo))) {
+          repoLogger.debug("No change signalled — lane pass skipped");
+          await nap();
+          continue;
         }
 
         let didWork = false;
@@ -281,13 +336,7 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
         if (stopping || loopStopping) return;
         if (didWork) continue; // more to do — go straight round again
 
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-          setTimeout(() => {
-            wake = null;
-            resolve();
-          }, activeConfig.pollIntervalMs);
-        });
+        await nap();
       }
     };
 

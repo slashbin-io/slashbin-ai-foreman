@@ -36,8 +36,9 @@ Where an item can be. The `…ing` stages exist only while a session runs.
 On a GitHub issue each stage is one label. Where an issue carries more than one, the stage is
 the first that applies in `issueStage` (`src/github-work-source.ts`): `blocked`, `done`,
 `prodVerifyHeld`, `awaitingSignoff` / `releasing`, `releaseAuthorized`, `awaitingRelease`, `pendingVerification`, and so on
-back to `approved`. The Foreman writes every label except the EM's `ready for prod release`;
-`pendingVerification` is the one stage waiting on the EM.
+back to `approved`. A `blocked` on a `release pending` issue (not `prod verification held`) is `releaseParked`, not `blocked`;
+so are `pendingVerification` and `awaitingRelease` in a repo with `github.prodHold` set. The Foreman writes every label except the EM's `ready for prod release`;
+`pendingVerification` and `awaitingSignoff` are the stages waiting on the EM.
 
 | Stage | Label | Meaning |
 |---|---|---|
@@ -55,6 +56,7 @@ back to `approved`. The Foreman writes every label except the EM's `ready for pr
 | `awaitingRelease` | an open release PR names it | In an open release PR the release stage does not own (no release label: opened by hand, or before the release stage ran). |
 | `releasing` | `release pending` | In a release PR the Foreman owns: the Tech Lead approves it, then the SRE merges, deploys and verifies it in production. |
 | `awaitingSignoff` | `release pending` while the release PR's EM sign-off status fails | In a release PR the Foreman owns, but the PR's EM sign-off status is failing: an issue in it lacks `ready for prod release`. The Tech Lead's approval and the SRE's deploy wait; the EM signs the issue off or takes it out of the release. |
+| `releaseParked` | `release pending` with `blocked` | In a release the Foreman owns (`release pending`), but a stop holds it (`blocked`: a predeploy-stop, a Tech Lead refusal, an SRE sweep hold). Parked off the active stages, with no maximum age: nothing here is promoted, merged or granted. The same stage holds what waits on the EM's grant in a repo held out of production (`github.prodHold`). It returns to where its labels put it, once, when the stop or the hold lifts, and the normal gates and sign-off still apply. |
 | `prodVerifyHeld` | `prod verification held` | Deployed to production, but the SRE's prod verification held or failed; the Foreman re-verifies it on a back-off. |
 | `needsRuling` | — (a session holds it) | Its PR is not converging under review (sent back REVIEW_ROUNDS_ALERT times since the last ruling, or the Tech Lead flagged a spec question); revision waits for the EM's scope ruling. Or a skipped issue used up backoff.skip.maxAttempts sessions; it runs again once a person changes the issue (an agent's edit or label buys one session; its comment releases nothing). |
 | `blocked` | `blocked` | Needs a person: blocked on the source, or the Foreman declined it or ran out of retries. |
@@ -90,6 +92,7 @@ Every state change the Foreman makes. *From* is the state the caller knows the i
 | `prodVerified` | releasing | released | `done` | The release PR merged (tagged) and the SRE's prod verification passed: commented and closed. |
 | `prodHeld` | releasing | prodVerifyHeld | `prodVerifyHeld` | The release PR merged (tagged) but prod verification held, failed or did not run: labelled, reopened if GitHub's keywords closed it, re-verified on a back-off. |
 | `prodReverified` | prodVerifyHeld | released | `done` | A later prod re-verification passed: commented and closed. |
+| `prodExpired` | prodVerifyHeld | released | `done` | Shipped, but its prod verification stayed held past the maximum hold age: a follow-up card carries the open question and this one is closed as shipped, verification unresolved (never recorded as verified). |
 | `soakHeld` | released | prodVerifyHeld | `prodVerifyHeld` | Closed after prod verification, but the SRE's 30-minute soak held or failed: reopened, labelled, re-verified on a back-off. |
 
 ```mermaid
@@ -117,6 +120,7 @@ stateDiagram-v2
   releasing --> released: prodVerified
   releasing --> prodVerifyHeld: prodHeld
   prodVerifyHeld --> released: prodReverified
+  prodVerifyHeld --> released: prodExpired
   released --> prodVerifyHeld: soakHeld
 ```
 
@@ -166,13 +170,24 @@ lifecycle label; the one label a person writes is the EM's `ready for prod relea
 3. **SRE** merges, deploys and verifies (`sre.mjs deploy`, up to `sreDeployMaxDurationMs`). Its
    `SRE_DEPLOY` trailer decides the outcome: `hold=predeploy-stop`, `merge-refused-repeatedly` and
    `merge-blocked-check` block (`DEPLOY_STOPS`, src/phases/release.ts); every other hold, and
-   any run without a trailer, is retried.
+   any run without a trailer, is retried. A `predeploy-stop` is also recorded on the release PR and asked
+   about again: no sooner than `backoff.predeployStopRecheckMs` (24 h) after the last STOP the SRE
+   re-runs its read-only pre-deploy check (the Foreman lifts its own `blocked` for the call and puts it back on anything but a merge). A PROMOTE merges and the Foreman lifts `blocked` itself; a repeat
+   STOP keeps it, restarts the clock, and is not commented again unless its reason changed. A `blocked` a
+   person applied, and the other two stops, are never retried.
 4. **Tag.** Once merged, the merge commit gets an annotated tag named by `github.releaseTagFormat`
    (reused if one is already there). Never a GitHub Release object, never a `v` prefix.
 5. **Close or hold.** A pass comments on each issue (tag, merge commit, evidence), strips its lifecycle
    labels and closes it. A hold or fail labels it `prod verification held`, reopens it if GitHub's
    keywords closed it, comments the reason, and re-verifies (`sre.mjs verify --mode prod`) on
-   `backoff.prodVerifyRetry`. No issue is ever left closed-but-unverified or open-but-unlabelled.
+   `backoff.prodVerifyRetry`. No issue is ever left closed-but-unverified or open-but-unlabelled. Past `backoff.holdMaxAgeMs`
+   (off at 0) a card that shipped and is still held gets a follow-up card through the EM plugin and closes as "shipped,
+   verification unresolved"; a failed filing leaves it open. A card a person blocked is left alone.
+   **A time wait is announced once.** A verification that returns `wait-until-…` (the rest of the check cannot
+   be observed before `eligible_at`) is not a hold: nothing is labelled or retried early. The Foreman comments
+   once per release PR and `eligible_at` on each issue, and mirrors it to the card: live in production, deploy
+   verified, waiting until that time for the SRE's reason, nothing needed from anyone. A changed `eligible_at`
+   says it again. It does not change when or whether the release closes.
    **Each issue is graded on its own row (foreman#117).** The SRE's v1 line (verifier, and deployer when its
    prod verify did not pass) carries `issue_acceptance: [{issue, state}]`, `state` PASS, FAIL or NOT-VERIFIED.
    When the hold is an acceptance hold and every issue of the release has a row, at least one FAIL and at
@@ -183,7 +198,8 @@ lifecycle label; the one label a person writes is the EM's `ready for prod relea
    issue's row. Any other shape (no rows, a row missing, no FAIL, a hold that is not about acceptance, a
    malformed list) holds the whole release as before.
 6. **Soak.** At least 30 minutes after the merge, the stage runs `sre.mjs verify --mode soak` once;
-   a hold or fail reopens the issues to `prod verification held`.
+   a hold or fail reopens the issues to `prod verification held`. A soak graded on issue rows (an acceptance hold, or
+   `soak-verify-failed` with gap class `real-defect`) holds only the issues whose own rows did not pass; any other soak hold holds all.
 
 **Adoption.** A base → production PR merged in the last 48 hours by anyone else, whose lifecycle issues
 this stage has not closed, is adopted: no Tech Lead or deploy, but a prod verification (or the result of
@@ -191,6 +207,10 @@ an existing `## Production Verification` comment), the tag, the soak, and the sa
 Issues the SRE's promotion-verify sweep marked `blocked` ("**Production release check needs a person.**")
 are moved to `prod verification held`. The SRE's promotion-verify-sweep (a systemd timer on the owner's
 desktop) is retired once this ships.
+
+**Drift handoff.** When the base branch carries changed files that no Foreman issue names, the stage files one issue,
+"Release the work merged to develop with no Foreman issue", at `pr approved`: apply `ready for prod release` to ship it, or close it.
+The Foreman closes it itself once the branches no longer differ (`src/phases/promote.ts`).
 
 **Net-zero issues.** An open `release pending` issue whose own merged PR changed no file, and whose merge
 commit is not on the production branch, shipped nothing and no release carries it. It is never joined to the
@@ -212,8 +232,8 @@ the card back. Do the act that releases the hold, below. The Foreman checks ever
 column its GitHub labels call for, and notes which check released it.
 
 **A closed issue holds nothing.** Whatever the Foreman's state says, a card whose issue GitHub reads
-closed goes to done (completed) or cancelled (not planned), and each pass the Foreman drops its own
-skip, hold, failure and unstick entries for closed issues (`src/closed-holds.ts`). The mirror also reads
+closed goes to done (completed) or cancelled (not planned). The one-time import of a pre-records state
+file drops its entries for closed issues (`src/legacy-records.ts`). The mirror also reads
 the issue behind every card that is not closed and has no open issue, so a close missed while Paperclip
 was down is reconciled on the next snapshot (ops_portal#138, 2026-10-26). A Blocked card whose hold the
 Foreman's state no longer records is released to the column its labels call for.
@@ -225,9 +245,9 @@ give the reason. A skip's comment names what it waits on.
 |---|---|---|
 | `skip` | The implement session declined the issue: a precondition outside the repo, investigation only, or already done. Its comment on the issue says what it waits on. | Clear the condition the skip named (reconcile the branch, close the blocking PR).<br>Close or merge the issue or PR the skip named in `waiting_on`.<br>Edit, comment on or label the issue (anyone but the Foreman). Escalated: see below. |
 | `verify-no-pr` | The issue is labelled merged, but no merged PR closes it. | Merge a PR into the base branch that closes the issue. |
-| `verify-held` | Dev verification failed and is waiting out its back-off; it retries by itself. | Edit the issue's body (the spec the SRE verifies against). |
-| `verify-exhausted` | Dev verification failed its last attempt. | Edit the issue's body (the spec the SRE verifies against).<br>Land a fix on the base branch.<br>Nothing: a hold whose reason no longer spends an attempt (a checker that could not run) reopens on its own.<br>Nothing: an SRE `## Dev Verification Evidence` PASS for the merge, newer than the hold, advances a deploy failure.<br>Repair the dev environment: a SUCCESS dev deployment of the merge, newer than the hold, reopens a deploy failure. |
-| `revision-exhausted` | Revision of the issue's PR failed its retries. | Push a commit to the PR. |
+| `verify-held` | Dev verification failed and is waiting out its back-off; it retries by itself. | Edit the issue's body (the spec the SRE verifies against).<br>File the fix linked to the held issue (blocked-by or sub-issue) and let it merge into the base branch: its merge, after the hold, re-verifies. |
+| `verify-exhausted` | Dev verification failed its last attempt. | Edit the issue's body (the spec the SRE verifies against).<br>File the fix linked to the held issue (blocked-by or sub-issue) and let it merge into the base branch: its merge, after the hold, re-verifies.<br>Land a fix on the base branch.<br>Nothing: a hold whose reason no longer spends an attempt (a checker that could not run) reopens on its own.<br>Nothing: an SRE `## Dev Verification Evidence` PASS for the merge, newer than the hold, advances a deploy failure.<br>Repair the dev environment: a SUCCESS dev deployment of the merge, or a redeploy that began after the hold, reopens a deploy failure. |
+| `revision-exhausted` | Revision of the issue's PR failed its retries. | Push a commit to the PR.<br>Post an `**EM scope ruling` comment on the PR (one more revise against it). |
 | `revision-stalemate` | The reviser and the reviewer disagree, and the reviser pushed nothing. | Push a commit to the PR.<br>Post an `**EM scope ruling` comment on the PR (one more revise against it). |
 | the `blocked` label | A person or tool labelled the issue `blocked`: the Foreman never picks it up. | Remove the label. |
 | `needsRuling`: PR not converging | The PR was sent back REVIEW_ROUNDS_ALERT times since the last ruling, or the Tech Lead flagged a spec question. | Post a comment on the PR whose first line opens `**EM scope ruling`. |
@@ -268,10 +288,11 @@ The full `WorkEvent` contract (`src/adapters.ts`). Only `transition` writes to t
 | `unblocked` | A check resolved an earlier block. |
 | `merged` | The item's PR merged to the base branch. |
 | `promoted` | A promotion PR to the production branch now carries the item. |
-| `session` | A session (implement, review, verify, revise) started or ended, with the items it held. |
+| `session` | A session (implement, revise, review, verify, qa, qaReport, prodVerify, em) started, changed hands or ended, with the items it held. |
 | `reviewProgress` | A running Tech Lead review reached a new stage (reading, depth check, final check): every milestone so far, at most once per stage. |
 | `waiting` | Items the Foreman is holding, and on what (an occupied branch, a back-off). |
-| `release` | A release PR opened, merged or closed, with the items it carries. |
+| `release` | A release PR opened, merged or closed, or a release waiting until a time the SRE named, with the items it carries. |
 | `promotionStall` | Promotion is stuck (the base branch is ahead of production and nothing is marked ready), or cleared. |
+| `repoNotice` | A repo-level fact observers hear once, such as a review-only repo whose rulesets do not require the review status; it belongs to no card. |
 | `backoff` | A daemon-wide pause on an upstream (GitHub rate limit, Claude session limit) began or ended. |
 | `snapshot` | After each pass: every open item's stage as the work source sees it, so a plugin can heal drift. |

@@ -7,19 +7,22 @@ import type { Logger } from "../logger.js";
 import type { SessionEvent, SessionReport } from "../adapters.js";
 import { emit, advance, wantsSessionReports, workSourceFor } from "../work-source.js";
 import type { ReviewTrailer } from "../session/protocol.js";
+import { runReviewIntake } from "../review-intake.js";
 import { roleFor } from "../plugins/registry.js";
 import { REVIEW_MILESTONES, ReviewProgressRelay } from "../review-progress.js";
-import { isUpstreamBlocked } from "../upstream-backoff.js";
+import { isUpstreamBlocked, reportRefusal } from "../upstream-backoff.js";
+import { runnerName } from "../refusal.js";
 import { BackoffTracker, formatWait } from "../backoff.js";
 import { prepareReviewCheckout, releaseReviewCheckout } from "../review-checkout.js";
-import { CycleEvent, activeRuns, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason } from "./common.js";
+import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { reconcileReviewOutcomeLabels } from "./reconcile.js";
 import { tryQaBeforeMerge } from "./qa-before-merge.js";
 import { qaBeforeMergeApplies } from "../qa-report.js";
-import { MAX_REVIEW_ATTEMPTS_PER_HEAD } from "../step-attempts.js";
+import { MAX_REVIEW_ATTEMPTS_PER_HEAD, reviewAttemptStep } from "../step-attempts.js";
 import { rulingAnswersStalemate } from "../no-commit-streak.js";
 import { codeHost } from "../plugins/registry.js";
 import type { ForemanRuntime } from "../runtime.js";
+import { newRunId, NO_RESULT, stamp, type SessionEnd } from "../session-run.js";
 
 export async function tryReview(
   rt: ForemanRuntime,
@@ -29,6 +32,8 @@ export async function tryReview(
   cycleNumber: number,
   events?: CycleEvent[],
 ): Promise<boolean> {
+  // A sync-only repo is never built or merged by the Foreman; the review lane runs only the intake there.
+  if (repoConfig.syncOnly) return await runReviewIntake(rt, repoConfig, config, logger.child({ cycle: cycleNumber, repo: repoConfig.name, phase: "review-intake" }), events);
   // QA before the merge (config.qaBeforeMerge): the Tech Lead approves without merging, QA runs on the
   // approved head, and only a PASS merges. An approved PR waiting on QA is QA's, never offered to the
   // Tech Lead again; and the QA that follows an approval runs in the same pass.
@@ -46,7 +51,8 @@ export async function tryReview(
     if (waiting === "waiting") return false;
   }
   const reviewed = await reviewPass(rt, repoConfig, config, logger, cycleNumber, events, qaFirst);
-  if (reviewed && qaFirst) await tryQaBeforeMerge(rt, repoConfig, config, logger, cycleNumber, events);
+  // The QA session that follows an approval is a new session: not started once a shutdown is under way (#462).
+  if (reviewed && qaFirst && !isShutdownRequested()) await tryQaBeforeMerge(rt, repoConfig, config, logger, cycleNumber, events);
   return reviewed;
 }
 
@@ -173,7 +179,11 @@ async function reviewPass(
   // No step runs twice on the same input (src/step-attempts.ts): a review of this head is admitted a bounded number
   // of times, recorded before it starts. A PR that has used them all is held for the EM, never offered again;
   // a push (new head) or an EM scope ruling posted after the last attempt resumes it.
-  const admission = await rt.attempts.admit(repoConfig, candidate.prNumber, "review", head, MAX_REVIEW_ATTEMPTS_PER_HEAD,
+  // A forced re-judge (a PR returned with no new commit) is counted on its own ledger: the attempts the Tech Lead
+  // answered "already blocked" without judging never spent a judgment, so they must not hold the first real one,
+  // and the re-judge is still bounded at the same cap per head.
+  const attemptStep = reviewAttemptStep(candidate.rejudge === true);
+  const admission = await rt.attempts.admit(repoConfig, candidate.prNumber, attemptStep, head, MAX_REVIEW_ATTEMPTS_PER_HEAD,
     async (since) => rulingAnswersStalemate((await codeHost().readRulingState(repoConfig.githubRepo, candidate.prNumber, repoConfig.repoPath, reviewLogger)).rulingAt, since));
   if (admission.status === "unavailable") {
     reviewLogger.info(`PR #${candidate.prNumber}: its review attempts cannot be recorded in the work source — no review this pass`);
@@ -192,7 +202,7 @@ async function reviewPass(
     }
     return false;
   }
-  const refund = () => rt.attempts.refund(repoConfig, candidate.prNumber, "review", head);
+  const refund = () => rt.attempts.refund(repoConfig, candidate.prNumber, attemptStep, head);
 
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   const transcriptPath = resolve(process.cwd(), "logs", "review", `${repoName}-cycle${cycleNumber}-${ts}.log`);
@@ -213,11 +223,12 @@ async function reviewPass(
   activeRuns.set(runAbort, repoName);
   reviewLogger.info(`Triggering review for ${repoName} — PR #${candidate.prNumber} (issues: ${candidate.issueNumbers.map(n => `#${n}`).join(", ")}), transcript: ${transcriptPath}`);
   events?.push({ message: `Reviewing ${repoConfig.githubRepo} PR #${candidate.prNumber} (issues: ${candidate.issueNumbers.map(n => `#${n}`).join(", ")})`, level: "info" });
-  const session: Omit<SessionEvent, "status"> = {
+  const session: Omit<SessionEvent, "status" | "at"> = {
     phase: "review", repo: repoConfig.githubRepo, pr: candidate.prNumber,
-    items: candidate.issueNumbers.map((n) => itemOf(repoConfig, n)),
+    items: candidate.issueNumbers.map((n) => itemOf(repoConfig, n)), runId: newRunId(),
   };
-  let ended: { status: "finished" | "failed"; detail: string } = { status: "failed", detail: "the session ended without a result" };
+  let ended: SessionEnd = { ...NO_RESULT, detail: "the session ended without a result" };
+  let workedItems = session.items;
   let report: SessionReport | undefined;
   const reviewSince = new Date();
   const reviewer = "Tech Lead";
@@ -233,14 +244,19 @@ async function reviewPass(
   };
 
   try {
-    await emit(rt, { kind: "session", session: { ...session, status: "started", reviewer } }, null, reviewLogger);
+    await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp(), reviewer } }, null, reviewLogger);
     // The reviewer's "wrote nothing" exit (its engine unavailable) is a wait,
     // never a hand-off: no failure is charged and the repo asks again after a backoff.agentUnavailable wait.
-    const result = await agent.reviewPr(repoConfig, config, candidate.prNumber, reviewLogger, runAbort.signal, transcriptPath, onProgress, noMerge)
+    let result = await agent.reviewPr(repoConfig, config, candidate.prNumber, reviewLogger, runAbort.signal, transcriptPath, onProgress, noMerge, undefined, candidate.rejudge === true)
       .catch((e: unknown): ReviewFallback => ({ fallback: true, reason: `Tech Lead launch threw: ${String(e)}` }));
+    // The empty-POST defer is bounded: once it has spent repoFailure.maxFailures waits in a row, the review fails as
+    // any other (charged, the existing failure handling) instead of deferring forever.
+    if ("fallback" in result && result.ambiguousPost && rt.memory.reviewDefer.count(repoName) >= repoFailure.maxFailures) {
+      result = { success: false, error: `Tech Lead review failed after ${repoFailure.maxFailures} empty review-POST responses: ${result.reason}` };
+    }
     if ("fallback" in result) {
       const wait = formatWait(rt.memory.reviewDefer.start(repoName, agentUnavailable));
-      ended = { status: "failed", detail: `Tech Lead could not take it (${result.reason}) — retried in ${wait}` };
+      ended = { status: "failed", outcome: "failed", detail: `Tech Lead could not take it (${result.reason}) — retried in ${wait}` };
       reviewLogger.info(`PR #${candidate.prNumber}: Tech Lead could not take it (${result.reason}) — no review this pass, retry in ${wait}`);
       // An unavailable work source is a silent tooling defer: the card is not moved to Blocked, so a blip
       // that clears on the next pass leaves no stale hold behind (foreman#180).
@@ -270,7 +286,10 @@ async function reviewPass(
         ? result.statusLine
         : (result.summary || "review completed").split("\n")[0].slice(0, 240);
       const prefix = result.statusLine ? "" : `PR #${candidate.prNumber} — `;
-      ended = { status: "finished", detail: outcome };
+      // A declared no-op (FOREMAN_REVIEW none, no trailer) delivered no verdict and worked nothing.
+      const noOp = (result.trailers ?? []).length === 0;
+      ended = { status: "finished", outcome: noOp ? "noWork" : "completed", detail: outcome };
+      if (noOp) workedItems = [];
       events?.push({ message: `Reviewed ${repoConfig.githubRepo} — ${prefix}${outcome}`, level: "info" });
       return true;
     }
@@ -285,9 +304,11 @@ async function reviewPass(
       await codeHost().findIssuesStillUnderReview(repoConfig, candidate.issueNumbers, reviewLogger),
     );
 
-    ended = { status: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
+    if (result.upstreamLimit?.kind === "policy_block") reportRefusal(runnerName(), result.upstreamLimit); // counts toward the burst
+    ended = { status: "failed", outcome: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
     if (plan.workLanded) {
-      ended = { status: "finished", detail: `merged PR #${plan.mergedPrs.join(", #")}, then the run ended: ${result.error}` };
+      // The merge landed but the run did not come back with a verdict: finished for the card, not a delivered review.
+      ended = { status: "finished", outcome: "failed", detail: `merged PR #${plan.mergedPrs.join(", #")}, then the run ended: ${result.error}` };
       await notifyOnce(rt, "merged", repoConfig, [...new Set(mergedRefs.map((m) => m.issueNumber))], reviewLogger);
       await reportReviewOutcomes(rt, repoConfig, candidate.issueNumbers, reviewLogger);
       reviewLogger.warn(
@@ -326,6 +347,7 @@ async function reviewPass(
     if (result.upstreamLimit || isUpstreamBlocked("github")) {
       await refund(); // a limit refused the run: nothing was reviewed
       const why = stoppedReason(`Review of PR #${candidate.prNumber}`, result, isUpstreamBlocked("github"));
+      await holdPolicyBlocked(repoConfig, candidate.issueNumbers, result.upstreamLimit, reviewLogger);
       for (const n of candidate.issueNumbers) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why, at: "inReview" }, repoConfig, reviewLogger);
       return false;
     }
@@ -349,7 +371,7 @@ async function reviewPass(
     progress.close();
     const milestones = progress.milestones;
     if (milestones.length > 0) report = { ...(report ?? {}), milestones };
-    await emit(rt, { kind: "session", session: { ...session, ...ended, reviewer, ...(report ? { report } : {}) } }, null, reviewLogger);
+    await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems, reviewer, ...(report ? { report } : {}) } }, null, reviewLogger);
 
     // Hand the checkout back if nothing else is queued for this repo. In
     // `finally` for the same reason as the label repair below: a run that threw

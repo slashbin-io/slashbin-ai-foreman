@@ -8,6 +8,7 @@ import { REVISION_NO_COMMIT, extractStreamResult, type RevisionResult } from "..
 import { declaredNoCommitV1, sessionResultV1 } from "../session/result-v1.js";
 import { recordContractPath } from "../contract/usage.js";
 import { amendRevisedPrBody, bodySyncFor } from "../pr-body.js";
+import { reviewBarForSession } from "../review-bar.js";
 import { IMAGE_HANDLING_INSTRUCTIONS, readOverlay, skillInstruction } from "./workflow-prompt.js";
 
 /**
@@ -30,6 +31,8 @@ export async function revisePRFeedback(
   knownBeforeSha?: string | null,
   /** The PR's own head branch: the only branch this session may push to. */
   headBranch: string = config.featureBranch,
+  /** "preflight": the feedback is the builder preflight's findings on the branch (before review), not a QA FAIL. */
+  feedbackKind: "qa" | "preflight" = "qa",
 ): Promise<RevisionResult> {
   logger.info(`Starting PR revision for ${config.name}`);
 
@@ -43,7 +46,9 @@ export async function revisePRFeedback(
   const prContext = prNumber
     ? `\n\nCONTEXT: PR #${prNumber} needs revision. PR branch: ${headBranch} (push only to this branch). Linked issues: ${(issueNumbers || []).map(n => `#${n}`).join(", ")}. Read the review comments on PR #${prNumber} to understand what changes are requested.`
     : "";
-  const qaContext = qaFeedback
+  const qaContext = qaFeedback && feedbackKind === "preflight"
+    ? `\n\nBUILDER PREFLIGHT FOUND VISUAL DEFECTS on this branch (QA booted it locally and measured the pages this PR touches). Fix each one; the shots it names are the PNGs to open. There are no review comments yet; the findings below are the whole task:\n\n${qaFeedback}`
+    : qaFeedback
     ? `\n\nQA FAILED THIS PR (it booted the approved head locally before the merge). Fix what it found; the full report is the newest "## QA Report" comment on PR #${prNumber}:\n\n${qaFeedback}`
     : "";
 
@@ -90,6 +95,11 @@ Work autonomously. Do not ask questions.`;
   }
 
   if (overlay.ok) prompt += overlay.text;
+
+  // EM#1718 wave 3b: the builder meets the bar the Tech Lead applies. Fail closed.
+  const bar = await reviewBarForSession(config.githubRepo, "revise", logger);
+  if (!bar.ok) return { success: false, error: bar.error };
+  prompt += bar.text;
 
   const transcriptPath = phaseTranscriptPath("revise", config.name);
   logger.info(`Transcript: ${transcriptPath}`);

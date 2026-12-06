@@ -4,23 +4,29 @@
 import type { AgentConfig, RepoConfig } from "../config.js";
 import { roleFor } from "../plugins/registry.js";
 import type { Logger } from "../logger.js";
-import type { SessionEvent, SessionReport } from "../adapters.js";
+import type { Relation, SessionEvent, SessionReport } from "../adapters.js";
 import { selectWork, heldWork, emit, advance, wantsSessionReports, workSourceFor } from "../work-source.js";
+import { isApprovedUnbuilt } from "../lifecycle.js";
 import { implementApprovedIssues } from "./implement-workflow.js";
+import { preflightBeforeReview } from "./preflight-gate.js";
 import type { ImplementationResult } from "../session/protocol.js";
-import { isUpstreamBlocked, tryAcquire, reportRunResult } from "../upstream-backoff.js";
+import { isUpstreamBlocked, tryAcquire, reportRunResult, reportRefusal } from "../upstream-backoff.js";
 import { runnerName } from "../refusal.js";
 import { backoffDelay, formatWait } from "../backoff.js";
 import { fieldTable } from "../issue-records.js";
+import { releaseIssues } from "../release-tracker.js";
 import { correctionsToBuild, devVerifyHolding, unlinkedFixes, visualDecisionHolder } from "./verify.js";
 import { alignLocalBase, resolveStartRef, settleSkillSync, type SyncOutcome } from "../skill-sync.js";
-import { CycleEvent, activeRuns, itemOf, notifyOnce, prReport, releaseIfResolved, startReport, stoppedReason } from "./common.js";
+import { CycleEvent, activeRuns, itemOf, notifyOnce, prReport, releaseIfResolved, startReport, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { codeHost } from "../plugins/registry.js";
 import type { CodeHost, SkipGate } from "../code-host.js";
 import { HandoffNotSaved } from "../unstick.js";
+import { correctiveChainHold } from "./corrective-chain.js";
+import { syncCheckDefects, type CheckDefect } from "./check-defect.js";
 import type { ForemanRuntime } from "../runtime.js";
 import { foremanBranchName } from "../foreman-branch.js";
 import { resolveLandedDependencyBatch } from "../dependency-batch/resolve.js";
+import { newRunId, NO_RESULT, stamp, type SessionEnd } from "../session-run.js";
 
 /**
  * Classify a recorded skip reason as transient + currently-resolved. Returns
@@ -195,11 +201,23 @@ export function unlinkedFixComment(held: number): string {
 }
 
 /**
+ * Whether the `unlinked-fix` question on `item` about `holder` still has its premise (slashbin-ai-foreman#397): `holder`
+ * is still the held verification (`held`; undefined when unknown, which proves
+ * nothing) and the item still mentions it without correcting it (`relation`; undefined when unread, which also proves
+ * nothing). Only a premise known to be false returns false, so an unreadable fact keeps the question. Pure, exported for tests.
+ */
+export function unlinkedFixPremise(holder: number, held: number | null | undefined, relation: Relation | undefined): boolean {
+  if (held !== undefined && held !== holder) return false;
+  if (relation === undefined) return true;
+  return relation.mentions.includes(holder) && !relation.corrects.includes(holder);
+}
+
+/**
  * The build-first check (slashbin-ai-foreman#267): the `candidates` that correct `holder` build now, ahead of the
  * queue, because its dev verification waits on them. The relation is the code host's (`relationsOf`); the core never
  * reads a title. Unreadable, nothing is a fix and the queue builds in order. When nothing corrects it and
  * `verifying` holds the queue, each candidate that only mentions it is raised once to the EM as `unlinked-fix` (one
- * per item and holder, standing until the item closes) and told once on the issue. The Foreman never adds the link:
+ * per item and holder, standing until the item closes or its premise fails, `withdrawStaleUnlinkedFixes` in the unstick pass) and told once on the issue. The Foreman never adds the link:
  * a guess is not a fact.
  */
 export async function fixesForHold(
@@ -215,6 +233,7 @@ export async function fixesForHold(
   const fixes = correctionsToBuild(holder, candidates, relations);
   if (fixes.length > 0 || verifying !== holder) return fixes;
   for (const n of unlinkedFixes(holder, candidates, relations)) {
+    if (!unlinkedFixPremise(holder, verifying, relations.get(n))) continue;
     const reason = `#${n} looks like the fix for #${holder}, whose dev verification is held: its body mentions #${holder}, but #${holder} is not blocked by it and it is not a sub-issue of #${holder}, so it queues behind #${holder}.`;
     let fresh: boolean;
     try {
@@ -233,6 +252,53 @@ export async function fixesForHold(
     }
   }
   return fixes;
+}
+
+/**
+ * The release-hold build-first check (slashbin-ai-foreman#448): the open release PR is held while an issue it lists is
+ * unsigned (`unsignedIssues`, the sign-off gate), and that issue's sign-off waits on its corrective. Each unsigned
+ * issue is a holder, and the code host's relation decides as for a dev-verification hold (`correctionsToBuild`'s rule,
+ * read once for all holders): a linked corrective builds ahead of the severity queue, a body mention does not. No release PR, nothing unsigned, or an
+ * unreadable fact answers [] and the queue builds in order. The unlinked-fix question is not asked here: it belongs to
+ * a verification hold (`verifying` is null). Exported for tests.
+ */
+export async function releaseHeldFixes(
+  rt: ForemanRuntime, repoConfig: RepoConfig, candidates: readonly number[], logger: Logger,
+): Promise<number[]> {
+  if (candidates.length === 0) return [];
+  let unsigned: number[];
+  try {
+    const open = await codeHost().findOpenPromotionPR(repoConfig.githubRepo, repoConfig.productionBranch, repoConfig.baseBranch, repoConfig.repoPath, logger);
+    if (!open) return [];
+    const listed = new Set(releaseIssues(open.body));
+    const issues = (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger)).filter((i) => listed.has(i.number));
+    unsigned = await codeHost().unsignedIssues(issues, listed, repoConfig.lifecycleLabels, codeHost().foremanAppliedOrHold(repoConfig, logger));
+  } catch (err) {
+    logger.warn(`The release hold could not be read (${(err instanceof Error ? err.message : String(err)).split("\n")[0]}) — building in queue order`);
+    return [];
+  }
+  if (unsigned.length === 0) return [];
+  // One read of every candidate's relations serves every holder: the work is linear in holders plus candidates.
+  let relations: Map<number, Relation>;
+  try {
+    relations = await codeHost().relationsOf(repoConfig, candidates, logger);
+  } catch (err) {
+    logger.warn(`The release hold's corrections could not be read (${(err instanceof Error ? err.message : String(err)).split("\n")[0]}) — building in queue order`);
+    return [];
+  }
+  // Index the candidates by what they correct, once (O(candidates + edges)); each holder is then one lookup (O(holders)).
+  // Candidate order, the queue's severity order, is kept.
+  const correctedBy = new Map<number, number[]>();
+  for (const n of new Set(candidates)) {
+    for (const h of relations.get(n)?.corrects ?? []) {
+      if (h === n) continue;
+      const list = correctedBy.get(h);
+      if (list) list.push(n); else correctedBy.set(h, [n]);
+    }
+  }
+  const fixes = new Set<number>();
+  for (const holder of unsigned) for (const n of correctedBy.get(holder) ?? []) fixes.add(n);
+  return [...new Set(candidates)].filter((n) => fixes.has(n));
 }
 
 /**
@@ -320,6 +386,35 @@ export async function deliverPendingHandoffs(rt: ForemanRuntime, repoConfig: Rep
   }
 }
 
+/**
+ * An `approved` issue (no lifecycle label) whose fix is a revision of an already-open Foreman PR that links it and whose
+ * current review verdict is CHANGES_REQUESTED is covered, so implement skips it, and it carries no `pr pending actions`,
+ * so revise never takes it: it sat forever (2026-11-20). Advance it to `changesRequested` (keeping
+ * `approved`) so the revise stage picks it up next cycle. An open PR with no verdict, a stale verdict or a merged PR is
+ * left as it was. Best effort: an unreadable verdict is asked again next pass.
+ */
+export async function reviseCoveredApproved(rt: ForemanRuntime, repoConfig: RepoConfig, logger: Logger): Promise<void> {
+  try {
+    const pr = await codeHost().findOpenFeaturePR(repoConfig);
+    if (!pr || pr.issueNumbers.length === 0) return;
+    const stranded = (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger))
+      .filter((i) => pr.issueNumbers.includes(i.number) && isApprovedUnbuilt(repoConfig, i.labels.map((l) => l.name)))
+      .map((i) => i.number);
+    if (stranded.length === 0) return;
+    const standing = await codeHost().readPrStanding(repoConfig, pr.number, repoConfig.reviewerLogin, logger);
+    if (!standing.requestsChanges) return;
+    const sent: number[] = [];
+    for (const n of stranded) {
+      if (await advance(rt, itemOf(repoConfig, n), "changesRequested", repoConfig, logger)) sent.push(n);
+    }
+    if (sent.length > 0) logger.warn(`${repoConfig.githubRepo}: approved ${sent.map((n) => `#${n}`).join(", ")} covered by open PR #${pr.number}, which has a current CHANGES_REQUESTED review — sent to revise`);
+    const failed = stranded.filter((n) => !sent.includes(n));
+    if (failed.length > 0) logger.warn(`${repoConfig.githubRepo}: could not move ${failed.map((n) => `#${n}`).join(", ")} to revise — asked again next pass`);
+  } catch (err) {
+    logger.debug(`Could not check approved issues for a revision: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 export async function tryBatchImplementation(
   rt: ForemanRuntime,
   repoConfig: RepoConfig,
@@ -333,6 +428,7 @@ export async function tryBatchImplementation(
   const repoLogger = logger.child({ cycle: cycleNumber, repo: repoName, phase: "implement" });
 
   await deliverPendingHandoffs(rt, repoConfig, config, repoLogger);
+  await reviseCoveredApproved(rt, repoConfig, repoLogger);
 
   // Claude is backing off (or its one half-open probe is already out): no
   // per-repo events — the back-off module has already said so, once.
@@ -558,7 +654,28 @@ export async function tryBatchImplementation(
     return null;
   }
   const verifyHolds = fieldTable(mergedRecords, "verifyHeld");
-  const verifying = devVerifyHolding(merged, verifyHolds, config.backoff.verifyRetry.maxAttempts);
+  // A third corrective on one verification stops its chain: none of its correctives builds, and the EM is asked to
+  // redesign or switch it off. Asked of every held merged issue, whatever its retry state: a verification whose attempts
+  // are spent frees the repo (devVerifyHolding) but its correctives must still not build (#353, review of PR 354).
+  // Switched off (a `Dark flag` in its Pre-Flight), it is released: it no longer holds the repo, so the switch-off builds.
+  const switchedOff = new Set<number>();
+  const stoppedHolders = new Set<number>();
+  const stoppedCorrectives = new Set<number>();
+  if (!featurePr) {
+    for (const n of merged) {
+      if (!verifyHolds[n]) continue;
+      const chain = await correctiveChainHold(rt, repoConfig, n, verifyHolds[n], repoLogger);
+      if (chain.state === "released") switchedOff.add(n);
+      if (chain.state === "stopped") { stoppedHolders.add(n); for (const c of chain.correctives) stoppedCorrectives.add(c); }
+    }
+  }
+  const holding = merged.filter((n) => !switchedOff.has(n));
+  // A filed check-defect frees the issues it lists (#366); read back first so a closed defect stops counting. Dark: {} when off.
+  const checkDefects = await syncCheckDefects(rt, repoConfig, repoLogger).catch((err): Record<string, CheckDefect> => {
+    repoLogger.warn(`check-defects not read (${String(err).split("\n")[0]}); none free the repo this pass`);
+    return {};
+  });
+  const verifying = devVerifyHolding(holding, verifyHolds, config.backoff.verifyRetry.maxAttempts, fieldTable(mergedRecords, "stalls"), checkDefects);
   // The fix a failed verification asks for corrects it (linked to it).
   // Queued behind that verification, it waited out every retry, each bound to
   // fail without it (console#1340 behind #1338, 32 min, 2026-10-20).
@@ -566,15 +683,26 @@ export async function tryBatchImplementation(
   // a rework issue outside the batch starved while the verification waited on
   // it (console #1440 behind #1431, 2026-10-27).
   // A visual QA FAIL is capped at once (the EM decides), so it no longer holds the repo; its follow-up still goes first.
-  const followUpOf = verifying ?? visualDecisionHolder(merged, verifyHolds, config.backoff.verifyRetry.maxAttempts);
+  const followUpOf = verifying ?? visualDecisionHolder(holding, verifyHolds, config.backoff.verifyRetry.maxAttempts);
   // The fix is the issue that CORRECTS the held one, by the code host's relation (blocked-by, sub-issue or the legacy
   // title: `Relation`, src/adapters.ts). Read only while a hold stands and no feature PR does.
-  const fixes = !featurePr && followUpOf !== null
-    ? await fixesForHold(rt, repoConfig, followUpOf, verifying, [...new Set([...actionableIssues, ...handOff])], repoLogger)
+  // The same holds for an issue the open release PR waits on unsigned (#448): its corrective builds first too.
+  const everyCandidate = [...new Set([...actionableIssues, ...handOff])];
+  const verifyFixes = !featurePr && followUpOf !== null && !stoppedHolders.has(followUpOf)
+    ? await fixesForHold(rt, repoConfig, followUpOf, verifying, everyCandidate, repoLogger)
     : [];
+  const releaseFixes = featurePr ? [] : await releaseHeldFixes(rt, repoConfig, everyCandidate, repoLogger);
+  const fixes = [...new Set([...verifyFixes, ...releaseFixes])].filter((n) => !stoppedCorrectives.has(n));
   if (fixes.length > 0) {
     actionableIssues.splice(0, actionableIssues.length, ...fixes);
-    repoLogger.info(`Building ${fixes.map((n) => `#${n}`).join(", ")} now — the fix for #${followUpOf}, whose dev verification is waiting on it`);
+    repoLogger.info(`Building ${fixes.map((n) => `#${n}`).join(", ")} now — the fix for ${[...(verifyFixes.length ? [`#${followUpOf}, whose dev verification is waiting on it`] : []), ...(releaseFixes.length ? ["an issue the open release is held on unsigned"] : [])].join(" and ")}`);
+  }
+  // A stopped chain's corrective leaves the batch, and the batch is cut again from the rest: with a batch of one, the
+  // corrective at the head of the queue would otherwise starve everything behind it.
+  if (actionableIssues.some((n) => stoppedCorrectives.has(n))) {
+    repoLogger.info(`Not building ${actionableIssues.filter((n) => stoppedCorrectives.has(n)).map((n) => `#${n}`).join(", ")} — a corrective of a stopped chain (${[...stoppedHolders].map((n) => `#${n}`).join(", ")}); the EM redesigns or switches it off`);
+    const rest = await codeHost().discoveryBatch(repoConfig, handOff.filter((n) => !stoppedCorrectives.has(n)), repoLogger, config.buildBatchSize, (n) => labels.get(n) ?? []);
+    actionableIssues.splice(0, actionableIssues.length, ...rest);
   }
   const prHolder = featurePr ? `open Foreman PR #${featurePr.number}` : null;
   const verifyHolder = verifying !== null && fixes.length === 0 ? `#${verifying}'s dev verification` : null;
@@ -599,6 +727,9 @@ export async function tryBatchImplementation(
     return null;
   }
 
+  // Every candidate was a stopped chain's corrective: nothing to build.
+  if (actionableIssues.length === 0) return null;
+
   events?.push({ message: `Picked up ${actionableIssues.length} issue(s) on ${repoConfig.githubRepo}: ${actionableIssues.map(n => `#${n}`).join(", ")}`, level: "info" });
 
   // Invoke the skill — one Claude session implements all approved issues
@@ -607,11 +738,11 @@ export async function tryBatchImplementation(
   activeRuns.set(runAbort, repoName);
   rt.builds.started(repoName);
   repoLogger.info(`Triggering batch implementation for ${repoName}`);
-  const session: Omit<SessionEvent, "status"> = {
-    phase: "implement", repo: repoConfig.githubRepo, items: actionableIssues.map((n) => itemOf(repoConfig, n)),
+  const session: Omit<SessionEvent, "status" | "at"> = {
+    phase: "implement", repo: repoConfig.githubRepo, items: actionableIssues.map((n) => itemOf(repoConfig, n)), runId: newRunId(),
   };
   // How the session ended, for observers; anything that leaves without setting it threw.
-  let ended: { status: "finished" | "failed"; detail: string } = { status: "failed", detail: "the session ended without a result" };
+  let ended: SessionEnd = { ...NO_RESULT, detail: "the session ended without a result" };
   let report: SessionReport | undefined;
   // The items the session actually worked. A run builds one of its batch; the
   // outcome is told only to that one, never to the issues it left alone.
@@ -623,7 +754,7 @@ export async function tryBatchImplementation(
     // Tell the source the Foreman is starting on its batch, before the session.
     for (const n of actionableIssues) await emit(rt, { kind: "claim", item: itemOf(repoConfig, n) }, repoConfig, repoLogger);
     const goals = await startReport(repoConfig, actionableIssues, repoLogger);
-    await emit(rt, { kind: "session", session: { ...session, status: "started", ...(goals ? { report: goals } : {}) } }, null, repoLogger);
+    await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp(), ...(goals ? { report: goals } : {}) } }, null, repoLogger);
 
     // A stale skill copy is brought to the golden in a commit the session
     // builds on and pushes with its work (docs/skill-sync.md). The code makes
@@ -644,14 +775,14 @@ export async function tryBatchImplementation(
     const startRef = await resolveStartRef(repoConfig, skillSync);
     const result = await implementApprovedIssues(rt.trust, repoConfig, repoLogger, runAbort.signal, priorFailure, actionableIssues, actionableIssues, branches, startRef)
       .catch(reportLaunchThrew);
-    reportRunResult(runnerName(), !!result.upstreamLimit, result.upstreamLimit?.reason, result.upstreamLimit?.resetAtMs);
+    reportRefusal(runnerName(), result.upstreamLimit);
     ended = result.success
-      ? { status: "finished", detail: result.prUrl ? `PR ${result.prUrl}` : "commits added to the open PR" }
+      ? { status: "finished", outcome: "completed", detail: result.prUrl ? `PR ${result.prUrl}` : "commits added to the open PR" }
       : result.landed
-        ? { status: "finished", detail: `#${result.landedIssue} already landed: ${result.landedReason ?? "no evidence given"}` }
+        ? { status: "finished", outcome: "noWork", detail: `#${result.landedIssue} already landed: ${result.landedReason ?? "no evidence given"}` }
       : result.skipped
-        ? { status: "finished", detail: `skipped: ${result.skipReason ?? "no reason given"}` }
-        : { status: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
+        ? { status: "finished", outcome: "noWork", detail: `skipped: ${result.skipReason ?? "no reason given"}` }
+        : { status: "failed", outcome: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
     if (wantsSessionReports()) {
       // Commits on the open PR leave no URL: its head branch names the PR.
       const pr = result.success ? await prReport(repoConfig, result.prUrl ?? (await codeHost().findOpenFeaturePR(repoConfig))?.headBranch ?? repoConfig.baseBranch, repoLogger) : undefined;
@@ -688,7 +819,10 @@ export async function tryBatchImplementation(
       // Widening to allActionable (vs just actionableIssues) is the
       // slashbin-ai-foreman#18 fix: if the skill picked an out-of-batch
       // approved issue, the resulting PR still gets correctly labeled.
-      const referencedAll = (await codeHost().findOpenFeaturePR(repoConfig))?.issueNumbers ?? null;
+      const openPr = await codeHost().findOpenFeaturePR(repoConfig);
+      // Builder preflight: QA's deterministic local check of the pushed head, fixed in this phase, before the PR goes to review.
+      if (openPr) await preflightBeforeReview(rt.trust, repoConfig, config, repoLogger, runAbort.signal, openPr, openPr.issueNumbers);
+      const referencedAll = openPr?.issueNumbers ?? null;
       const allActionable = (await workSourceFor(repoConfig).selectEligible?.(repoConfig, repoLogger) ?? []).map((w) => w.issueNumber);
       const labelingCandidates = Array.from(new Set([...actionableIssues, ...allActionable]));
       const matched = referencedAll
@@ -901,6 +1035,7 @@ export async function tryBatchImplementation(
       // goes to Blocked: the work has stopped, and the board says why.
       if (result.upstreamLimit || isUpstreamBlocked("github")) {
         const why = stoppedReason("Implementation", result, isUpstreamBlocked("github"));
+        await holdPolicyBlocked(repoConfig, worked && worked.length > 0 ? worked : actionableIssues, result.upstreamLimit, repoLogger);
         for (const n of actionableIssues) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, repoLogger);
         return null;
       }
@@ -929,7 +1064,7 @@ export async function tryBatchImplementation(
     activeRuns.delete(runAbort);
     rt.builds.ended(repoName);
     if (skillSync) await settleSkillSync(repoConfig, skillSync, repoLogger);
-    await emit(rt, { kind: "session", session: { ...session, ...ended, ...(worked ? { worked } : {}), ...(report ? { report } : {}) } }, null, repoLogger);
+    await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems: (worked ?? []).map((n) => itemOf(repoConfig, n)), ...(worked ? { worked } : {}), ...(report ? { report } : {}) } }, null, repoLogger);
   }
 }
 

@@ -1,9 +1,15 @@
+import type { WorkItem } from "../adapters.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
+import { recordRun, type SessionEnd } from "../session-run.js";
 import type { Logger } from "../logger.js";
 import { pickEnv, SESSION_ENV_ESSENTIALS } from "../session/env.js";
 import { cliTail, lastLine, runAgentCli, type CliRun } from "./agent-cli.js";
+import { isWorkedCard } from "../metrics/runs.js";
 import { detectRefusal } from "../refusal.js";
-import type { ForemanPlugin, Unsticker, UnstickOutcome, PluginCatalogEntry } from "./contract.js";
+import { recordEmUnstick } from "../gh-usage.js";
+import { readEmQuotaReset } from "../github/gh.js";
+import { EM_UPSTREAM, reportRefusal, holdUpstreamUntil, upstreamHeldUntil, clearUpstreamHold } from "../upstream-backoff.js";
+import type { ForemanPlugin, Unsticker, UnstickOutcome, PluginCatalogEntry, VerifyFollowUpInput, VerifyFollowUpOutcome, FollowUpOrigin } from "./contract.js";
 
 /**
  * The EM (`<emRepoPath>/bin/em.mjs`) as the unstick plugin (#103, EM#1150 f3):
@@ -17,7 +23,10 @@ import type { ForemanPlugin, Unsticker, UnstickOutcome, PluginCatalogEntry } fro
  */
 export function buildEmEnv(agentConfig: AgentConfig): Record<string, string> {
   const env = pickEnv([...SESSION_ENV_ESSENTIALS, ...(agentConfig.sessionEnv ?? [])]);
-  pickEnv(["EM_GITHUB_TOKEN"], env);
+  // The Tech Lead's and SRE's keys are for READ-ONLY GitHub traffic: the REST quota is per account and
+  // the EM's read scripts pick the account with the most left (EM scripts/lib/gh-read-pool.mjs).
+  // The EM never writes as them and strips them from its own agent session.
+  pickEnv(["EM_GITHUB_TOKEN", "TECHLEAD_GITHUB_KEY", "SRE_GITHUB_KEY"], env);
   return env;
 }
 
@@ -28,7 +37,13 @@ export const EM_UNSTICK_MAX_DURATION_MS = 20 * 60_000;
  * (`sessionBudget`, bin/em.mjs). 20 minutes killed console#1552's on 2026-10-31.
  */
 export const EM_UNSTICK_REWORK_MAX_DURATION_MS = 40 * 60_000;
+/**
+ * A breakdown runs the board scan before and after its session (~6 min each) around a 45-minute session
+ * (`sessionBudget`, bin/em.mjs).
+ */
+export const EM_UNSTICK_DECOMPOSE_MAX_DURATION_MS = 70 * 60_000;
 export function emUnstickMaxDurationMs(kind: string): number {
+  if (kind === "epic-decompose") return EM_UNSTICK_DECOMPOSE_MAX_DURATION_MS;
   return kind === "rework-decision" ? EM_UNSTICK_REWORK_MAX_DURATION_MS : EM_UNSTICK_MAX_DURATION_MS;
 }
 
@@ -42,12 +57,62 @@ export function rejectedAsUnknownKind(r: Pick<CliRun, "stdout" | "stderr">, kind
   return !r.stdout.trim() && r.stderr.split("\n").some((l) => l.trim() === line);
 }
 
+/** The result line `em.mjs unstick` prints just before its human line (docs/metrics.md): what the EM itself says it did. */
+const EM_RESULT_PREFIX = "EM unstick-result ";
+const EM_VERDICTS: readonly string[] = ["acted", "escalated", "out-of-scope"];
+
+/** What the EM's result line says: its verdict, whether its answer was readable, and the cards it worked. */
+export interface EmResult {
+  verdict: "acted" | "escalated" | "out-of-scope";
+  readable: boolean;
+  worked: WorkItem[];
+}
+
+const isCard = (c: unknown): c is WorkItem => {
+  const w = c as { repo?: unknown; issueNumber?: unknown } | null;
+  return typeof w?.repo === "string" && Number.isInteger(w.issueNumber);
+};
+
+/**
+ * The EM's result line in its stdout, or null when there is none or it is not the contract's shape (an older EM,
+ * a crash before the answer, an unknown-kind refusal). Pure, exported for tests.
+ */
+export function parseEmResult(stdout: string): EmResult | null {
+  const line = stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(EM_RESULT_PREFIX)).pop();
+  if (!line) return null;
+  try {
+    const v = JSON.parse(line.slice(EM_RESULT_PREFIX.length)) as { verdict?: unknown; readable?: unknown; worked?: unknown };
+    if (typeof v.verdict !== "string" || !EM_VERDICTS.includes(v.verdict) || typeof v.readable !== "boolean") return null;
+    if (!Array.isArray(v.worked) || !v.worked.every(isCard)) return null;
+    // A card with no real issue number (0) is dropped, not billed: the receiver can never resolve "repo#0".
+    return { verdict: v.verdict as EmResult["verdict"], readable: v.readable, worked: v.worked.filter(isWorkedCard).map((c) => ({ repo: c.repo, issueNumber: c.issueNumber })) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How the seat run ended, from the EM's own verdict (not the exit code, which carries no worked cards).
+ * completed: `acted` (exit 0) or `escalated` (exit 2) with the answer read back. noWork: `out-of-scope` (exit 3).
+ * failed: the unknown-kind refusal, a failure, a refusal, a timeout, no result line, or an unreadable answer.
+ */
+export function emRunEnd(outcome: UnstickOutcome, result: EmResult | null): SessionEnd & { workedItems: readonly WorkItem[] } {
+  const detail = outcome.kind === "held" ? `held: ${outcome.detail}` : `${outcome.kind}${result ? `: ${result.verdict}` : ""}`;
+  const workedItems = result?.worked ?? [];
+  const read = result?.readable === true;
+  const completed = read && ((outcome.kind === "invoked" && result.verdict === "acted") || (outcome.kind === "escalated" && result.verdict === "escalated"));
+  if (completed) return { status: "finished", outcome: "completed", detail, workedItems };
+  if (outcome.kind === "declined" && result?.verdict === "out-of-scope") return { status: "finished", outcome: "noWork", detail, workedItems };
+  return { status: "failed", outcome: "failed", detail, workedItems };
+}
+
 /**
  * Ask the EM to unstick `issue` (`em.mjs unstick --repo --issue --kind --reason`),
  * cwd the EM checkout. Exit 2 escalated, 3 declined; otherwise a run whose
  * output ends in the runner's refusal (out of tokens, rate-limited) is `refused`
  * whatever its exit code, since a seat that never looked has not acted; else
- * exit 0 invoked, anything else failed.
+ * exit 0 invoked, anything else failed. Each call is one `em` run, recorded with the keyed card
+ * and the cards the EM says it worked; no run is recorded when it cannot start.
  */
 export async function unstickViaEm(
   repoConfig: RepoConfig,
@@ -62,10 +127,55 @@ export async function unstickViaEm(
   const em = agentConfig.emRepoPath;
   if (!em) return { kind: "failed", detail: "emRepoPath not configured" };
   if (!process.env.EM_GITHUB_TOKEN) return { kind: "failed", detail: "EM_GITHUB_TOKEN not set" };
+  // The EM's GitHub account is rate-limited: no ask, no run, no attempt spent (`refused`), until its reset.
+  const heldUntil = upstreamHeldUntil(EM_UPSTREAM);
+  if (heldUntil !== null) return { kind: "refused", detail: "GitHub rate limit on the EM account", resetAtMs: heldUntil };
   logger.info(`Asking the EM to unstick ${repoConfig.githubRepo}#${issue} (${kind})`);
-  const r = await runAgentCli(em, "bin/em.mjs",
-    ["unstick", "--repo", repoConfig.githubRepo, "--issue", String(issue), "--kind", kind, "--reason", reason],
-    buildEmEnv(agentConfig), agentConfig, emUnstickMaxDurationMs(kind), abortSignal, transcriptPath);
+  const keyed: WorkItem = { repo: repoConfig.githubRepo, issueNumber: issue };
+  const { outcome } = await recordRun(
+    { phase: "em", repo: repoConfig.githubRepo, items: [keyed], reviewer: "EM" },
+    logger,
+    async () => {
+      const r = await runAgentCli(em, "bin/em.mjs",
+        ["unstick", "--repo", repoConfig.githubRepo, "--issue", String(issue), "--kind", kind, "--reason", reason],
+        buildEmEnv(agentConfig), agentConfig, emUnstickMaxDurationMs(kind), abortSignal, transcriptPath);
+      const outcome = await asRateLimitBackoff(classifyUnstick(r, kind), r, logger);
+      recordEmUnstick(isGhRateLimit(r));
+      return { outcome, result: parseEmResult(r.stdout) };
+    },
+    ({ outcome, result }) => emRunEnd(outcome, result),
+  );
+  return outcome;
+}
+
+/** Back off this long when the EM account's reset cannot be read. */
+export const EM_GH_RATE_LIMIT_FALLBACK_MS = 15 * 60_000;
+
+
+/** Clear the GitHub rate-limit pause (tests). */
+export function resetEmGhBackoff(): void { clearUpstreamHold(EM_UPSTREAM); }
+
+/** A failed `em.mjs unstick` run whose output says GitHub rate-limited the EM's account. */
+function isGhRateLimit(r: CliRun): boolean {
+  return !r.timedOut && r.code !== 0 && r.code !== 2 && r.code !== 3 && /rate limit exceeded|API rate limit/i.test(`${r.stdout}\n${r.stderr}`);
+}
+
+/**
+ * 2026-11-29: the EM's GitHub account was rate-limited and every ask failed within seconds, three asks per card, then
+ * an escalation. A rate-limited run becomes `refused`: no attempt spent, and the phase pauses every EM call until the
+ * account's reset (`reportRunResult`), or 15 minutes when the reset cannot be read. An already-`refused` run (the runner
+ * banner detector also knows "You've hit your GitHub API rate limit") gets the same reset or fallback.
+ */
+async function asRateLimitBackoff(outcome: UnstickOutcome, r: CliRun, logger: Logger): Promise<UnstickOutcome> {
+  if ((outcome.kind !== "failed" && outcome.kind !== "refused") || !isGhRateLimit(r)) return outcome;
+  const resetAtMs = (await readEmQuotaReset()) ?? Date.now() + EM_GH_RATE_LIMIT_FALLBACK_MS;
+  holdUpstreamUntil(EM_UPSTREAM, resetAtMs);
+  logger.warn(`EM GitHub account is rate-limited: no EM unstick calls until ${new Date(resetAtMs).toISOString()}`);
+  return { kind: "refused", detail: `GitHub rate limit on the EM account: ${lastLine(r)}`, resetAtMs };
+}
+
+/** The unstick outcome of one finished `em.mjs unstick` run. */
+function classifyUnstick(r: CliRun, kind: string): UnstickOutcome {
   const last = lastLine(r);
   if (!r.timedOut && r.code === 2) return { kind: "escalated", detail: last };
   if (!r.timedOut && r.code === 3) {
@@ -76,6 +186,12 @@ export async function unstickViaEm(
       : { kind: "declined", detail: last };
   }
   const refusal = detectRefusal({ stdout: r.stdout, stderr: r.stderr, exitCode: r.code });
+  if (refusal?.kind === "policy_block") {
+    // A policy block is not a runner limit: no shared pause (unless a burst trips it), and the same request is never
+    // retried. Final for this card, so the owner decides.
+    reportRefusal(EM_UPSTREAM, refusal);
+    return { kind: "held", detail: `stopped: Claude policy block (${refusal.reason})` };
+  }
   if (refusal) return { kind: "refused", detail: refusal.reason, ...(refusal.resetAtMs !== undefined ? { resetAtMs: refusal.resetAtMs } : {}) };
   if (r.timedOut) return { kind: "failed", detail: "EM unstick timed out" };
   if (r.code === 0) return { kind: "invoked", detail: last };
@@ -134,6 +250,94 @@ export async function publishedKindsViaEm(agentConfig: AgentConfig, logger: Logg
   return null;
 }
 
+/** How long `em.mjs decompose-candidates` may run: one board scan (~6 min) with room for a slow GitHub. */
+export const EM_DECOMPOSE_CANDIDATES_MAX_DURATION_MS = 15 * 60_000;
+
+/**
+ * The epics due for a breakdown (`em.mjs decompose-candidates --json`: `[{epic, approvedAt, after?, afterClosedAt?, requeue?}]`, oldest first). Null on any
+ * failure, a missing `emRepoPath` or `EM_GITHUB_TOKEN`, or an EM too old to have the subcommand. Never throws.
+ */
+export async function epicDecomposeViaEm(agentConfig: AgentConfig, logger: Logger): Promise<readonly { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number }[] | null> {
+  const em = agentConfig.emRepoPath;
+  if (!em || !process.env.EM_GITHUB_TOKEN) return null;
+  try {
+    const r = await runAgentCli(em, "bin/em.mjs", ["decompose-candidates", "--json"], buildEmEnv(agentConfig), agentConfig, EM_DECOMPOSE_CANDIDATES_MAX_DURATION_MS);
+    const due: unknown = r.timedOut || r.code !== 0 ? null : JSON.parse(r.stdout);
+    if (Array.isArray(due) && due.every((d) => Number.isInteger(d?.epic) && typeof d?.approvedAt === "string" && (d.after === undefined || typeof d.after === "string") && (d.afterClosedAt == null || typeof d.afterClosedAt === "string") && (d.requeue === undefined || Number.isInteger(d.requeue)))) return due;
+    logger.warn(`EM decompose-candidates unreadable (${r.timedOut ? "timed out" : r.code !== 0 ? `exit ${r.code}: ${cliTail(r)}` : "not a JSON array of {epic, approvedAt}"})`);
+  } catch (err) {
+    logger.warn(`EM decompose-candidates failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return null;
+}
+
+/** How long one `deferred-verify.mjs schedule` may run (a few Paperclip calls). */
+export const EM_FOLLOW_UP_MAX_DURATION_MS = 2 * 60_000;
+
+/**
+ * Book the EM's Paperclip follow-up for a release's deferred production check
+ * (`scripts/routines/deferred-verify.mjs schedule`). The EM owns the one scheduler; the Foreman only asks. Returns
+ * its `scheduled <routine> <title> <spec>` line, or null on any failure. Never throws.
+ */
+export async function scheduleProdFollowUpViaEm(
+  repoConfig: RepoConfig, agentConfig: AgentConfig, pr: number, issues: readonly number[], at: string, origin: FollowUpOrigin, logger: Logger,
+): Promise<string | null> {
+  const em = agentConfig.emRepoPath;
+  if (!em) return null;
+  try {
+    // The scheduler takes whole-second UTC (`...Z`, no milliseconds) and refuses anything else with exit 2.
+    // Round up, so the check is never due before the instant the SRE named.
+    const atMs = Date.parse(at);
+    const atWhole = Number.isFinite(atMs) ? new Date(Math.ceil(atMs / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") : at;
+    const r = await runAgentCli(em, "scripts/routines/deferred-verify.mjs",
+      ["schedule", "--repo", repoConfig.githubRepo, "--pr", String(pr), "--issues", issues.join(","), "--at", atWhole,
+        "--originated-at", origin.originatedAt, "--endpoint", origin.endpoint, ...(origin.epic !== null ? ["--epic", String(origin.epic)] : [])],
+      buildEmEnv(agentConfig), agentConfig, EM_FOLLOW_UP_MAX_DURATION_MS);
+    const line = r.stdout.trim().split("\n").pop() ?? "";
+    if (!r.timedOut && r.code === 0 && line.startsWith("scheduled ")) return line;
+    logger.warn(`EM follow-up for ${repoConfig.githubRepo} PR #${pr} not booked (${r.timedOut ? "timed out" : `exit ${r.code}`}): ${cliTail(r)}`);
+  } catch (err) {
+    logger.warn(`EM follow-up for ${repoConfig.githubRepo} PR #${pr} failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return null;
+}
+
+/**
+ * File the EM's follow-up card for a shipped verify hold that stayed unresolved
+ * (`scripts/routines/verify-disposition.mjs file`). The EM owns the card's text and its idempotency
+ * (one card per hold origin); the Foreman only asks. `failed` on any other result, so the caller never closes
+ * a card whose follow-up is not filed. Never throws.
+ */
+export async function fileVerifyFollowUpViaEm(
+  repoConfig: RepoConfig, agentConfig: AgentConfig, input: VerifyFollowUpInput, logger: Logger,
+): Promise<VerifyFollowUpOutcome> {
+  const em = agentConfig.emRepoPath;
+  if (!em) return { kind: "failed", detail: "emRepoPath not configured" };
+  const where = `${repoConfig.githubRepo}#${input.card}`;
+  // The EM script shells out to `gh`, which reads only GH_TOKEN / GITHUB_TOKEN: hand it the EM's own token under both.
+  const emToken = process.env.EM_GITHUB_TOKEN;
+  if (!emToken) return { kind: "failed", detail: "EM_GITHUB_TOKEN not set" };
+  try {
+    const payload = {
+      repo: repoConfig.githubRepo, card: input.card, prNumber: input.prNumber, originatedAt: input.originatedAt,
+      outcome: input.outcome ?? "expired", reason: input.reason, established: [],
+      notEstablished: input.verdict ? [input.verdict] : ["no verdict recorded for the hold"],
+      evidence: input.evidence, epic: input.epic, owner: input.owner,
+    };
+    const r = await runAgentCli(em, "scripts/routines/verify-disposition.mjs", ["file", "--json", JSON.stringify(payload), "--post"],
+      { ...buildEmEnv(agentConfig), GH_TOKEN: emToken, GITHUB_TOKEN: emToken }, agentConfig, EM_FOLLOW_UP_MAX_DURATION_MS);
+    const m = /^follow-up (filed|existing) (\S+)#(\d+) (\S+)$/.exec(r.stdout.trim().split("\n").pop() ?? "");
+    if (!r.timedOut && r.code === 0 && m) return { kind: m[1] as "filed" | "existing", issue: Number(m[3]), url: m[4] };
+    const detail = `${r.timedOut ? "timed out" : `exit ${r.code}`}: ${cliTail(r)}`;
+    logger.warn(`EM verify follow-up for ${where} not filed (${detail})`);
+    return { kind: "failed", detail };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    logger.warn(`EM verify follow-up for ${where} failed: ${detail}`);
+    return { kind: "failed", detail };
+  }
+}
+
 export class EmPlugin implements ForemanPlugin {
   readonly id = "em";
   readonly roles = ["unstick"] as const;
@@ -144,7 +348,7 @@ export class EmPlugin implements ForemanPlugin {
     requires: { config: ["emRepoPath", "unstickEscalationOwner"], env: ["EM_GITHUB_TOKEN"] },
     whenOff: "Stuck or held work stays where it is until a person clears it; nothing escalates it.",
   };
-  readonly unstick: Unsticker = { unstick: unstickViaEm, grantState: grantStateViaEm, publishedKinds: publishedKindsViaEm };
+  readonly unstick: Unsticker = { unstick: unstickViaEm, grantState: grantStateViaEm, publishedKinds: publishedKindsViaEm, epicDecompose: epicDecomposeViaEm, scheduleProdFollowUp: scheduleProdFollowUpViaEm, fileVerifyFollowUp: fileVerifyFollowUpViaEm };
   enabled(config: AgentConfig): boolean {
     return Boolean(config.emRepoPath);
   }

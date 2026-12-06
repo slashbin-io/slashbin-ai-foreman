@@ -1,6 +1,6 @@
 import type { WorkObserver, WorkSourceAdapter } from "../adapters.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
-import type { AgentRole, CodeHost, ForemanPlugin, PluginCommand, PluginContext, PluginRole, QaRunner } from "./contract.js";
+import type { AgentRole, ChangeSignal, CodeHost, ForemanPlugin, PluginCommand, PluginContext, PluginRole, QaRunner } from "./contract.js";
 
 /**
  * The plugin registry (EM#1150): the core's only way to reach a plugin.
@@ -43,11 +43,11 @@ export function registeredPlugins(): readonly ForemanPlugin[] {
   return registered;
 }
 
-/** Start every registered plugin this config enables, in registration order. */
-export async function startPlugins(config: AgentConfig, ctx: PluginContext): Promise<readonly ForemanPlugin[]> {
+/** Start every registered plugin this config enables, in registration order; `only` narrows it (a read-only command). */
+export async function startPlugins(config: AgentConfig, ctx: PluginContext, only?: (p: ForemanPlugin) => boolean): Promise<readonly ForemanPlugin[]> {
   currentConfig = config;
   for (const p of registered) {
-    if (started.includes(p)) continue;
+    if (started.includes(p) || (only && !only(p))) continue;
     if (!p.enabled(config)) {
       const why = p.disabledReason?.(config);
       if (why) ctx.logger.info(why);
@@ -154,6 +154,23 @@ export function roleFor<R extends AgentRole>(role: R, config: AgentConfig): NonN
     if (impl && p.enabled(config)) return impl as NonNullable<ForemanPlugin[R]>;
   }
   return undefined;
+}
+
+type ProcessModeSource = (config: AgentConfig, githubRepo: string) => Promise<string | null>;
+let processModeSource: ProcessModeSource | null = null;
+/** The registry reader the Paperclip module installs when it loads; it needs no started plugin, so board mirroring may stay off. */
+export function setProcessModeSource(fn: ProcessModeSource | null): void {
+  processModeSource = fn;
+}
+/** The registry's process mode for a repo; throws when no reader is installed or the registry cannot answer. */
+export async function repoProcessMode(config: AgentConfig, githubRepo: string): Promise<string | null> {
+  if (!processModeSource) throw new Error("no registry reader installed");
+  return processModeSource(config, githubRepo);
+}
+
+/** The change signal of the first started plugin that fills the role, or undefined: then every repo is polled as always. */
+export function changeSignal(): ChangeSignal | undefined {
+  return pluginsFor("changeSignal").find((p) => p.changeSignal)?.changeSignal;
 }
 
 /**

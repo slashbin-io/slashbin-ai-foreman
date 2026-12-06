@@ -21,8 +21,8 @@ Every setting the Foreman reads, with its default, its environment override and 
 
 - **Where it lives.** `.ai-agent.json` (or `ai-agent.config.json`) in the daemon's working directory,
   or the file named by `--config <path>`. Start from `.ai-agent.example.json`.
-- **Precedence.** An environment variable beats the file; the file beats the selected `profile`; the profile
-  beats the neutral default ([profiles](config-guide.md#profiles)). Every key is optional except
+- **Precedence.** An environment variable beats the file; the file beats the neutral default.
+  Every key is optional except
   `repos[].name` and `repos[].repoPath`.
 - **Validation.** The whole file is checked when it loads. A wrong type or out-of-range value stops
   the daemon at start with the key named, never mid-run.
@@ -104,7 +104,7 @@ The same, for the revise prompt.
 
 Type: string · Default: none · Env: `AI_AGENT_PROMPT` · Per repo: yes
 
-A full custom prompt template in place of the built-in one (docs/skills.md "Prompt template variables"). The Foreman adds nothing to it.
+A full custom implement prompt in place of the built-in one, sent as written with no placeholder substitution (docs/skills.md "Prompt template variables"). The overlay, review bar and branch protocols are still appended.
 
 ## Multi-repo
 
@@ -118,15 +118,33 @@ One entry per repo: `{ name, repoPath, ... }` plus any key marked per repo. When
 
 ### `profile`
 
-Type: string · Default: none
+Type: object · Default: none
 
-A named set of defaults for one operator's fleet (src/profiles/): each key it sets replaces the neutral default below, and a key this file sets still wins. `slashbin` is Slashbin's fleet. Unset = the neutral defaults. An unknown name stops startup, naming the valid ones.
+Removed: a deployment's own values (logins, repo names, MCP tool lists) go in this file, which stays out of git. Set, it stops startup (see loadConfig).
 
 ### `pollIntervalMs`
 
 Type: integer · Default: `300000` (5 min) · Env: `AI_AGENT_POLL_INTERVAL_MS`
 
 How often a poll cycle starts.
+
+### `laneIntervalsMs`
+
+Type: object · Default: `{}`
+
+A poll interval of its own for named lanes, in milliseconds, keyed by lane name (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`, `unstick`, `skill-deliver`, or a custom stage's id). A lane not listed polls on `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle; the lanes that start sessions keep the short interval. Additive + OSS-safe.
+
+### `plugins`
+
+Type: string[] · Default: `[]`
+
+Modules that register Foreman plugins at startup (docs/plugins.md): each entry is a path (absolute, `~/`, or relative to the config file) or a package name, dynamically imported once at startup; its default export is a plugin, a list of them, or a function returning either. A module that fails to load is logged and skipped, so the Foreman runs without it. Changing the list takes a restart. Additive + OSS-safe: empty by default.
+
+### `changeSignal`
+
+Type: object · Default: `{"forceCheckMs":300000,"lanes":["branch-sync","dependabot"]}`
+
+How a plugin's change signal (a plugin filling the `changeSignal` role, docs/plugins.md) is used. With no such plugin none of this does anything and the Foreman polls as it always did. Additive + OSS-safe.
 
 ### `maxConcurrentRepos`
 
@@ -146,6 +164,12 @@ Type: boolean · Default: `true` · Env: `AI_AGENT_TRUST_MANAGED_REPOS`
 
 Mark every configured repo checkout, and every directory a session runs in, as trusted in Claude Code's global config ($CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json). Without trust a headless session silently ignores the repo's .claude/settings.json and .mcp.json. Listing a repo here is the consent; set false to manage Claude Code trust yourself. Env strings parsed as for reviewLabelReconcile: "false"/"0"/"no"/"off" turn it off.
 
+### `confineSessions`
+
+Type: boolean · Default: `true` · Env: `AI_AGENT_CONFINE_SESSIONS`
+
+On by default since 2026-11-28 (EM#3300; production ran fenced from 2026-11-26). Start every builder session (implement, revise, custom stage) inside a bubblewrap fence (src/session/confine.ts). A fenced session sees its checkout, a scratch home of its own and the Claude sign-in (read-only), never the host home's SSH keys, Doppler login or other sessions' transcripts. Git in it pushes over HTTPS with the session's GitHub token: GitHub SSH remotes are rewritten, and the host's user.name and user.email are copied in. On, the daemon also sweeps leftover scratch homes (<state>/session-homes) at start, refuses to start (exit 78) when bubblewrap cannot start a sandbox on the host or github.com does not resolve inside it, and refuses a sessionEnv naming HOME, CLAUDE_CONFIG_DIR or SSH_AUTH_SOCK. The host's Playwright browsers (~/.cache/ms-playwright) are carried in read-only, so e2e and Lighthouse runs find them. A repo MCP server whose files live outside its checkout cannot start in the fence. Not per repo: an unfenced repo keeps the exposure. The bwrap binary comes from AI_AGENT_CONFINE_BWRAP (default `bwrap`). Env strings: "true"/"1"/"yes"/"on" or "false"/"0"/"no"/"off"; anything else stops the start.
+
 ### `onboarding`
 
 Type: boolean · Default: `true` · Env: `AI_AGENT_ONBOARDING`
@@ -162,7 +186,13 @@ How many approved issues one build claims. The Foreman picks them before the ses
 
 Type: boolean · Default: `true` · Env: `AI_AGENT_BUILD_WAITS_FOR_DEV_VERIFY`
 
-Hold a repo's next build until its last merge has passed dev verification, not just merged. One issue is in flight per repo, from build to verified on dev, so a fix the verification calls for lands before the next issue is built on top. A merge whose verification waits on a person (attempts spent) or on a named time frees the repo. No effect without an SRE (srePath). Env strings parsed as for reviewLabelReconcile: "false"/"0"/"no"/"off" turn it off.
+Hold a repo's next build until its last merge has passed dev verification, not just merged. One issue is in flight per repo, from build to verified on dev, so a fix the verification calls for lands before the next issue is built on top. A merge whose verification waits on a person (attempts spent), on a named time, or on a tooling hold past toolingHoldLimitMs frees the repo. No effect without an SRE (srePath). Env strings parsed as for reviewLabelReconcile: "false"/"0"/"no"/"off" turn it off.
+
+### `toolingHoldLimitMs`
+
+Type: integer · Default: `7200000` (2 h) · Env: `AI_AGENT_TOOLING_HOLD_LIMIT_MS`
+
+How long a merge's dev verification may stay on a tooling hold (the verifier or its checker could not run: a TOOLING_HOLDS slug, deferred and never charged) before it stops holding the repo. Measured from the first such hold on the PR, which is recorded, so a restart keeps the age. Past it the issue is blocked once with the slug, PR and age; it no longer holds the next build, other merges are verified before it, and it is still re-asked, uncharged, until the verifier returns a verdict.
 
 ### `backoff`
 
@@ -258,7 +288,7 @@ GitHub login @-mentioned when the EM cannot be reached for a stuck hold (foreman
 
 Type: string · Default: none
 
-The name issue bodies give the epic tracker in `<label> #N` references (the `## References` convention). When an issue closes in production, each epic it names raises `epic-ready-to-close` to the EM. Unset = no epic is read or raised.
+The name issue bodies give the epic tracker in `<label> #N` references (the `## References` convention). When an issue closes in production, each epic it names raises `epic-ready-to-close` to the EM. Unset = no epic is read or raised. With `epicRepo` also set, an approved epic there with no child raises `epic-decompose` (docs/em-coordination.md §3).
 
 ### `epicRepo`
 
@@ -442,6 +472,14 @@ Type: object · Default: `{"enabled":false,"retentionDays":90}`
 
 The metrics observer plugin (docs/metrics.md): a log of each work item's lifecycle stage advances in a local SQLite file, read back with `npm run metrics:report`. Global. Off unless `enabled`.
 
+## OpenTelemetry
+
+### `otel`
+
+Type: object · Default: `{"enabled":false,"serviceName":"foreman"}`
+
+The otel observer plugin (docs/otel.md): one trace per agent session over OTLP/HTTP. Global. Off unless `enabled`. The destination and credentials are the standard OTEL_EXPORTER_OTLP_* environment variables, never this file.
+
 ## Per-repo entries (`repos[]`)
 
 Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes:
@@ -449,6 +487,7 @@ Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes
 - `name`: The repo's short name: in logs, state, notifications and `--repo <name>`.
 - `dependencyPreApproved`: Owner standing authorization: file this repo's dependency batch issue already carrying the trigger label and the production grant label (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files the batch unapproved, and nothing builds until a person approves it.
 - `skillSyncSkills`: The skills this repo's copy follows when skillSync is on, in place of skillSync.skills. [] opts the repo out of skill sync.
+- `skillSyncRemove`: Golden skills a human-lane delivery removes from this repo (the Foreman-only skills, once no Foreman builder serves it). A skill this repo also selects is never removed.
 - `syncOnly`: A human-lane repo (registry lane `human`): the Foreman does not implement, review, revise, release or label anything there. It only delivers the golden skills, per `approved-for-human` issue, as a `feature/<N>-<slug>` branch the person's direct-mode session resumes. Needs skillSync.
 
 ```json
@@ -488,10 +527,14 @@ which only means it retries sooner.
 | `releaseRetry` | 5 min, 10 min, 20 min, 40 min, 1.3 h, 2 h | none |
 | `prodVerifyRetry` | 10 min, 20 min, 40 min, 1.3 h, 2.7 h, 5.3 h, 6 h | none |
 | `upstream` | 2 min, 4 min, 8 min, 16 min, 32 min, 1 h | none |
+| `search` | 1 min, 2 min, 4 min, 5 min | none |
 | `handoff` | 10 min, 30 min, 1.5 h, 4.5 h, 13.5 h, 24 h | `maxRecalls` 3 |
 | `gh` | 1 s, 3 s | `maxAttempts` 3 |
 | `paperclip` | 1 s, 1 s | `maxAttempts` 3 |
 | `registry` | 1 s, 1 s | `maxAttempts` 3 |
+| `predeployStopRecheckMs` | 24 h | — |
+| `holdMaxAgeMs` | off | — |
+| `policyBlock` | — | `[object Object]` |
 | `stuckMergeGraceMs` | 15 min | — |
 | `maxCiBounces` | — | `2` |
 
@@ -582,15 +625,27 @@ The release stage could not finish a release this pass for a passing reason: the
 | `capMs` | `7200000` (2 h) | `AI_AGENT_BACKOFF_RELEASE_RETRY_CAP_MS` |
 | `factor` | `2` | `AI_AGENT_BACKOFF_RELEASE_RETRY_FACTOR` |
 
+### `backoff.predeployStopRecheckMs`
+
+An open release PR whose SRE pre-deploy check said STOP (`hold=predeploy-stop`) has its issues labelled `blocked`. A fixed wait, not a growing one: no sooner than `predeployStopRecheckMs` after the last STOP the Foreman asks the SRE to run the pre-deploy check again (read-only: a STOP that still applies repeats, one that no longer applies promotes and the Foreman lifts `blocked` itself). Only this stop: a person's `blocked`, `merge-refused-repeatedly` and `merge-blocked-check` are never retried. Default 24 h.
+
+Default: `86400000` (24 h) · Env: `AI_AGENT_BACKOFF_PREDEPLOY_STOP_RECHECK_MS`
+
 ### `backoff.prodVerifyRetry`
 
-A release that merged but whose prod verification held or failed. The SRE re-verifies production after one window, longer each time, with no attempt cap: the issue stays open at `prod verification held` until a pass closes it or a person steps in. A `hold=wait-until-…` time the SRE reports wins when it is later. A new head on the production branch since the last attempt makes the release due now, once per head. Default 10 min rising to 6 h.
+A release that merged but whose prod verification held or failed. The SRE re-verifies production after one window, longer each time, with no attempt cap: the issue stays open at `prod verification held` until a pass closes it, a person steps in, or it reaches `holdMaxAgeMs`. A `hold=wait-until-…` time the SRE reports wins when it is later. A new head on the production branch since the last attempt makes the release due now, once per head. Default 10 min rising to 6 h.
 
 | Field | Default | Env |
 |---|---|---|
 | `baseMs` | `600000` (10 min) | `AI_AGENT_BACKOFF_PROD_VERIFY_RETRY_BASE_MS` |
 | `capMs` | `21600000` (6 h) | `AI_AGENT_BACKOFF_PROD_VERIFY_RETRY_CAP_MS` |
 | `factor` | `2` | `AI_AGENT_BACKOFF_PROD_VERIFY_RETRY_FACTOR` |
+
+### `backoff.holdMaxAgeMs`
+
+The longest a card that SHIPPED may stay held awaiting proof in production (`prod verification held`). Past it the card closes as "shipped, verification unresolved" and a follow-up card carries the open question (EM plugin `fileVerifyFollowUp`); a failed filing never closes it. A card that has not shipped (blocked, a dev verify hold, awaiting sign-off) never expires. 0 is off, the default; the env alias `FOREMAN_HOLD_MAX_AGE` (ms) is read when the `AI_AGENT_BACKOFF_HOLD_MAX_AGE_MS` name is unset. Production runs 604800000 (7 days).
+
+Default: `0` · Env: `AI_AGENT_BACKOFF_HOLD_MAX_AGE_MS`
 
 ### `backoff.upstream`
 
@@ -601,6 +656,22 @@ GitHub's rate limit or the runner's limit (see `runner`) refused work. The whole
 | `baseMs` | `120000` (2 min) | `AI_AGENT_BACKOFF_UPSTREAM_BASE_MS` |
 | `capMs` | `3600000` (1 h) | `AI_AGENT_BACKOFF_UPSTREAM_CAP_MS` |
 | `factor` | `2` | `AI_AGENT_BACKOFF_UPSTREAM_FACTOR` |
+
+### `backoff.policyBlock`
+
+Claude policy blocks (src/refusal.ts `policy_block`). One holds only the card that hit it (labelled `blocked`, never retried by the Foreman). `threshold` blocks within `windowMs`, across cards, escalate to the shared `upstream` back-off: a burst of blocks is what got a customer's model rate-limited for an hour. Default 3 within 15 min.
+
+Default: `[object Object]` · Env: `AI_AGENT_BACKOFF_POLICY_BLOCK`
+
+### `backoff.search`
+
+GitHub's search bucket (30 requests a minute) refused work. Its own window, not `upstream`'s hour-scale one: the bucket refills each minute. Default 65 s rising to 5 min. 2026-11-18: a search trip windowed as core paused every lane for an hour.
+
+| Field | Default | Env |
+|---|---|---|
+| `baseMs` | `65000` (1 min) | `AI_AGENT_BACKOFF_SEARCH_BASE_MS` |
+| `capMs` | `300000` (5 min) | `AI_AGENT_BACKOFF_SEARCH_CAP_MS` |
+| `factor` | `2` | `AI_AGENT_BACKOFF_SEARCH_FACTOR` |
 
 ### `backoff.handoff`
 
@@ -699,7 +770,9 @@ markers the Foreman and its skills talk through (`FOREMAN_RESULT`, `FOREMAN_REVI
 | Key | Default | Meaning |
 |---|---|---|
 | `blockedLabel` | `"blocked"` | The label that holds an issue back. An issue carrying it is never built, never reported stuck after a merge, and shows as Blocked to an observer. Sessions get it as FOREMAN_BLOCKED_LABEL. Must differ from every trigger and lifecycle label. |
-| `priorityLabels` | `[["S1"],["security"],["S2","bug"],["S2","enhancement"],["S2","feature"],["bug"],["enhancement"],["feature"],["S3"],["chore"]]` | The order the implement session picks among several approved issues, highest first. Each tier is the labels an issue must all carry; an issue takes the first tier it matches. Sessions get it as FOREMAN_PRIORITY_LABELS (JSON). An issue matching no tier comes after every tier. |
+| `prodHold` | `null` | The words of the person who holds this whole repo out of production (the EM's `repo-prod-holds.json`), or null. While set, an issue waiting on the EM's release grant (`pr approved`, or in a release PR) is parked off the active stages, as a release a stop holds is. It only moves where a card shows: nothing is promoted, merged or granted by it, and lifting it (set null) returns every card to the stage its labels call for. |
+| `shippedDarkLabel` | `"shipped dark"` | The label on an issue that rode a release dark: its code is in production, its flag off, its enablement unsigned (SLA-5216). Still `pr approved`, so its card asks the EM to hold it on its enablement, not to run the release gate, and the promotion-stall note skips it. Sessions get it as FOREMAN_SHIPPED_DARK_LABEL. |
+| `priorityLabels` | `[["S0"],["S1"],["security"],["S2","bug"],["S2","enhancement"],["S2","feature"],["bug"],["enhancement"],["feature"],["S3"],["chore"]]` | The order the implement session picks among several approved issues, highest first. Each tier is the labels an issue must all carry; an issue takes the first tier it matches. Sessions get it as FOREMAN_PRIORITY_LABELS (JSON). An issue matching no tier comes after every tier. |
 | `dependencyBranchPrefixes` | `["dependabot/"]` | Head-branch prefixes that mark a dependency-update PR, for the dependency-batch issue. A branch, never a label: any account can apply a label, only the bot writes its own branches. Renovate's is "renovate/". |
 | `dependencyBatchTitlePrefix` | `"chore(deps): validate and land "` | The title every dependency-batch issue starts with. It is also how an open batch is found, so changing it while one is open files a second. |
 | `promotionTitle` | `"release: {title}"` | Title of a promotion PR (base → production) carrying one issue. {title} is the issue's title, {N} its number. |

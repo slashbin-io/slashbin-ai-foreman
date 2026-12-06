@@ -19,6 +19,7 @@ import { DependencyBatchSweep } from "../dependency-batch/sweep.js";
 import { BatchIssueComposer, BatchIssueFiler, DependencyDiscovery, OpenBatchIssueProbe, SecuritySelection } from "../dependency-batch/collaborators.js";
 import { DependencyBatchFilingPolicy } from "../dependency-batch/policy.js";
 import { dependencyBatchLoopAlert } from "../unstick.js";
+import { prNumberFromUrl } from "../pr-url.js";
 
 export async function trySyncDrift(
   repoConfig: RepoConfig,
@@ -107,6 +108,61 @@ export async function followRelease(rt: ForemanRuntime, repoConfig: RepoConfig, 
   await rt.releases.followReleasePrs(repoConfig, logger, async (release) => { await emit(rt, { kind: "release", release }, null, logger); }, owned);
 }
 
+/** Title of the one handoff issue per repo for work merged to the base branch with no Foreman issue. */
+export const DRIFT_HANDOFF_TITLE = "Release the work merged to develop with no Foreman issue";
+
+/**
+ * The base branch carries production files and no issue names them (a person merged directly). File ONE handoff
+ * issue at `pr approved` so the existing path (stall comment, EM verification, release) carries it. Any open issue
+ * with the handoff title, in any state (a `blocked` one included), is the handoff: never a second one.
+ */
+async function fileDriftHandoff(repoConfig: RepoConfig, open: readonly { number: number; title: string }[], files: number, ahead: number, logger: Logger): Promise<void> {
+  const existing = open.find((i) => i.title.startsWith(DRIFT_HANDOFF_TITLE));
+  if (existing) {
+    logger.debug(`Drift handoff #${existing.number} is already open for ${repoConfig.githubRepo}`);
+    return;
+  }
+  const compare = `https://github.com/${repoConfig.githubRepo}/compare/${repoConfig.productionBranch}...${repoConfig.baseBranch}`;
+  const body = [
+    `\`${repoConfig.baseBranch}\` is ${ahead} commit(s) ahead and carries ${files} changed file(s) that are not on \`${repoConfig.productionBranch}\`, and no Foreman issue names them.`,
+    "",
+    "This work was merged with no Foreman issue, so no dev verification ran.",
+    "",
+    `Compare: ${compare}`,
+    "",
+    `To release it: verify the outcome, then apply \`${repoConfig.lifecycleLabels.readyForProd}\`. If it should not ship, close this issue. ` +
+    "The Foreman closes it on its own when the branches no longer differ.",
+  ].join("\n");
+  const n = await codeHost().createIssue(repoConfig.githubRepo, repoConfig.repoPath, DRIFT_HANDOFF_TITLE, body, [repoConfig.lifecycleLabels.prApproved], logger);
+  if (n !== null) logger.info(`Filed drift handoff #${n} for ${repoConfig.githubRepo} (${files} file(s) merged with no Foreman issue)`);
+  else logger.warn(`Could not file a drift handoff for ${repoConfig.githubRepo}`);
+}
+
+/**
+ * An open handoff still at `pr approved` (never released) gets one comment, then closes. Either the drift is gone, or
+ * (`carriedBy` non-empty) open Foreman issues already carry it and run their own dev verification and release.
+ */
+async function closeDriftHandoff(rt: ForemanRuntime, repoConfig: RepoConfig, logger: Logger, carriedBy: readonly number[] = []): Promise<number | null> {
+  const { prApproved, readyForProd, releasePending } = repoConfig.lifecycleLabels;
+  const open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
+  const h = open.find((i) => i.title.startsWith(DRIFT_HANDOFF_TITLE) && codeHost().hasLabel(i, prApproved) &&
+    !codeHost().hasLabel(i, readyForProd) && !codeHost().hasLabel(i, releasePending));
+  if (!h) return null;
+  const why = carriedBy.length > 0
+    ? `\`${repoConfig.baseBranch}\`'s changes are carried by ${carriedBy.map((n) => `#${n}`).join(", ")}, which runs its own dev verification and release. Closing this handoff.`
+    : `\`${repoConfig.baseBranch}\` no longer carries production files that are not on \`${repoConfig.productionBranch}\`: nothing is left to release. Closing this handoff.`;
+  try {
+    await codeHost().commentOnIssue(repoConfig, h.number, why);
+  } catch (err) {
+    logger.warn(`Drift handoff #${h.number}: could not comment, so not closing it this pass: ${err instanceof Error ? err.message : String(err)}`);
+    return h.number;
+  }
+  if (await advance(rt, itemOf(repoConfig, h.number), "closedNoRelease", repoConfig, logger)) {
+    logger.info(`Closed drift handoff #${h.number}: ${carriedBy.length > 0 ? `carried by ${carriedBy.map((n) => `#${n}`).join(", ")}` : "no drift remains"}`);
+  }
+  return h.number;
+}
+
 /** Marks the promote stage's one stall comment on an issue. */
 const STALL_MARK = "<!-- foreman:promotion-stall -->";
 
@@ -115,26 +171,33 @@ const STALL_MARK = "<!-- foreman:promotion-stall -->";
  * waiting at `pr approved` (dev-verified, awaiting EM verification) gets one
  * comment saying so, once per stall: the EM's action is on the issue, not in
  * a channel. Issues that have left `pr approved` drop out of the dedupe list,
- * so a later stall comments again. With nobody to comment on, the log line is
- * the record.
+ * so a later stall comments again. With nobody to comment on, a handoff issue is filed.
  */
-async function noteStall(rt: ForemanRuntime, repoConfig: RepoConfig, files: number, logger: Logger, held: number[] = []): Promise<void> {
-  const { prApproved, readyForProd } = repoConfig.lifecycleLabels;
-  const open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
+async function noteStall(rt: ForemanRuntime, repoConfig: RepoConfig, files: number, ahead: number, logger: Logger, held: number[] = []): Promise<void> {
+  const { prApproved, prMerged, readyForProd } = repoConfig.lifecycleLabels;
+  // Live read: this decides whether to file a handoff, and the labels that name the work (`pr merged`) may have been
+  // written by another process moments ago, invisible to the cached snapshot (slashbin_kits#6, 2026-12-02).
+  codeHost().dropIssueSnapshot(repoConfig.githubRepo);
+  let open = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger);
+  // An open issue that is not the handoff, at `pr merged` (awaiting dev verification) or `pr approved`, names the work:
+  // no handoff is filed, and a stale one closes (2026-11-28).
+  const carriers = open
+    .filter((i) => !i.title.startsWith(DRIFT_HANDOFF_TITLE) && (codeHost().hasLabel(i, prMerged) || codeHost().hasLabel(i, prApproved)))
+    .map((i) => i.number);
+  if (carriers.length > 0) {
+    const closed = await closeDriftHandoff(rt, repoConfig, logger, carriers);
+    if (closed !== null) open = open.filter((i) => i.number !== closed);
+  }
   const waiting = open
-    .filter((i) => codeHost().hasLabel(i, prApproved) && !codeHost().hasLabel(i, repoConfig.github.blockedLabel))
+    // A shipped-dark issue's code is released; what waits is its enablement, which its own comment names (SLA-5216).
+    .filter((i) => codeHost().hasLabel(i, prApproved) && !codeHost().hasLabel(i, repoConfig.github.blockedLabel) && !codeHost().hasLabel(i, repoConfig.github.shippedDarkLabel))
     .map((i) => i.number);
   // An issue whose record cannot be read may already have been commented on: it is left alone this pass.
   const loaded = await rt.records.loadIssueRecords(repoConfig, open.map((i) => i.number));
   const noted = new Set(waiting.filter((n) => loaded.records.get(n)?.promotionStallNoted === true));
   const fresh = waiting.filter((n) => loaded.records.has(n) && !noted.has(n));
   // A held release names the work: `noteHeldRelease` already said whose it is.
-  if (waiting.length === 0 && held.length === 0) {
-    logger.warn(
-      `${repoConfig.baseBranch} carries ${files} changed file(s) not on ${repoConfig.productionBranch} and no issue carries ` +
-      `"${readyForProd}" or "${prApproved}": promotion is STALLED and no issue names the work. Nothing was commented.`,
-    );
-  }
+  if (waiting.length === 0 && held.length === 0 && carriers.length === 0) await fileDriftHandoff(repoConfig, open, files, ahead, logger);
   for (const n of fresh) {
     try {
       await codeHost().commentOnIssue(repoConfig, n, [
@@ -185,7 +248,7 @@ async function describeHeld(repoConfig: RepoConfig, n: number, fallbackPr: numbe
   }
   const pr = stop?.pr ?? fallbackPr;
   return `release of #${n} held: ${repoConfig.github.blockedLabel}${stop ? ` after ${stop.hold}` : ""}` +
-    `${pr ? ` on PR #${pr}` : ""} — waiting on a person`;
+    `${pr ? ` on PR #${pr}` : ""} — the owner who set the stop lifts \`${repoConfig.github.blockedLabel}\`; the release resumes when it is lifted, under its normal gates and sign-off`;
 }
 
 async function noteHeldRelease(rt: ForemanRuntime, repoConfig: RepoConfig, held: number[], files: number, logger: Logger): Promise<string> {
@@ -317,9 +380,10 @@ export async function tryPromotion(
           detail = `${repoConfig.baseBranch} carries ${files} changed file(s) not on ${repoConfig.productionBranch}; ` +
             `no issue carries "${repoConfig.lifecycleLabels.readyForProd}"`;
         }
-        await noteStall(rt, repoConfig, files, promoLogger, held);
+        await noteStall(rt, repoConfig, files, drift.developAheadOfMain, promoLogger, held);
         await emit(rt, { kind: "promotionStall", repo: repoConfig.githubRepo, detail }, null, promoLogger);
       } else if (drift) {
+        await closeDriftHandoff(rt, repoConfig, promoLogger);
         if (drift.developAheadFiles > 0) {
           promoLogger.debug(
             `${repoConfig.baseBranch} differs from ${repoConfig.productionBranch} only under .claude/ ` +
@@ -483,8 +547,8 @@ export async function tryPromotion(
       issues: toList.map((i) => i.number),
     });
     const nums = issues.map((i) => i.number);
-    const prNumber = Number(/\/pull\/(\d+)/.exec(prUrl)?.[1]);
-    if (Number.isFinite(prNumber)) await codeHost().noteCarried(repoConfig, carry, prNumber, authorizedNums, promoLogger);
+    const prNumber = prNumberFromUrl(prUrl);
+    if (prNumber !== undefined) await codeHost().noteCarried(repoConfig, carry, prNumber, authorizedNums, promoLogger);
     if (releaseActive) {
       // The release PR owns them now: `ready for prod release` → `release pending`.
       await queue(nums);

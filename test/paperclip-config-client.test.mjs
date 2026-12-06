@@ -11,10 +11,9 @@ import { tmpdir } from "node:os";
 import { loadConfig } from "../dist/config.js";
 import { configureBackoff, DEFAULT_BACKOFF } from "../dist/backoff.js";
 import { PaperclipClient, PaperclipClientError, createPaperclipClient } from "../dist/paperclip/client.js";
-import { slashbinProfile } from "../dist/profiles/slashbin.js";
 
-/** The credit header Slashbin's Paperclip fork reads (`paperclip.commentAuthorHeader`, from its profile). */
-const HEADER = slashbinProfile.paperclip.commentAuthorHeader;
+/** A credit header a Paperclip fork reads (`paperclip.commentAuthorHeader`, set in the deployment config). */
+const HEADER = "x-comment-author";
 
 const tmp = mkdtempSync(join(tmpdir(), "foreman-paperclip-test-"));
 test.after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -44,7 +43,7 @@ test("no paperclip block: mirror off, every default applied", () => {
   const { board, stageLabels, roles, ...rest } = paperclip;
   assert.deepEqual(roles, {}, "no roles: the Foreman holds every card");
   assert.ok(Object.values(board).every((s) => s.owner === "foreman"));
-  assert.deepEqual(Object.keys(stageLabels).sort(), ["awaitingRelease", "awaitingSignoff", "blocked", "changesRequested", "inReview", "merged", "needsRuling", "pendingVerification", "prodVerifyHeld", "qaReviewing", "releaseAuthorized", "releasing"]);
+  assert.deepEqual(Object.keys(stageLabels).sort(), ["awaitingRelease", "awaitingSignoff", "blocked", "changesRequested", "inReview", "merged", "needsRuling", "pendingVerification", "prodVerifyHeld", "qaReviewing", "releaseAuthorized", "releaseParked", "releasing"]);
   assert.deepEqual({ ...rest }, {
     liveLeaseMinutes: 15,
     publishConfig: true,
@@ -55,6 +54,7 @@ test("no paperclip block: mirror off, every default applied", () => {
     taskTitleFormat: "{repo}#{N}",
     projects: false,
     ownsCards: false,
+    personHoldLabels: {},
     agentStatus: true,
     comments: {
       enabled: true,

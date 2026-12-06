@@ -4,13 +4,14 @@
 // `unlinked-fix` with one comment. A fake `gh` plays GitHub; the build-first check runs against the real plugin.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, chmodSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../dist/config.js";
-import { relationsOf, bodyMentions, titleCorrects } from "../dist/github/corrections.js";
+import { relationsOf, correctorsOf, bodyMentions, titleCorrects } from "../dist/github/corrections.js";
 import { dropIssueSnapshot } from "../dist/github/cache.js";
+import { dropCanonicalRepo, canonicalRepo } from "../dist/github/repo-identity.js";
 import { githubCodeHost } from "../dist/plugins/github.js";
 import { setCodeHost } from "../dist/plugins/registry.js";
 import { correctionsToBuild, unlinkedFixes } from "../dist/phases/verify.js";
@@ -34,12 +35,16 @@ args="$*"
 echo "$args" >> "$d/calls"
 n=$(echo "$args" | sed -n 's|.*issues/\\([0-9][0-9]*\\).*|\\1|p')
 case "$args" in
+  "issue list"*"--search"*) if [ -f "$d/SEARCH_ONLY" ]; then case "$args" in *"--repo $(cat "$d/SEARCH_ONLY") "*) cat "$d/issues.json" ;; *) echo '[]' ;; esac; else cat "$d/issues.json"; fi; exit 0 ;;
   "issue list"*) cat "$d/issues.json"; exit 0 ;;
 esac
 ${fail ? 'echo "HTTP 422: Validation Failed" >&2; exit 1' : ""}
 case "$args" in
+  *"/dependencies/blocked_by"*) cat "$d/blockedby_$n.json" 2>/dev/null || echo '[]' ;;
+  *"/sub_issues"*) cat "$d/subs_$n.json" 2>/dev/null || echo '[]' ;;
   *"/dependencies/blocking"*) cat "$d/blocking_$n.json" 2>/dev/null || echo '[]' ;;
   *"/parent"*) if [ -f "$d/parent_$n.json" ]; then cat "$d/parent_$n.json"; else echo "gh: No parent issue found (HTTP 404)" >&2; exit 1; fi ;;
+  *"api repos/"*"--jq .full_name"*) if [ -f "$d/CANONFAIL" ]; then echo "HTTP 502" >&2; exit 1; elif [ -f "$d/CANON" ]; then cat "$d/CANON"; else echo "$args" | sed -n 's|^api repos/\\([^ ]*\\) .*|\\1|p'; fi ;;
   *"--jq"*) cat "$d/body_$n.txt" 2>/dev/null || true ;;
   *) echo '[]' ;;
 esac
@@ -53,6 +58,7 @@ async function withGh(dir, fn) {
   process.env.PATH = `${dir}:${saved.PATH}`;
   process.env.FOREMAN_GITHUB_TOKEN = "test";
   dropIssueSnapshot("o/r");
+  dropCanonicalRepo();
   try {
     return await fn({ ...loadConfig(), name: "r", githubRepo: "o/r", repoPath: dir, baseBranch: "develop" });
   } finally {
@@ -83,6 +89,71 @@ test("relationsOf: blocks (this repo only), parent, title, strongest first; a mi
     assert.deepEqual(r.get(13).corrects, [10]);
     assert.deepEqual(r.get(14), { corrects: [], mentions: [] });
     assert.deepEqual(r.get(16), { corrects: [], mentions: [10, 3, 4, 1000] });
+  });
+});
+
+test("correctorsOf: from the holder's side, blocked-by (this repo only), sub-issues and the legacy title; an unreadable link throws", async () => {
+  const dir = fakeGh(ISSUES, {
+    "blockedby_10.json": JSON.stringify([{ number: 11, state: "closed", labels: [] }, { number: 99, state: "open", labels: [], repository_url: "https://api.github.com/repos/x/other" }]),
+    "subs_10.json": JSON.stringify([{ number: 12 }]),
+  });
+  await withGh(dir, async (cfg) => {
+    assert.deepEqual(await correctorsOf(cfg, 10, quiet), [11, 12, 13], "closed blocker kept, other repo's dropped, #13 by its title");
+    assert.deepEqual(await correctorsOf(cfg, 14, quiet), []);
+    const calls = readFileSync(join(dir, "calls"), "utf8");
+    assert.match(calls, /issue list .*--state all/, "a closed corrective linked only by its title is found (#436 ends 'follow-up to #407')");
+  });
+  await withGh(fakeGh(ISSUES, {}, { fail: true }), async (cfg) => {
+    await assert.rejects(() => correctorsOf(cfg, 10, quiet), /422/);
+  });
+});
+
+test("a transferred repo: the canonical name (any case) counts as this repo, another repo's rows are still dropped", async () => {
+  const api = "https://api.github.com/repos/";
+  const dir = fakeGh(ISSUES, {
+    CANON: "New/r\n",
+    "blocking_11.json": JSON.stringify([{ number: 10, state: "open", labels: [], repository_url: `${api}New/r` }, { number: 99, state: "open", labels: [], repository_url: `${api}x/other` }]),
+    "parent_12.json": JSON.stringify({ number: 10, repository_url: `${api}NEW/r` }),
+    "blockedby_10.json": JSON.stringify([{ number: 11, state: "open", labels: [], repository_url: `${api}New/r` }, { number: 98, state: "open", labels: [], repository_url: `${api}x/other` }]),
+    "subs_10.json": JSON.stringify([{ number: 12, repository_url: `${api}new/R` }, { number: 97, repository_url: `${api}x/other` }]),
+  });
+  await withGh(dir, async (cfg) => {
+    const r = await relationsOf(cfg, [11, 12], quiet);
+    assert.deepEqual(r.get(11).corrects, [10]);
+    assert.deepEqual(r.get(12).corrects, [10]);
+    assert.deepEqual(await correctorsOf(cfg, 10, quiet), [11, 12, 13]);
+  });
+});
+
+test("a transferred repo: a check-defect's checkId link survives the rename (found under the canonical name, other repos' rows dropped)", async () => {
+  const api = "https://api.github.com/repos/";
+  const dir = fakeGh(ISSUES, {
+    CANON: "New/r\n",
+    "blockedby_10.json": JSON.stringify([{ number: 98, state: "open", labels: [], repository_url: `${api}x/other` }, { number: 14, state: "closed", labels: [], repository_url: `${api}NEW/r` }]),
+    "body_98.txt": "checkId: New/r:codex-unavailable",
+    "body_14.txt": "defect\ncheckId: New/r:codex-unavailable\n",
+  });
+  await withGh(dir, async (cfg) => {
+    assert.deepEqual(await githubCodeHost().checkDefectOf(cfg, [10], "New/r:codex-unavailable"), { repo: "New/r", issue: 14, closed: true });
+    assert.equal(await githubCodeHost().checkDefectOf(cfg, [10], "o/r:codex-unavailable"), null, "the pre-rename id is not this defect");
+    assert.equal(await githubCodeHost().canonicalRepoOf(cfg), "New/r");
+  });
+});
+
+test("correctorsOf: the title search runs under the canonical name; the pre-transfer name answers empty", async () => {
+  const dir = fakeGh(ISSUES, { CANON: "New/r\n", SEARCH_ONLY: "New/r" });
+  await withGh(dir, async (cfg) => {
+    assert.deepEqual(await correctorsOf(cfg, 10, quiet), [13], "the closed, title-matched corrective is found");
+    assert.match(readFileSync(join(dir, "calls"), "utf8"), /issue list --repo New\/r /);
+  });
+});
+
+test("a failed canonical lookup throws, and the failure is not cached", async () => {
+  const dir = fakeGh(ISSUES, { CANONFAIL: "1", "blocking_11.json": JSON.stringify([{ number: 10, state: "open", labels: [], repository_url: "https://api.github.com/repos/z/q" }]) });
+  await withGh(dir, async (cfg) => {
+    await assert.rejects(() => relationsOf(cfg, [11], quiet), /502/);
+    unlinkSync(join(dir, "CANONFAIL"));
+    assert.equal(await canonicalRepo("o/r", dir), "o/r", "a later call asks again");
   });
 });
 
@@ -238,4 +309,121 @@ test("ratchet: a core file that reintroduces a title parse fails; plugin code an
     "plugins/github.ts": "title.matchAll(/follow-up to #(\\d+)/gi)",
     "phases/verify.ts": "// the title says follow-up to #N\n/* follow-up to #N */\nconst slug = title.toLowerCase();",
   }), []);
+});
+
+// ---------------------------------------------------------------------------
+// A release hold (slashbin-ai-foreman#448): the open release PR waits on an unsigned issue, and that issue's
+// corrective builds ahead of the severity queue, by the same relation as a verification hold.
+
+import { releaseHeldFixes } from "../dist/phases/implement.js";
+
+/** harness() with the open release PR stubbed: it lists the given issues (null: no release PR is open). */
+function releaseHarness(listed) {
+  const h = harness();
+  const base = githubCodeHost();
+  setCodeHost({
+    ...base,
+    commentOnIssue: async (_cfg, n, body) => { h.comments.push([n, body]); },
+    findOpenPromotionPR: async () => (listed === null ? null : { number: 90, url: "u", body: listed.map((n) => `- #${n}: t`).join("\n"), headSha: "s" }),
+  });
+  return h;
+}
+
+// #10 is the unsigned issue the release lists; #14 is a queued higher-severity card; #11 is #10's linked corrective.
+const BLOCKED_BY_11 = { "blocking_11.json": JSON.stringify([{ number: 10, state: "open", labels: [] }]) };
+
+test("a release holds #10 unsigned and #11 corrects it (blocked-by): #11 builds first, ahead of the queued #14", async () => {
+  const h = releaseHarness([10, 12]);
+  try {
+    await withGh(fakeGh(UNTITLED, BLOCKED_BY_11), async (cfg) => {
+      assert.deepEqual(await releaseHeldFixes(h.rt, cfg, QUEUE, h.logger), [11]);
+    });
+    assert.equal(h.comments.length, 0);
+  } finally {
+    setCodeHost(null);
+  }
+});
+
+test("a release holds #10 unsigned and #11 is not linked to it: nothing jumps, the queue builds in order, and nothing is raised", async () => {
+  const h = releaseHarness([10]);
+  try {
+    await withGh(fakeGh(UNTITLED, { "body_11.txt": "fixes #10" }), async (cfg) => {
+      assert.deepEqual(await releaseHeldFixes(h.rt, cfg, QUEUE, h.logger), []);
+    });
+    assert.equal(h.comments.length, 0);
+    assert.equal(h.docs.size, 0);
+  } finally {
+    setCodeHost(null);
+  }
+});
+
+test("no release hold, the severity order is unchanged: no open release PR, or one whose unlinked issue is not what the fix corrects", async () => {
+  for (const listed of [null, [14, 15]]) {
+    const h = releaseHarness(listed);
+    try {
+      await withGh(fakeGh(UNTITLED, BLOCKED_BY_11), async (cfg) => {
+        assert.deepEqual(await releaseHeldFixes(h.rt, cfg, QUEUE, h.logger), [], `release lists ${JSON.stringify(listed)}`);
+      });
+    } finally {
+      setCodeHost(null);
+    }
+  }
+});
+
+test("an unreadable relation or release leaves the queue in order, never a guess", async () => {
+  const h = releaseHarness([10]);
+  try {
+    await withGh(fakeGh(UNTITLED, BLOCKED_BY_11, { fail: true }), async (cfg) => {
+      assert.deepEqual(await releaseHeldFixes(h.rt, cfg, QUEUE, h.logger), []);
+    });
+  } finally {
+    setCodeHost(null);
+  }
+});
+
+test("the build picker asks the release hold with the verification hold's fixes, and never while a feature PR is open", async () => {
+  const { orchestratorSource } = await import("./source-text.mjs");
+  const src = orchestratorSource();
+  assert.match(src, /const releaseFixes = featurePr \? \[\] : await releaseHeldFixes\(rt, repoConfig, everyCandidate, repoLogger\)/);
+  assert.match(src, /\[\.\.\.new Set\(\[\.\.\.verifyFixes, \.\.\.releaseFixes\]\)\]/);
+});
+
+test("the release hold reads each candidate's relations once, however many issues the release holds unsigned", async () => {
+  const h = releaseHarness([10, 11, 12, 13, 14, 15]);
+  try {
+    const dir = fakeGh(UNTITLED, {});
+    await withGh(dir, async (cfg) => {
+      await releaseHeldFixes(h.rt, cfg, QUEUE, h.logger);
+    });
+    const reads = readFileSync(join(dir, "calls"), "utf8").split("\n").filter((l) => /\/dependencies\/blocking|\/parent/.test(l));
+    assert.equal(reads.length, QUEUE.length * 2, "one blocking read and one parent read per candidate, not per holder");
+  } finally {
+    setCodeHost(null);
+  }
+});
+
+test("the release hold's selection is linear: H=C=16 with no corrective edges costs one lookup per candidate, not per holder and candidate", async () => {
+  const holders = Array.from({ length: 16 }, (_, i) => 100 + i);
+  const cands = Array.from({ length: 16 }, (_, i) => 200 + i);
+  let lookups = 0;
+  let edgeVisits = 0;
+  const relations = new Map(cands.map((n) => [n, { mentions: [], get corrects() { edgeVisits++; return []; } }]));
+  const counting = { get: (n) => { lookups++; return relations.get(n); } };
+  const h = harness();
+  setCodeHost({
+    ...githubCodeHost(),
+    findOpenPromotionPR: async () => ({ number: 90, url: "u", body: holders.map((n) => `- #${n}: t`).join("\n"), headSha: "s" }),
+    getOpenIssues: async () => holders.map((number) => ({ number, title: "t", labels: [] })),
+    unsignedIssues: async () => holders,
+    relationsOf: async () => counting,
+  });
+  try {
+    await withGh(fakeGh(UNTITLED, {}), async (cfg) => {
+      assert.deepEqual(await releaseHeldFixes(h.rt, cfg, cands, h.logger), []);
+    });
+    assert.equal(lookups, cands.length, "one relation lookup per candidate");
+    assert.equal(edgeVisits, cands.length, "each candidate's edges visited once");
+  } finally {
+    setCodeHost(null);
+  }
 });

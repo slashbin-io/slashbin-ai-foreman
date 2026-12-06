@@ -9,6 +9,7 @@
 //
 // Shared with the EM's escalation unblock conditions (EM#649): one parser.
 
+import { memoRead } from "../read-memo.js";
 import type { RepoConfig } from "../config.js";
 import { formatGhError } from "./cache.js";
 import { commentOnIssue } from "./ci-gate.js";
@@ -135,15 +136,24 @@ async function holds(p: Predicate, read: GhRead): Promise<boolean> {
  * invalid line. Empty when the issue is ready.
  */
 export async function unmetReadiness(readiness: Readiness, read: GhRead): Promise<string[]> {
+  return (await readinessCheck(readiness, read)).unmet;
+}
+
+/**
+ * `unmetReadiness`, plus whether the hold is only a failed read: `unreadable` is true when every unmet entry is a
+ * predicate GitHub could not answer. A judged one (false, or an invalid line) makes it a real hold.
+ */
+export async function readinessCheck(readiness: Readiness, read: GhRead): Promise<{ unmet: string[]; unreadable: boolean }> {
   const unmet = [...readiness.invalid];
+  let judged = unmet.length;
   for (const p of readiness.predicates) {
     try {
-      if (!await holds(p, read)) unmet.push(describePredicate(p));
+      if (!await holds(p, read)) { unmet.push(describePredicate(p)); judged++; }
     } catch (err) {
       unmet.push(`${describePredicate(p)} (unreadable: ${err instanceof Error ? err.message.split("\n")[0] : String(err)})`);
     }
   }
-  return unmet;
+  return { unmet, unreadable: unmet.length > 0 && judged === 0 };
 }
 
 /** The hidden marker a hold comment carries, naming the reason it announced. */
@@ -270,7 +280,7 @@ export async function announceHold(config: RepoConfig, num: number, kind: HoldKi
 /** The state of issue `num` in `repo`, live: "open", "closed", or null when it cannot be read. */
 export async function readIssueState(config: RepoConfig, repo: string, num: number): Promise<"open" | "closed" | null> {
   try {
-    const s = (await ghAsync(["api", `repos/${repo}/issues/${num}`, "--jq", ".state"], config.repoPath)).trim();
+    const s = (await memoRead(`issuestate:${repo}#${num}`, () => ghAsync(["api", `repos/${repo}/issues/${num}`, "--jq", ".state"], config.repoPath))).trim();
     return s === "open" || s === "closed" ? s : null;
   } catch {
     return null;
@@ -279,5 +289,5 @@ export async function readIssueState(config: RepoConfig, repo: string, num: numb
 
 /** The issue body, live. Throws on a gh failure. */
 export async function readIssueBody(config: RepoConfig, num: number): Promise<string> {
-  return await ghAsync(["api", `repos/${config.githubRepo}/issues/${num}`, "--jq", ".body // \"\""], config.repoPath);
+  return await memoRead(`issuebody:${config.githubRepo}#${num}`, () => ghAsync(["api", `repos/${config.githubRepo}/issues/${num}`, "--jq", ".body // \"\""], config.repoPath));
 }

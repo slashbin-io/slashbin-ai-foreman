@@ -1,7 +1,9 @@
 // Branch state: the post-implement self-check, remote heads, and branch-drift sync PRs.
 
 import type { Logger } from "../logger.js";
-import { findOpenPrs, formatGhError } from "./cache.js";
+import { dropSweepSnapshot, sweepPrsFromSnapshot } from "./sweep-snapshot.js";
+import { findOpenPrs, formatGhError, knownNoOpenPrs, openPrsVersion, reads } from "./cache.js";
+import { isForemanOwnedHead, syncBranchName, type OwnershipConfig } from "../foreman-branch.js";
 import { ghAsync, ghAsTechLeadAsync, ghHttpStatus, isBackoffRefusal } from "./gh.js";
 import { DEFAULT_GITHUB_CONVENTIONS, fillTitle, signed, type GithubConventions } from "./conventions.js";
 import { OpenPromotionPR } from "./promotion.js";
@@ -101,6 +103,19 @@ export function productionDriftFiles(drift: BranchDrift): number {
   return paths.filter((p) => !isNonProductionPath(p)).length;
 }
 
+let driftGate: ((repo: string, branches: readonly string[]) => Promise<boolean>) | null = null;
+const lastDrift = new Map<string, BranchDrift>();
+
+/**
+ * Install the branch-move gate (daemon wiring). A drift result is a function of the two branch heads
+ * alone, so while neither moved the last one is still the answer: ~12 pushes/hr to a production or base
+ * branch fleet-wide against ~450 webhook events/hr. Null clears it: every check reads.
+ */
+export function configureDriftGate(due: ((repo: string, branches: readonly string[]) => Promise<boolean>) | null): void {
+  driftGate = due;
+  lastDrift.clear();
+}
+
 /**
  * Check if develop has drifted behind main due to accumulated merge commits.
  * Returns the drift counts, or null if the check fails.
@@ -112,6 +127,9 @@ export async function checkBranchDrift(
   cwd: string,
   logger: Logger,
 ): Promise<BranchDrift | null> {
+  const key = `${repo}\u0000${productionBranch}...${baseBranch}`;
+  const last = lastDrift.get(key);
+  if (driftGate && last && !(await driftGate(repo, [productionBranch, baseBranch]).catch(() => true))) return last;
   try {
     const json = await ghAsync([
       "api", `repos/${repo}/compare/${productionBranch}...${baseBranch}`,
@@ -119,7 +137,7 @@ export async function checkBranchDrift(
     ], cwd);
 
     const result = JSON.parse(json);
-    return {
+    const drift: BranchDrift = {
       developAheadOfMain: result.ahead,
       developBehindMain: result.behind,
       // Changed files between main and develop. `ahead > 0 && files === 0` is the
@@ -130,7 +148,11 @@ export async function checkBranchDrift(
       developAheadFiles: result.files ?? 0,
       ...(Array.isArray(result.paths) ? { developAheadPaths: result.paths.filter((p: unknown): p is string => typeof p === "string") } : {}),
     };
+    if (driftGate) lastDrift.set(key, drift);
+    return drift;
   } catch (err) {
+    // The gate counted the move as seen: drop the stale answer so the next pass reads again.
+    lastDrift.delete(key);
     if (isBackoffRefusal(err)) {
       logger.debug("Failed to check branch drift — GitHub back-off active");
       return null;
@@ -153,8 +175,34 @@ export async function findOpenSyncPR(
   cwd: string,
   logger?: Logger,
 ): Promise<OpenPromotionPR | null> {
-  const prs: OpenPromotionPR[] = await findOpenPrs(repo, cwd, { base: baseBranch, head: productionBranch, limit: 1 });
-  return prs.length > 0 ? prs[0] : null;
+  // The sync branch first; a PR opened by an older Foreman with the production branch itself as head is still found.
+  for (const head of [syncBranchName(productionBranch, baseBranch), productionBranch]) {
+    const prs: OpenPromotionPR[] = await findOpenPrs(repo, cwd, { base: baseBranch, head, limit: 1 });
+    if (prs.length > 0) return prs[0];
+  }
+  return null;
+}
+
+/**
+ * The branch a sync PR comes from. It is cut from the base and has the production branch merged in, so it
+ * CONTAINS the base: a sync PR whose head was the production branch itself is BEHIND the moment the base
+ * has any commit production lacks, which `strict` branch protection refuses for good, and updating it would
+ * merge the base into production. This branch can be updated safely; production is never written.
+ */
+export { syncBranchName };
+
+/** Cut the sync branch from the base's tip (moving a leftover one there) and merge production into it. */
+async function prepareSyncBranch(repo: string, productionBranch: string, baseBranch: string, cwd: string): Promise<string> {
+  const branch = syncBranchName(productionBranch, baseBranch);
+  const sha = (await ghAsync(["api", `repos/${repo}/git/ref/heads/${baseBranch}`, "--jq", ".object.sha"], cwd)).trim();
+  try {
+    await ghAsync(["api", "-X", "POST", `repos/${repo}/git/refs`, "-f", `ref=refs/heads/${branch}`, "-f", `sha=${sha}`], cwd);
+  } catch {
+    // A branch left by an earlier merged sync PR: move it to the base's tip.
+    await ghAsync(["api", "-X", "PATCH", `repos/${repo}/git/refs/heads/${branch}`, "-f", `sha=${sha}`, "-F", "force=true"], cwd);
+  }
+  await ghAsync(["api", "-X", "POST", `repos/${repo}/merges`, "-f", `base=${branch}`, "-f", `head=${productionBranch}`, "-f", `commit_message=Sync ${baseBranch} with ${productionBranch}`], cwd);
+  return branch;
 }
 
 /**
@@ -176,11 +224,12 @@ export async function createSyncPR(
   conventions: GithubConventions = DEFAULT_GITHUB_CONVENTIONS,
 ): Promise<string | null> {
   try {
+    const head = await prepareSyncBranch(repo, productionBranch, baseBranch, cwd);
     const result = await ghAsync([
       "pr", "create",
       "--repo", repo,
       "--base", baseBranch,
-      "--head", productionBranch,
+      "--head", head,
       "--title", fillTitle(conventions.syncTitle, { base: baseBranch, production: productionBranch }),
       "--body", signed(`## Branch Sync\n\nSync \`${baseBranch}\` with \`${productionBranch}\` to backfill ${behindBy} merge commit(s) from prior promotions. No code changes — only merge commit history alignment.`, conventions),
     ], cwd);
@@ -280,11 +329,165 @@ export async function tryMergeSyncPR(
       "--repo", repo,
       "--merge",
     ], cwd);
+    clearMergeRefusal(repo, prNumber);
     return true;
   } catch (err) {
-    // Still blocked (checks pending, conflict, protection). Report at debug so a
-    // normal cycle isn't noisy — the caller reports the durable state.
-    logger?.debug(`Sync PR #${prNumber} not mergeable yet: ${err instanceof Error ? err.message : String(err)}`);
+    // Still blocked (checks pending, conflict, protection). Per cycle that is a debug fact; the
+    // durable state (the same refusal cycle after cycle) is reported by `noteMergeRefusal`.
+    const message = err instanceof Error ? err.message : String(err);
+    logger?.debug(`Sync PR #${prNumber} not mergeable yet: ${message}`);
+    const { state, head } = await readMergeState(repo, prNumber, cwd);
+    // Only a sync branch is updated. An older sync PR whose head is the production branch itself is left
+    // alone: updating it would merge the base into production. It is named in the stall warning instead.
+    if (state === "BEHIND" && head && head !== productionBranch) await updateBehindBranch(repo, prNumber, cwd, logger);
+    else if (state === "BEHIND" && head === productionBranch) await retireProductionHeadedSyncPR(repo, prNumber, cwd, logger);
+    noteMergeRefusal(repo, prNumber, state ?? "UNKNOWN", message, logger);
     return false;
   }
+}
+
+/** The PR's `mergeStateStatus` (BEHIND, DIRTY, BLOCKED, UNSTABLE, ...) and head branch; null when unreadable. */
+async function readMergeState(repo: string, prNumber: number, cwd: string): Promise<{ state: string | null; head: string | null }> {
+  try {
+    const out = await ghAsTechLeadAsync(["pr", "view", String(prNumber), "--repo", repo, "--json", "mergeStateStatus,headRefName", "--jq", '.mergeStateStatus + " " + .headRefName'], cwd);
+    const [state, head] = out.trim().split(" ");
+    return { state: state || null, head: head || null };
+  } catch {
+    return { state: null, head: null };
+  }
+}
+
+/**
+ * A sync PR an older Foreman opened with the production branch as its head can never be made current
+ * (updating it would write the base into production). Close it: the next cycle finds no open sync PR and
+ * opens a dedicated one, which can. Nothing is lost: it carried no code, only history alignment.
+ */
+async function retireProductionHeadedSyncPR(repo: string, prNumber: number, cwd: string, logger?: Logger): Promise<void> {
+  try {
+    await ghAsync(["pr", "close", String(prNumber), "--repo", repo, "--comment", "Closed by the Foreman: this sync PR is headed by the production branch and is behind its base, which cannot be updated safely. A sync PR from a dedicated sync branch replaces it on the next cycle."], cwd);
+    logger?.warn(`Sync PR #${prNumber} is production-headed and BEHIND its base — closed; a dedicated sync PR replaces it next cycle`);
+  } catch (err) {
+    logger?.warn(`Sync PR #${prNumber} is production-headed and BEHIND its base and could not be closed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Update a BEHIND sync branch (never the production branch); the next cycle's retry merges it. */
+async function updateBehindBranch(repo: string, prNumber: number, cwd: string, logger?: Logger): Promise<void> {
+  try {
+    await ghAsTechLeadAsync(["api", "-X", "PUT", `repos/${repo}/pulls/${prNumber}/update-branch`], cwd);
+    logger?.info(`Sync PR #${prNumber} was behind its base — branch updated, merge retried next cycle`);
+  } catch (err) {
+    logger?.warn(`Sync PR #${prNumber} is behind its base and the branch update failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Longest a sweep result is replayed with no signal that anything moved. */
+export const SWEEP_REUSE_MS = 5 * 60_000;
+let sweepGate: ((repo: string, branches: readonly string[]) => Promise<boolean>) | null = null;
+/** Install the base-branch-move gate for the sweep (daemon wiring). Null: the sweep always reads live. */
+export function configureSweepGate(due: ((repo: string, branches: readonly string[]) => Promise<boolean>) | null): void {
+  sweepGate = due;
+  reads.sweeps.clear();
+  dropSweepSnapshot();
+}
+
+/**
+ * One read of every open PR's `mergeStateStatus` against the base, each cycle, whatever the review phase
+ * did or did not admit (a PR with a current approval, or one whose review attempts are spent, is never offered
+ * to a review, yet still has to merge). A feature PR that is BEHIND is updated, because with `strict`
+ * protection waiting never clears it; the updated head's checks run and the next review/merge follows.
+ * Any other structural state (DIRTY, BLOCKED, ...) leaves the branch alone and counts toward the stall
+ * warning. Sync PRs are out of scope: `tryMergeSyncPR` owns them. Returns the PRs it updated.
+ *
+ * Only Foreman-owned heads (`isForemanOwnedHead`: the configured prefix, or the exact legacy featureBranch) are
+ * swept. A person's PR is never branch-updated (that is a write to their branch) and gets no refusal bookkeeping:
+ * the stall warning is a call to act on the Foreman's own PR, and nothing the Foreman does can move a person's.
+ */
+export async function sweepOpenPrStates(repo: string, baseBranch: string, productionBranch: string, cwd: string, logger: Logger | undefined, ownership: OwnershipConfig): Promise<number[]> {
+  // The fleet state already reads every repo's open PRs in bulk: a repo it says has none has nothing to sweep, and
+  // asking GitHub for an empty list was 2,087 GraphQL calls an hour (2026-11-28). A repo with PRs still reads live.
+  if (await knownNoOpenPrs(repo).catch(() => false)) {
+    for (const key of [...refusals.keys()]) if (key.startsWith(`${repo}#`)) refusals.delete(key);
+    return [];
+  }
+  // 2026-11-28: ~1,560 GraphQL calls an hour, one `pr list` per repo with an open PR every pass. The answer is a
+  // function of the PR set (head commit, last update), the base branch's head, and checks; it is replayed while the
+  // fleet state's PR versions are unchanged and the base did not move (the same gate the drift read uses), for at
+  // most SWEEP_REUSE_MS, and never once a write was made to the repo (`invalidateSnapshotIfMutating`). A replay
+  // still counts each PR's refusal cycle, so the stall warning keeps its cadence. A result holding a BEHIND PR the
+  // sweep would update is never replayed: its update must be retried live.
+  const cacheKey = `${repo}\u0000${baseBranch}`;
+  const version = await openPrsVersion(repo).catch(() => null);
+  const last = reads.sweeps.get(cacheKey);
+  let prs: { number: number; headRefName: string; isDraft: boolean; mergeStateStatus: string }[] | undefined;
+  if (last && version !== null) {
+    const baseMoved = sweepGate ? await sweepGate(repo, [baseBranch]).catch(() => true) : true;
+    if (!baseMoved && last.key === version && Date.now() - last.at < SWEEP_REUSE_MS) prs = last.prs;
+  }
+  const replayed = prs !== undefined;
+  if (prs === undefined) {
+    // One fleet-wide GraphQL read serves every repo's pass (sweep-snapshot.ts); null = it cannot vouch: read live.
+    prs = (await sweepPrsFromSnapshot(repo, baseBranch, cwd).catch(() => null)) ?? undefined;
+    if (prs === undefined) {
+      const out = await ghAsync(["pr", "list", "--repo", repo, "--state", "open", "--base", baseBranch, "--json", "number,headRefName,isDraft,mergeStateStatus", "--limit", "100"], cwd);
+      prs = JSON.parse(out || "[]");
+    }
+  }
+  const syncHeads = new Set([syncBranchName(productionBranch, baseBranch), productionBranch]);
+  const updated: number[] = [];
+  const seen = new Set<string>();
+  const open = prs ?? [];
+  // The PRs this sweep may act on: Foreman-owned feature heads. A sync or production head is `tryMergeSyncPR`'s.
+  const swept = open.filter((pr) => isForemanOwnedHead(ownership, pr.headRefName) && !syncHeads.has(pr.headRefName));
+  for (const pr of swept) {
+    seen.add(`${repo}#${pr.number}`);
+    if (pr.isDraft) continue;
+    const state = pr.mergeStateStatus;
+    if (state === "BEHIND") {
+      try {
+        await ghAsync(["api", "-X", "PUT", `repos/${repo}/pulls/${pr.number}/update-branch`], cwd);
+        logger?.info(`PR #${pr.number} was behind ${baseBranch} — branch updated; its checks and the next review follow`);
+        updated.push(pr.number);
+      } catch (err) {
+        logger?.warn(`PR #${pr.number} is behind ${baseBranch} and the branch update failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      noteMergeRefusal(repo, pr.number, "BEHIND", `behind ${baseBranch}`, logger);
+    } else if (state === "CLEAN" || state === "HAS_HOOKS" || state === "UNKNOWN" || !state) {
+      clearMergeRefusal(repo, pr.number);
+    } else {
+      noteMergeRefusal(repo, pr.number, state, `merge state ${state}`, logger);
+    }
+  }
+  // A PR no longer open (merged or closed), or no longer swept, forgets its history.
+  for (const key of [...refusals.keys()]) if (key.startsWith(`${repo}#`) && !seen.has(key)) refusals.delete(key);
+  // The update-branch writes above cleared this repo's sweeps; a result is stored only when it wrote nothing and nothing is BEHIND.
+  if (!replayed && version !== null && updated.length === 0 && !swept.some((p) => !p.isDraft && p.mergeStateStatus === "BEHIND")) {
+    reads.sweeps.set(cacheKey, { key: version, at: Date.now(), prs: open });
+  }
+  return updated;
+}
+
+/** Consecutive cycles a PR has been refused for the same state before the stall is a warning. */
+export const MERGE_STALL_WARN_CYCLES = 5;
+const refusals = new Map<string, { state: string; cycles: number; since: number }>();
+
+/**
+ * "Not mergeable yet" is a fact about this cycle; a PR refused for the same state across
+ * MERGE_STALL_WARN_CYCLES cycles has not moved. Warn then, and every that-many cycles after,
+ * with the state and how long it has been stuck, at the default log level.
+ */
+export function noteMergeRefusal(repo: string, prNumber: number, state: string, message: string, logger?: Logger, now = Date.now()): void {
+  const key = `${repo}#${prNumber}`;
+  const prev = refusals.get(key);
+  const cur = prev && prev.state === state ? { ...prev, cycles: prev.cycles + 1 } : { state, cycles: 1, since: now };
+  refusals.set(key, cur);
+  if (cur.cycles % MERGE_STALL_WARN_CYCLES === 0) {
+    const minutes = Math.round((now - cur.since) / 60_000);
+    logger?.warn(`PR ${key} refused for ${cur.cycles} consecutive cycles (${minutes} min), merge state ${state}: ${message.split("\n")[0]}`);
+  }
+}
+
+/** Forget a PR's refusal history (it merged). */
+export function clearMergeRefusal(repo: string, prNumber: number): void {
+  refusals.delete(`${repo}#${prNumber}`);
 }

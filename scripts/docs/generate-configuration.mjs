@@ -172,8 +172,8 @@ out(
   "",
   "- **Where it lives.** `.ai-agent.json` (or `ai-agent.config.json`) in the daemon's working directory,",
   "  or the file named by `--config <path>`. Start from `.ai-agent.example.json`.",
-  "- **Precedence.** An environment variable beats the file; the file beats the selected `profile`; the profile",
-  "  beats the neutral default ([profiles](config-guide.md#profiles)). Every key is optional except",
+  "- **Precedence.** An environment variable beats the file; the file beats the neutral default.",
+  "  Every key is optional except",
   "  `repos[].name` and `repos[].repoPath`.",
   "- **Validation.** The whole file is checked when it loads. A wrong type or out-of-range value stops",
   "  the daemon at start with the key named, never mid-run.",
@@ -253,7 +253,7 @@ out(
     const limit = limitOf(v);
     return `| ${code(g)} | ${sequence(v) || "none"} | ${limit ? `${code(limit)} ${v[limit]}` : "none"} |`;
   }),
-  ...groups.filter(([, v]) => !isWindow(v)).map(([g, v]) => `| ${code(g)} | ${typeof v === "number" && /Ms$/.test(g) ? formatWait(v) : "—"} | ${/Ms$/.test(g) ? "—" : code(v)} |`),
+  ...groups.filter(([, v]) => !isWindow(v)).map(([g, v]) => `| ${code(g)} | ${typeof v === "number" && /Ms$/.test(g) ? (v > 0 ? formatWait(v) : "off") : "—"} | ${/Ms$/.test(g) ? "—" : code(v)} |`),
   "",
   "Override any part; the rest keep their defaults:",
   "",

@@ -11,7 +11,6 @@ import { githubConventionsSchema, freezeGithubConventions, type GithubConvention
 import { backoffConfigSchema, mergeBackoff, type BackoffConfig } from "./backoff.js";
 import { runnerConfigSchema, type RunnerConfig } from "./refusal.js";
 import { skillSyncConfigSchema, mergeSkillSync, resolveSkillSync, type SkillSyncConfig } from "./skill-sync.js";
-import { applyProfile, profileNamed } from "./profiles/index.js";
 
 // --- Schemas ---
 
@@ -98,6 +97,9 @@ const repoEntrySchema = z.object({
   // The skills this repo's copy follows when skillSync is on, in place of
   // skillSync.skills. [] opts the repo out of skill sync.
   skillSyncSkills: z.array(z.string()).optional(),
+  // Golden skills a human-lane delivery removes from this repo (the Foreman-only skills, once no
+  // Foreman builder serves it). A skill this repo also selects is never removed.
+  skillSyncRemove: z.array(z.string()).optional(),
   // A human-lane repo (registry lane `human`): the Foreman does not implement, review, revise,
   // release or label anything there. It only delivers the golden skills, per `approved-for-human`
   // issue, as a `feature/<N>-<slug>` branch the person's direct-mode session resumes. Needs skillSync.
@@ -135,8 +137,9 @@ export const configSchema = z.object({
   skillOverlayPath: z.string().optional(),
   // The same, for the revise prompt.
   revisionSkillOverlayPath: z.string().optional(),
-  // A full custom prompt template in place of the built-in one (docs/skills.md "Prompt
-  // template variables"). The Foreman adds nothing to it.
+  // A full custom implement prompt in place of the built-in one, sent as written with no
+  // placeholder substitution (docs/skills.md "Prompt template variables"). The overlay, review
+  // bar and branch protocols are still appended.
   prompt: z.string().optional(),
 
   // --- Multi-repo ---
@@ -147,13 +150,38 @@ export const configSchema = z.object({
 
   // --- Global settings ---
 
-  // A named set of defaults for one operator's fleet (src/profiles/): each key it
-  // sets replaces the neutral default below, and a key this file sets still wins.
-  // `slashbin` is Slashbin's fleet. Unset = the neutral defaults. An unknown name
-  // stops startup, naming the valid ones.
-  profile: z.string().min(1).optional(),
+  // Removed: a deployment's own values (logins, repo names, MCP tool lists) go in
+  // this file, which stays out of git. Set, it stops startup (see loadConfig).
+  profile: z.unknown().optional(),
   // How often a poll cycle starts.
   pollIntervalMs: z.coerce.number().int().positive().default(300_000),
+  // A poll interval of its own for named lanes, in milliseconds, keyed by lane name
+  // (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`,
+  // `unstick`, `skill-deliver`, or a custom stage's id). A lane not listed polls on
+  // `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work
+  // changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle;
+  // the lanes that start sessions keep the short interval. Additive + OSS-safe.
+  laneIntervalsMs: z.record(z.string().min(1), z.coerce.number().int().positive()).default({}),
+  // Modules that register Foreman plugins at startup (docs/plugins.md): each entry is a
+  // path (absolute, `~/`, or relative to the config file) or a package name, dynamically
+  // imported once at startup; its default export is a plugin, a list of them, or a
+  // function returning either. A module that fails to load is logged and skipped, so the
+  // Foreman runs without it. Changing the list takes a restart. Additive + OSS-safe:
+  // empty by default.
+  plugins: z.array(z.string().min(1)).default([]),
+  // How a plugin's change signal (a plugin filling the `changeSignal` role,
+  // docs/plugins.md) is used. With no such plugin none of this does anything and the
+  // Foreman polls as it always did. Additive + OSS-safe.
+  changeSignal: z.object({
+    // A repo the signal calls quiet is checked anyway at least this often, so a missed
+    // webhook delays work by at most this long.
+    forceCheckMs: z.coerce.number().int().positive().default(300_000),
+    // Lanes that skip a pass for a quiet repo until its forced check. Only lanes whose
+    // work is a function of GitHub's state belong here: `branch-sync` and `dependabot`
+    // by default. A lane that acts on the clock (verify and release back-offs, unstick)
+    // or on local files (skill-deliver) should not be listed.
+    lanes: z.array(z.string().min(1)).default(["branch-sync", "dependabot"]),
+  }).prefault({}),
   // RETIRED, ignored. It capped how many repos ran their serial pass at once;
   // concurrency is now one loop per (repo, lane) — see src/lanes.ts — so there is
   // no whole-repo pass left to cap. A config that still sets it loads, with a
@@ -178,6 +206,22 @@ export const configSchema = z.object({
     (v) => (typeof v === "string" ? !/^(0|false|no|off)$/i.test(v.trim()) : v),
     z.boolean(),
   ).default(true),
+  // On by default since 2026-11-28 (EM#3300; production ran fenced from 2026-11-26). Start every builder session
+  // (implement, revise, custom stage) inside a bubblewrap fence
+  // (src/session/confine.ts). A fenced session sees its checkout, a scratch home of its own and the Claude
+  // sign-in (read-only), never the host home's SSH keys, Doppler login or other sessions' transcripts. Git in
+  // it pushes over HTTPS with the session's GitHub token: GitHub SSH remotes are rewritten, and the host's
+  // user.name and user.email are copied in. On, the daemon also sweeps leftover scratch homes
+  // (<state>/session-homes) at start, refuses to start (exit 78) when bubblewrap cannot start a sandbox on the
+  // host or github.com does not resolve inside it, and refuses a sessionEnv naming HOME, CLAUDE_CONFIG_DIR or SSH_AUTH_SOCK. The host's Playwright browsers
+  // (~/.cache/ms-playwright) are carried in read-only, so e2e and Lighthouse runs find them. A repo MCP server whose
+  // files live outside its checkout cannot start in the fence. Not per repo: an unfenced repo keeps the
+  // exposure. The bwrap binary comes from AI_AGENT_CONFINE_BWRAP (default `bwrap`).
+  // Env strings: "true"/"1"/"yes"/"on" or "false"/"0"/"no"/"off"; anything else stops the start.
+  confineSessions: z.preprocess(
+    (v) => (typeof v === "string" ? (/^(1|true|yes|on)$/i.test(v.trim()) ? true : /^(0|false|no|off)$/i.test(v.trim()) ? false : v) : v),
+    z.boolean(),
+  ).default(true),
   // Onboard a repo before its first piece of work: on start-up and on every
   // repo a config reload adds, create the labels the Foreman runs on that the
   // repo is missing (the trigger label, every lifecycleLabels value and
@@ -200,13 +244,22 @@ export const configSchema = z.object({
   // Hold a repo's next build until its last merge has passed dev verification,
   // not just merged. One issue is in flight per repo, from build to verified on
   // dev, so a fix the verification calls for lands before the next issue is
-  // built on top. A merge whose verification waits on a person (attempts spent)
-  // or on a named time frees the repo. No effect without an SRE (srePath).
+  // built on top. A merge whose verification waits on a person (attempts spent),
+  // on a named time, or on a tooling hold past toolingHoldLimitMs frees the
+  // repo. No effect without an SRE (srePath).
   // Env strings parsed as for reviewLabelReconcile: "false"/"0"/"no"/"off" turn it off.
   buildWaitsForDevVerify: z.preprocess(
     (v) => (typeof v === "string" ? !/^(0|false|no|off)$/i.test(v.trim()) : v),
     z.boolean(),
   ).default(true),
+  // How long a merge's dev verification may stay on a tooling hold (the
+  // verifier or its checker could not run: a TOOLING_HOLDS slug, deferred and
+  // never charged) before it stops holding the repo. Measured from the first
+  // such hold on the PR, which is recorded, so a restart keeps the age. Past
+  // it the issue is blocked once with the slug, PR and age; it no longer holds
+  // the next build, other merges are verified before it, and it is still
+  // re-asked, uncharged, until the verifier returns a verdict.
+  toolingHoldLimitMs: z.coerce.number().int().positive().default(7_200_000),
   // Every wait before the Foreman tries something again — declined issues,
   // failed verifications, an unavailable reviewer, failing repos, upstream
   // limits, gh retries — each exponential and tunable. See src/backoff.ts and
@@ -282,7 +335,7 @@ export const configSchema = z.object({
   unstickEscalationOwner: z.string().min(1).optional(),
   // The name issue bodies give the epic tracker in `<label> #N` references (the
   // `## References` convention). When an issue closes in production, each epic it
-  // names raises `epic-ready-to-close` to the EM. Unset = no epic is read or raised.
+  // names raises `epic-ready-to-close` to the EM. Unset = no epic is read or raised. With `epicRepo` also set, an approved epic there with no child raises `epic-decompose` (docs/em-coordination.md §3).
   epicRefLabel: z.string().min(1).optional(),
   // The repo the epics `epicRefLabel` names live in (`owner/name`). An epic closed there is never asked about:
   // the epic-close ask goes only for an epic still open. Unset = open or closed is not checked.
@@ -470,6 +523,17 @@ export const configSchema = z.object({
     // Days of events kept; older rows are deleted at start and at most hourly after.
     retentionDays: z.number().int().min(1).default(90),
   }).prefault({}),
+
+  // --- OpenTelemetry ---
+  // The otel observer plugin (docs/otel.md): one trace per agent session over OTLP/HTTP.
+  // Global. Off unless `enabled`. The destination and credentials are the standard
+  // OTEL_EXPORTER_OTLP_* environment variables, never this file.
+  otel: z.object({
+    // Export session traces. Off by default.
+    enabled: z.boolean().default(false),
+    // The `service.name` on every span.
+    serviceName: z.string().min(1).default("foreman"),
+  }).prefault({}),
 });
 
 // --- Types ---
@@ -478,6 +542,9 @@ export interface DependabotConfig { readonly securityOnly: boolean }
 
 /** The metrics observer's settings (`metrics` block). */
 export interface MetricsConfig { readonly enabled: boolean; readonly path?: string; readonly retentionDays: number }
+
+/** The OpenTelemetry observer's settings (`otel` block). */
+export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string }
 
 
 /** Configured names of the lifecycle labels. See `lifecycleLabelsSchema`. */
@@ -525,6 +592,8 @@ export interface RepoConfig {
   builderMcpConfig?: string;
   /** Daemon env names a session inherits on top of the essentials — the global value. */
   sessionEnv: string[];
+  /** Start builder sessions inside the bubblewrap fence: the global `confineSessions`, never per repo. */
+  confineSessions: boolean;
   // Whether the review phase runs for this repo (resolved from per-repo override
   // or the global reviewEnabled default).
   reviewEnabled: boolean;
@@ -536,8 +605,12 @@ export interface RepoConfig {
   dependabot: DependabotConfig;
   /** The metrics observer's settings — the global value. */
   metrics: MetricsConfig;
+  /** The OpenTelemetry observer's settings — the global value. */
+  otel: OtelConfig;
   /** This repo's own skill-sync list; undefined follows skillSync.skills, [] opts out. */
   skillSyncSkills?: readonly string[];
+  /** Golden skills a human-lane delivery removes from this repo. */
+  skillSyncRemove?: readonly string[];
   /** Sync-only (human lane): only the `skill-deliver` stage runs here; see the repo schema. */
   syncOnly?: boolean;
   /** The fleet-wide lifecycle labels — the global value, never a per-repo one. */
@@ -556,8 +629,6 @@ export interface RepoConfig {
  * Use `config.repos[i]` to get the RepoConfig for each repo.
  */
 export interface AgentConfig {
-  /** The config profile selected (`profile`), undefined for the neutral defaults. */
-  profile?: string;
   repos: readonly RepoConfig[];
   /**
    * Every configured repo, even when `--repo` narrowed `repos` to one. Set only
@@ -566,18 +637,28 @@ export interface AgentConfig {
    */
   allRepos?: readonly RepoConfig[];
   pollIntervalMs: number;
+  /** Per-lane poll interval overrides; a lane not listed uses `pollIntervalMs`. Optional: a hand-built test config means none. */
+  laneIntervalsMs?: Readonly<Record<string, number>>;
+  /** Module specifiers of external plugins, imported at startup (docs/plugins.md). Optional: a hand-built config means none. */
+  plugins?: readonly string[];
+  /** Change-signal settings; used only when a plugin fills the role. Optional: a hand-built config means the defaults. */
+  changeSignal?: Readonly<{ forceCheckMs: number; lanes: readonly string[] }>;
   /** Retired (lanes replaced it); kept only so the startup warning can name it. */
   maxConcurrentRepos?: number;
   /** Fleet-wide ceiling on concurrent session stages; 0 = none (default). */
   maxConcurrentSessions: number;
   /** Trust each managed checkout in Claude Code's global config (default true). */
   trustManagedRepos: boolean;
+  /** Fence every builder session in bubblewrap (src/session/confine.ts; default false). */
+  confineSessions: boolean;
   /** Create a repo's missing labels before its first lane pass (onboarding.ts). */
   onboarding: boolean;
   /** Most approved issues one build claims and hands its session (default 1). */
   buildBatchSize: number;
   /** Hold a repo's next build until its last merge passes dev verification (default true). */
   buildWaitsForDevVerify: boolean;
+  /** How long a dev verification may stay on a tooling hold before it stops holding the repo (default 2 h; slashbin-ai-foreman#350). */
+  toolingHoldLimitMs: number;
   /** Every back-off and retry limit (see src/backoff.ts). */
   backoff: BackoffConfig;
   /** The agent runner's name and how it signals a refusal (see src/refusal.ts). */
@@ -642,6 +723,8 @@ export interface AgentConfig {
   dependabot: DependabotConfig;
   /** The metrics observer's settings (`metrics` block). */
   metrics: MetricsConfig;
+  /** The OpenTelemetry observer's settings (`otel` block). */
+  otel: OtelConfig;
 }
 
 // --- Helpers ---
@@ -654,6 +737,9 @@ const SESSION_ENV_FORBIDDEN: readonly string[] = [
   "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
   "FOREMAN_GITHUB_TOKEN", "EM_GITHUB_TOKEN", "TECHLEAD_GITHUB_KEY", "SRE_GITHUB_KEY",
 ];
+
+/** Names `sessionEnv` may not carry while `confineSessions` is on: each reaches the host past the fence. */
+const SESSION_ENV_CONFINED: readonly string[] = ["HOME", "CLAUDE_CONFIG_DIR", "SSH_AUTH_SOCK"];
 
 /**
  * The `origin` URL of a checkout, read from its git config files rather than by running `git remote
@@ -744,6 +830,11 @@ export function concurrencyWarning(config: Pick<AgentConfig, "maxConcurrentRepos
  * `.ai-agent.json`, else `ai-agent.config.json`, in the working directory.
  * Undefined when none exists — `loadConfig` then runs on env and defaults alone.
  */
+/** How long a lane sleeps between passes: its own interval when `laneIntervalsMs` names it, else `pollIntervalMs`. */
+export function laneIntervalMs(config: Pick<AgentConfig, "pollIntervalMs" | "laneIntervalsMs">, lane: string): number {
+  return config.laneIntervalsMs?.[lane] ?? config.pollIntervalMs;
+}
+
 export function findConfigFile(configPath?: string): string | undefined {
   const paths = configPath
     ? [resolve(configPath)]
@@ -760,23 +851,29 @@ function loadConfigFile(configPath?: string): Record<string, unknown> {
 // --- Config Loading ---
 
 export function loadConfig(configPath?: string): AgentConfig {
-  // The profile's values sit under the file's (src/profiles/index.ts), so from here
-  // on a profile value reads exactly like one the file set. Env still wins.
-  const rawFile = loadConfigFile(configPath);
-  const profileName = typeof rawFile.profile === "string" ? rawFile.profile : undefined;
-  const fileConfig = profileName ? applyProfile(rawFile, profileNamed(profileName)) : rawFile;
+  const fileConfig = loadConfigFile(configPath);
+  // Built-in profiles are gone: the code is public, so a deployment's names live only in its
+  // own .ai-agent.json. Fail loud rather than silently dropping the values a profile supplied.
+  if (fileConfig.profile !== undefined) {
+    throw new Error("Config key \"profile\" was removed: set its keys (unstickEscalationOwner, qaRepos, reviewAllowedTools, ...) directly in .ai-agent.json. See docs/upgrading.md.");
+  }
 
   const merged = {
     repoPath: process.env.AI_AGENT_REPO_PATH ?? fileConfig.repoPath,
     githubRepo: process.env.AI_AGENT_GITHUB_REPO ?? fileConfig.githubRepo,
     triggerLabel: process.env.AI_AGENT_TRIGGER_LABEL ?? fileConfig.triggerLabel,
     pollIntervalMs: process.env.AI_AGENT_POLL_INTERVAL_MS ?? fileConfig.pollIntervalMs,
+    laneIntervalsMs: fileConfig.laneIntervalsMs,
+    plugins: fileConfig.plugins,
+    changeSignal: fileConfig.changeSignal,
     maxConcurrentRepos: process.env.AI_AGENT_MAX_CONCURRENT_REPOS ?? fileConfig.maxConcurrentRepos,
     maxConcurrentSessions: process.env.AI_AGENT_MAX_CONCURRENT_SESSIONS ?? fileConfig.maxConcurrentSessions,
     trustManagedRepos: process.env.AI_AGENT_TRUST_MANAGED_REPOS ?? fileConfig.trustManagedRepos,
+    confineSessions: process.env.AI_AGENT_CONFINE_SESSIONS ?? fileConfig.confineSessions,
     onboarding: process.env.AI_AGENT_ONBOARDING ?? fileConfig.onboarding,
     buildBatchSize: process.env.AI_AGENT_BUILD_BATCH_SIZE ?? fileConfig.buildBatchSize,
     buildWaitsForDevVerify: process.env.AI_AGENT_BUILD_WAITS_FOR_DEV_VERIFY ?? fileConfig.buildWaitsForDevVerify,
+    toolingHoldLimitMs: process.env.AI_AGENT_TOOLING_HOLD_LIMIT_MS ?? fileConfig.toolingHoldLimitMs,
     backoff: mergeBackoff(fileConfig.backoff, {
       skipBackoffMs: fileConfig.skipBackoffMs,
       upstreamBackoffBaseMs: fileConfig.upstreamBackoffBaseMs,
@@ -806,7 +903,6 @@ export function loadConfig(configPath?: string): AgentConfig {
     runner: fileConfig.runner,
     logFormat: process.env.AI_AGENT_LOG_FORMAT ?? fileConfig.logFormat,
     logLevel: process.env.AI_AGENT_LOG_LEVEL ?? fileConfig.logLevel,
-    profile: fileConfig.profile,
     repos: fileConfig.repos,
     // Review phase
     emRepoPath: process.env.AI_AGENT_EM_REPO_PATH ?? fileConfig.emRepoPath,
@@ -840,6 +936,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     skillSync: mergeSkillSync(fileConfig.skillSync),
     dependabot: fileConfig.dependabot,
     metrics: fileConfig.metrics,
+    otel: fileConfig.otel,
   };
 
   // Remove undefined keys so Zod defaults apply
@@ -857,6 +954,15 @@ export function loadConfig(configPath?: string): AgentConfig {
       throw new Error(`sessionEnv must not name a GitHub token: "${name}"`);
     }
   }
+  // A fenced session's home is its scratch home and its Claude config lives there; a name that hands it the
+  // host's home, config dir or SSH agent reopens what the fence closes.
+  if (parsed.confineSessions) {
+    for (const name of parsed.sessionEnv) {
+      if (SESSION_ENV_CONFINED.includes(name)) {
+        throw new Error(`sessionEnv must not name "${name}" while confineSessions is on: it reaches past the session's fence`);
+      }
+    }
+  }
 
   // Global settings shared by all repos (used as fallback when a per-repo entry
   // doesn't specify its own value)
@@ -866,10 +972,12 @@ export function loadConfig(configPath?: string): AgentConfig {
     allowedTools: [...parsed.allowedTools],
     builderMcpConfig: parsed.builderMcpConfig ? resolve(parsed.builderMcpConfig) : undefined,
     sessionEnv: [...parsed.sessionEnv],
+    confineSessions: parsed.confineSessions,
     lifecycleLabels,
     github,
     dependabot: Object.freeze({ securityOnly: parsed.dependabot.securityOnly }),
     metrics: Object.freeze({ enabled: parsed.metrics.enabled, path: parsed.metrics.path, retentionDays: parsed.metrics.retentionDays }),
+    otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName }),
     epicRefLabel: parsed.epicRefLabel,
     epicRepo: parsed.epicRepo,
     prodGrantLabel: parsed.prodGrantLabel,
@@ -911,6 +1019,7 @@ export function loadConfig(configPath?: string): AgentConfig {
         reviewerLogin: entry.reviewerLogin ?? parsed.reviewerLogin,
         dependencyPreApproved: entry.dependencyPreApproved ?? false,
         ...(entry.skillSyncSkills ? { skillSyncSkills: Object.freeze([...entry.skillSyncSkills]) } : {}),
+        ...(entry.skillSyncRemove ? { skillSyncRemove: Object.freeze([...entry.skillSyncRemove]) } : {}),
         ...(entry.syncOnly ? { syncOnly: true } : {}),
         ...globals,
       };
@@ -1004,20 +1113,25 @@ export function loadConfig(configPath?: string): AgentConfig {
   const paperclip = resolvePaperclipConfig(parsed.paperclip, repos.map((r) => r.githubRepo));
 
   return Object.freeze({
-    profile: parsed.profile,
     repos: Object.freeze(repos),
     pollIntervalMs: parsed.pollIntervalMs,
+    laneIntervalsMs: Object.freeze({ ...parsed.laneIntervalsMs }),
+    plugins: Object.freeze([...parsed.plugins]),
+    changeSignal: Object.freeze({ forceCheckMs: parsed.changeSignal.forceCheckMs, lanes: Object.freeze([...parsed.changeSignal.lanes]) }),
     ...(parsed.maxConcurrentRepos !== undefined ? { maxConcurrentRepos: parsed.maxConcurrentRepos } : {}),
     maxConcurrentSessions: parsed.maxConcurrentSessions,
     trustManagedRepos: parsed.trustManagedRepos,
+    confineSessions: parsed.confineSessions,
     onboarding: parsed.onboarding,
     buildBatchSize: parsed.buildBatchSize,
     buildWaitsForDevVerify: parsed.buildWaitsForDevVerify,
+    toolingHoldLimitMs: parsed.toolingHoldLimitMs,
     backoff: Object.freeze(Object.fromEntries(Object.entries(parsed.backoff).map(([k, v]) =>
       [k, typeof v === "object" ? Object.freeze({ ...v }) : v]))) as BackoffConfig,
     runner: Object.freeze({
       ...parsed.runner,
       refusalPatterns: Object.freeze([...parsed.runner.refusalPatterns]),
+      policyBlockPatterns: Object.freeze([...parsed.runner.policyBlockPatterns]),
       refusalExitCodes: Object.freeze([...parsed.runner.refusalExitCodes]),
     }) as RunnerConfig,
     issueCacheTtlMs: parsed.issueCacheTtlMs,
@@ -1055,5 +1169,6 @@ export function loadConfig(configPath?: string): AgentConfig {
     skillSync: resolveSkillSync(parsed.skillSync),
     dependabot: globals.dependabot,
     metrics: globals.metrics,
+    otel: globals.otel,
   });
 }

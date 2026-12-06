@@ -10,6 +10,7 @@ for each one left off, **When off** says what the Foreman does instead. `npm run
 | GitHub (`github`) | `workSource`, `codeHost` | `workSource` / `codeHost` is `github` (the default) |
 | Paperclip (`paperclip`) | `observer` | `paperclip.enabled`, with `companyId` and `agentId` |
 | Metrics (`metrics`) | `observer` | `metrics.enabled` |
+| OpenTelemetry (`otel`) | `observer` | `otel.enabled` |
 | Tech Lead (`tech-lead`) | `reviewer` | `techLeadPath` is set (and `reviewEnabled` turns the review stage on) |
 | SRE (`sre`) | `verifier`, `deployer` | `srePath` is set |
 | QA (`qa`) | `qa` | `qaPath` is set (covers `qaRepos`). It also needs `emRepoPath`, the Unstick agent's checkout, so turning QA on turns on Unstick too and needs its token |
@@ -37,13 +38,23 @@ Mirrors each issue onto a Paperclip board card and posts handoffs there for the 
 
 ## Metrics (`metrics`)
 
-Records how long each stage takes and how each item ends, for `npm run metrics:report`.
+Records how long each stage takes and how each item ends, for `npm run metrics:report`, each agent run with its outcome and worked cards for `npm run metrics:runs`, and each card's blocked time, one interval per block by Central week, for `npm run metrics:blocked`.
 
 - **Roles:** `observer`
 - **On when:** `metrics.enabled`
 - **Config:** `metrics.enabled`, `metrics.path`, `metrics.retentionDays`
-- **Env:** none
+- **Env:** `SLASHBIN_EVENTS_SIGNING_KEY__FOREMAN_SESSION`, `SLASHBIN_EVENTS_SIGNING_KEY__WATERMARK`
 - **When off:** Nothing is recorded; the lifecycle is unchanged.
+
+## OpenTelemetry (`otel`)
+
+Exports one trace per agent session to an OpenTelemetry-compatible tool you choose.
+
+- **Roles:** `observer`
+- **On when:** `otel.enabled`
+- **Config:** `otel.enabled`, `otel.serviceName`
+- **Env:** `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`
+- **When off:** Nothing is exported and no OTEL_* variable is read; the lifecycle is unchanged.
 
 ## Tech Lead (`tech-lead`)
 

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { parseReadiness, unmetReadiness } from "../dist/github/readiness.js";
+import { parseReadiness, unmetReadiness, readinessCheck } from "../dist/github/readiness.js";
 import { loadConfig } from "../dist/config.js";
 import { configureIssueCache } from "../dist/github.js";
 import { createLogger } from "../dist/logger.js";
@@ -199,7 +199,7 @@ function reset(labels = ["approved"], body = HELD_BODY) {
   setState({
     board: [{ number: 7, title: "seven", labels: labels.map((name) => ({ name })) }],
     body, comments: [], fileOnMain: false,
-    labeled: [{ label: { name: "approved" }, actor: { login: "ray" } }],
+    labeled: [{ label: { name: "approved" }, actor: { login: "alice" } }],
   });
 }
 
@@ -253,7 +253,7 @@ test("one hold comment for a reason: none on the second cycle, none after a rest
   const body = posted()[0].body;
   assert.match(body, /<!-- foreman:readiness-hold \S+ -->/, "hidden marker");
   assert.match(body, /file_at_ref: o\/m rick-bot\/voicemail\.md main/, "names the unmet predicate");
-  assert.match(body, /@ray/, "names the approver from the labeled event");
+  assert.match(body, /@alice/, "names the approver from the labeled event");
   assert.match(body, /starts automatically/);
   await eligible(c);
   assert.equal(posted().length, 1, "second cycle");
@@ -279,7 +279,7 @@ test("R1: 30+ human comments after the hold marker, then a restart: no repeat", 
   reset();
   await eligible(await connector("k"));
   assert.equal(posted().length, 1);
-  const humans = Array.from({ length: 130 }, (_, i) => ({ body: `chat ${i}`, author: { login: "ray" } }));
+  const humans = Array.from({ length: 130 }, (_, i) => ({ body: `chat ${i}`, author: { login: "alice" } }));
   setState({ comments: [...fileState().comments, ...humans] });
   await eligible(await connector("k-restarted"));
   assert.equal(posted().length, 1, "marker found across pages");
@@ -288,16 +288,33 @@ test("R1: 30+ human comments after the hold marker, then a restart: no repeat", 
 test("R2/R4: 50+ label events after the approval: the announcement names the approver", async () => {
   reset();
   const noise = Array.from({ length: 230 }, (_, i) => ({ label: { name: `l${i}` }, actor: { login: "someone" } }));
-  setState({ labeled: [{ label: { name: "approved" }, actor: { login: "ray" } }, ...noise] });
+  setState({ labeled: [{ label: { name: "approved" }, actor: { login: "alice" } }, ...noise] });
   await eligible(await connector("l"));
   assert.equal(posted().length, 1);
-  assert.match(posted()[0].body, /@ray/);
+  assert.match(posted()[0].body, /@alice/);
   assert.doesNotMatch(posted()[0].body, /@unknown/);
 });
 
 test("a failed history read posts nothing", async () => {
   reset();
-  setState({ comments: [{ body: "x", author: { login: "ray" } }], labeled: null });
+  setState({ comments: [{ body: "x", author: { login: "alice" } }], labeled: null });
   await eligible(await connector("m"));
   assert.equal(posted().length, 0);
+});
+
+// Tech Lead review of PR 445, R1/R2: a hold that is only failed reads must not pass for a judged precondition, so the
+// stage stall stays visible while GitHub keeps failing.
+test("readinessCheck: a hold made only of failed reads is unreadable; a judged unmet predicate is not", async () => {
+  const down = () => { throw err("gh: Server Error (HTTP 500)"); };
+  const onlyFailed = await readinessCheck(P("issue_closed: o/s#5"), down);
+  assert.equal(onlyFailed.unmet.length, 1);
+  assert.equal(onlyFailed.unreadable, true, "sole issue_closed read failing is a failed read");
+  const prDown = await readinessCheck(P("pr_merged: o/s#7 base=main"), down);
+  assert.equal(prDown.unreadable, true, "sole pr_merged read failing is a failed read");
+  assert.deepEqual(await readinessCheck(P("issue_closed: o/s#5"), () => "open"), { unmet: ["issue_closed: o/s#5"], unreadable: false });
+  assert.deepEqual(await readinessCheck(P("issue_closed: o/s#5"), () => "closed"), { unmet: [], unreadable: false });
+  const mixed = parseReadiness(block("issue_closed: o/s#5", "issue_closed: o/s#6"));
+  const r = await readinessCheck(mixed, (a) => { if (a[1].endsWith("/5")) throw err("gh: Server Error (HTTP 500)"); return "open"; });
+  assert.equal(r.unmet.length, 2);
+  assert.equal(r.unreadable, false, "one judged unmet predicate makes it a real hold");
 });
