@@ -8,6 +8,7 @@
 // skill happened to pick it first. Order is now a GitHub issue dependency
 // ("blocked by"), a structured link, read here — never parsed out of prose.
 
+import { memoRead } from "../read-memo.js";
 import type { LifecycleLabels } from "../config.js";
 import { ghAsync } from "./gh.js";
 
@@ -17,6 +18,12 @@ export interface Blocker {
   state: string;
   labels: { name: string }[];
   repository_url?: string;
+  /** ISO time the blocking issue was created. */
+  created_at?: string;
+  /** Why a closed blocker closed: `completed` is the only reason that means the work landed. */
+  state_reason?: string | null;
+  /** ISO time the blocking issue closed. */
+  closed_at?: string | null;
 }
 
 /** The lifecycle labels that mean the issue's PR has merged to the base branch, or gone further. */
@@ -33,10 +40,10 @@ export function unmetBlockers(blockers: Blocker[], labels: LifecycleLabels): Blo
 /** `#108`, or `owner/repo#108` for a blocker in another repo. */
 export function blockerRef(b: Blocker, repo: string): string {
   const other = b.repository_url?.match(/repos\/([^/]+\/[^/]+)$/)?.[1];
-  return other && other !== repo ? `${other}#${b.number}` : `#${b.number}`;
+  return other && other.toLowerCase() !== repo.toLowerCase() ? `${other}#${b.number}` : `#${b.number}`;
 }
 
 /** Every issue recorded as blocking `issue`. Throws on a gh failure. */
 export async function blockersOf(repo: string, issue: number, cwd: string): Promise<Blocker[]> {
-  return JSON.parse(await ghAsync(["api", `repos/${repo}/issues/${issue}/dependencies/blocked_by`], cwd) || "[]");
+  return JSON.parse(await memoRead(`blocked_by:${repo}#${issue}`, () => ghAsync(["api", `repos/${repo}/issues/${issue}/dependencies/blocked_by`], cwd)) || "[]");
 }

@@ -20,12 +20,23 @@ export const githubConventionsSchema = z.object({
   // Sessions get it as FOREMAN_BLOCKED_LABEL. Must differ from every trigger
   // and lifecycle label.
   blockedLabel: name.default("blocked"),
+  // The words of the person who holds this whole repo out of production (the EM's `repo-prod-holds.json`), or null. While set, an
+  // issue waiting on the EM's release grant (`pr approved`, or in a release PR) is parked off the active stages, as
+  // a release a stop holds is. It only moves where a card shows: nothing is promoted, merged or granted by it, and
+  // lifting it (set null) returns every card to the stage its labels call for.
+  prodHold: name.nullable().default(null),
+  // The label on an issue that rode a release dark: its code is in production,
+  // its flag off, its enablement unsigned (SLA-5216). Still `pr approved`, so
+  // its card asks the EM to hold it on its enablement, not to run the release
+  // gate, and the promotion-stall note skips it. Sessions get it as
+  // FOREMAN_SHIPPED_DARK_LABEL.
+  shippedDarkLabel: name.default("shipped dark"),
   // The order the implement session picks among several approved issues,
   // highest first. Each tier is the labels an issue must all carry; an issue
   // takes the first tier it matches. Sessions get it as FOREMAN_PRIORITY_LABELS
   // (JSON). An issue matching no tier comes after every tier.
   priorityLabels: z.array(z.array(name).min(1)).min(1).default([
-    ["S1"], ["security"], ["S2", "bug"], ["S2", "enhancement"], ["S2", "feature"],
+    ["S0"], ["S1"], ["security"], ["S2", "bug"], ["S2", "enhancement"], ["S2", "feature"],
     ["bug"], ["enhancement"], ["feature"], ["S3"], ["chore"],
   ]),
   // Head-branch prefixes that mark a dependency-update PR, for the

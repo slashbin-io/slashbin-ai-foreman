@@ -76,6 +76,13 @@ export interface WorkSourceAdapter {
   heldWork?(repoConfig: RepoConfig): ReadonlyArray<WaitingItem>;
 
   /**
+   * Why the picker holds approved item `issueNumber` on a precondition it judged on the item (an open blocker, unmet
+   * Pre-Flight readiness, no acceptance), or null when nothing holds it. Read-only: it announces nothing. An
+   * unreadable precondition is null, not a hold, so a read that keeps failing still surfaces as a stall. Optional.
+   */
+  pickupHold?(repoConfig: RepoConfig, issueNumber: number): Promise<string | null>;
+
+  /**
    * Every item approved and free to build, without `selectWork`'s open-PR
    * cross-check and batch cap: implement labels a PR against it, review counts
    * it to keep a checkout. Optional; never throws (a failed read gives []).
@@ -209,6 +216,14 @@ export interface SnapshotCard {
   readonly signoff?: SignoffHold;
 }
 
+/**
+ * Why a card waits at `pendingVerification` or `awaitingSignoff` (the EM seat's release gate), as the Foreman can
+ * tell from its own state (`gateWaitReason`, src/unstick.ts): the production grant is missing, the gate ran and did
+ * not sign, the EM run failed, the EM took it and nothing moved, or none of those is known. Recorded by the metrics plugin.
+ */
+export const WAIT_REASONS = ["grant", "gate-failed", "seat-failed", "seat-silent", "other"] as const;
+export type WaitReason = (typeof WAIT_REASONS)[number];
+
 /** One lifecycle item as the work source shows it at the end of a cycle. */
 export interface SnapshotItem {
   readonly item: WorkItem;
@@ -224,6 +239,8 @@ export interface SnapshotItem {
    * behind it is stale. Absent: not read; nothing is inferred.
    */
   readonly foremanHeld?: boolean;
+  /** Set on an item at `pendingVerification` or `awaitingSignoff`: why it waits on the EM seat. Absent elsewhere. */
+  readonly waitReason?: WaitReason;
   /** Set on an item at `awaitingSignoff`: the release PR and the unsigned issues that hold it. */
   readonly signoff?: SignoffHold;
 }
@@ -277,6 +294,8 @@ export type WorkEvent =
   | { readonly kind: "release"; readonly release: ReleaseEvent }
   /** Promotion on `repo` is stalled for `detail`, or no longer stalled (null). */
   | { readonly kind: "promotionStall"; readonly repo: string; readonly detail: string | null }
+  /** A repo-level fact observers should hear once (e.g. `ruleset-drift`); it belongs to no card. */
+  | { readonly kind: "repoNotice"; readonly repo: string; readonly notice: string; readonly detail: string }
   /** An upstream (github / claude) started refusing work (`reason`), or stopped. */
   | { readonly kind: "backoff"; readonly upstream: string; readonly paused: boolean; readonly reason?: string }
   /** The repo's open items at the end of a cycle, as the source shows them: the record a mirror reconciles to. */
@@ -318,6 +337,8 @@ export interface WorkObserver {
    */
   wantsSessionReports?(): boolean;
   wantsSnapshot?(): boolean;
+  /** Called once at shutdown, after queued events are delivered: push out anything buffered. Bounded by the caller. */
+  flush?(): Promise<void>;
 }
 
 /**
@@ -327,7 +348,7 @@ export interface WorkObserver {
  */
 export interface ReleaseEvent {
   readonly repo: string;
-  readonly state: "open" | "merged" | "closed";
+  readonly state: "open" | "merged" | "closed" | "waiting";
   readonly pr?: number;
   readonly url?: string;
   readonly issues: ReadonlyArray<WorkItem>;
@@ -336,10 +357,21 @@ export interface ReleaseEvent {
    *  `awaitingRelease`, so an `open` must not move them back off the SRE (orders_service
    *  PR #146, 2026-10-14). */
   readonly owned?: boolean;
+  /** `waiting`: merged and deploy-verified, the rest of the prod check waits for this time (`waitUntil`, UTC text) for `waitReason`. */
+  readonly waitUntil?: string;
+  readonly waitReason?: string;
 }
 
 /** One session the Foreman runs for a repo: building, revising, reviewing or verifying in dev. */
-export type SessionPhase = "implement" | "revise" | "review" | "verify" | "qa";
+export type SessionPhase = "implement" | "revise" | "review" | "verify" | "qa" | "qaReport" | "prodVerify" | "em";
+
+/**
+ * What an agent run came to, set by the producer at its own end site (docs/metrics.md). Independent of `status`: a
+ * `finished` session can be `failed`, because `finished` cannot tell no-work from work.
+ * `completed`: a delivered verdict, including a review requesting changes and a failing QA or SRE verdict.
+ * `noWork`: skipped, already landed, or no commit. `failed`: an error, a defer, a wait, or no result.
+ */
+export type SessionOutcome = "completed" | "noWork" | "failed";
 
 /**
  * A session's lifecycle. `handoff` is a review passing from one reviewer to
@@ -356,6 +388,24 @@ export interface SessionEvent {
   /** On a `qa` session: it runs before the merge (config.qaBeforeMerge), so the card's fallback is review, not `merged`. */
   readonly qaBeforeMerge?: boolean;
   readonly detail?: string;
+  /** One value per agent run, on every start and end event of it (`crypto.randomUUID()`). */
+  readonly runId: string;
+  /** A nested run (QA inside a review or verify): the enclosing run's id. Absent otherwise. */
+  readonly parentRunId?: string;
+  /** Required on a `finished` or `failed` end; absent on `started` and `handoff`. */
+  readonly outcome?: SessionOutcome;
+  /** On an end: the cards the run actually worked or verified; `[]` when none. Not `worked`, which is implement's issue numbers. */
+  readonly workedItems?: ReadonlyArray<WorkItem>;
+  /**
+   * Issue numbers whose card the session must not place: an escalated tooling hold's card is Blocked, and its
+   * re-ask is a run for the ledger but not a stage the card moves to (slashbin-ai-foreman#350). Absent = none.
+   */
+  readonly cardHeld?: ReadonlyArray<number>;
+  /**
+   * When the event happened, ISO UTC. Stamped by the producer, so a run's duration is not the observer
+   * queue's delay; the recorder falls back to its own clock when absent.
+   */
+  readonly at?: string;
   /**
    * On a verify end that is a scheduled wait, not a failure (the SRE says the PR is not observable yet, or could
    * not run): the ISO time the Foreman retries, and why. Observers render it as a schedule.

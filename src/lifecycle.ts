@@ -16,11 +16,12 @@
 // from these tables (`npm run docs:lifecycle`), so the doc is what runs.
 
 import type { PriorState, WorkState } from "./adapters.js";
+import type { RepoConfig } from "./config.js";
 
 /** Where a work item can be, in the order an item meets them. */
 export const STAGES = [
   "approved", "implementing", "inReview", "reviewing", "changesRequested", "revising",
-  "merged", "verifying", "qaReviewing", "pendingVerification", "releaseAuthorized", "awaitingRelease", "releasing", "awaitingSignoff",
+  "merged", "verifying", "qaReviewing", "pendingVerification", "releaseAuthorized", "awaitingRelease", "releasing", "awaitingSignoff", "releaseParked",
   "prodVerifyHeld", "needsRuling", "blocked",
 ] as const;
 export type Stage = (typeof STAGES)[number];
@@ -44,6 +45,7 @@ export const STAGE_MEANING: Readonly<Record<StageOrDone, string>> = Object.freez
   awaitingRelease: "In an open release PR the release stage does not own (no release label: opened by hand, or before the release stage ran).",
   releasing: "In a release PR the Foreman owns: the Tech Lead approves it, then the SRE merges, deploys and verifies it in production.",
   awaitingSignoff: "In a release PR the Foreman owns, but the PR's EM sign-off status is failing: an issue in it lacks `ready for prod release`. The Tech Lead's approval and the SRE's deploy wait; the EM signs the issue off or takes it out of the release.",
+  releaseParked: "In a release the Foreman owns (`release pending`), but a stop holds it (`blocked`: a predeploy-stop, a Tech Lead refusal, an SRE sweep hold). Parked off the active stages, with no maximum age: nothing here is promoted, merged or granted. The same stage holds what waits on the EM's grant in a repo held out of production (`github.prodHold`). It returns to where its labels put it, once, when the stop or the hold lifts, and the normal gates and sign-off still apply.",
   prodVerifyHeld: "Deployed to production, but the SRE's prod verification held or failed; the Foreman re-verifies it on a back-off.",
   needsRuling: "Its PR is not converging under review (sent back REVIEW_ROUNDS_ALERT times since the last ruling, or the Tech Lead flagged a spec question); revision waits for the EM's scope ruling. Or a skipped issue used up backoff.skip.maxAttempts sessions; it runs again once a person changes the issue (an agent's edit or label buys one session; its comment releases nothing).",
   blocked: "Needs a person: blocked on the source, or the Foreman declined it or ran out of retries.",
@@ -92,6 +94,7 @@ export const MOVES = Object.freeze({
   prodVerified: { from: "releasing", to: "released", why: "The release PR merged (tagged) and the SRE's prod verification passed: commented and closed." },
   prodHeld: { from: "releasing", to: "prodVerifyHeld", why: "The release PR merged (tagged) but prod verification held, failed or did not run: labelled, reopened if GitHub's keywords closed it, re-verified on a back-off." },
   prodReverified: { from: "prodVerifyHeld", to: "released", why: "A later prod re-verification passed: commented and closed." },
+  prodExpired: { from: "prodVerifyHeld", to: "released", why: "Shipped, but its prod verification stayed held past the maximum hold age: a follow-up card carries the open question and this one is closed as shipped, verification unresolved (never recorded as verified)." },
   soakHeld: { from: "released", to: "prodVerifyHeld", why: "Closed after prod verification, but the SRE's 30-minute soak held or failed: reopened, labelled, re-verified on a back-off." },
 } as const satisfies Record<string, { from: PriorState; to: WorkState; why: string }>);
 export type Move = keyof typeof MOVES;
@@ -156,3 +159,14 @@ export const RELEASE_STAGE = Object.freeze({
   merged: "done",
   closed: null,
 } as const satisfies Record<"open" | "merged" | "closed", StageOrDone | null>);
+
+/**
+ * The one definition of an issue that is authorized but not yet in the lifecycle: it carries the trigger label, is not
+ * held by the blocked label, and carries none of the lifecycle labels. Implement's eligibility, the dead-zone scan and
+ * the covered-issue revise check each add their own PR, review and dependency tests on top of it.
+ */
+export function isApprovedUnbuilt(config: RepoConfig, labelNames: readonly string[]): boolean {
+  return labelNames.includes(config.triggerLabel)
+    && !labelNames.includes(config.github.blockedLabel)
+    && !Object.values(config.lifecycleLabels).some((l) => labelNames.includes(l));
+}

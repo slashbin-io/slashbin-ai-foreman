@@ -15,6 +15,7 @@ import { buildDependencyBatchIssue, findDependencyPRs, findOpenDependencyBatchIs
 import { createPromotionPR } from "../dist/github/promotion.js";
 import { createSyncPR } from "../dist/github/branch.js";
 import { buildSessionEnv } from "../dist/session/env.js";
+import { priorityTier } from "../dist/github/discovery.js";
 import { buildTechLeadEnv } from "../dist/plugins/tech-lead.js";
 import { buildSreEnv } from "../dist/plugins/sre.js";
 
@@ -34,10 +35,19 @@ function load(extra, repo = {}) {
   }
 }
 
+test("an S0 card jumps the queue: it ranks ahead of S1 and of its own type label", () => {
+  const tiers = DEFAULT_GITHUB_CONVENTIONS.priorityLabels;
+  const s0 = priorityTier(["enhancement", "S0"], tiers);
+  assert.ok(s0 < priorityTier(["S1"], tiers));
+  assert.ok(s0 < priorityTier(["security"], tiers));
+  assert.ok(s0 < priorityTier(["enhancement"], tiers));
+});
+
 test("defaults are the names the Foreman always used", () => {
   const d = DEFAULT_GITHUB_CONVENTIONS;
   assert.equal(d.blockedLabel, "blocked");
-  assert.deepEqual(d.priorityLabels[0], ["S1"]);
+  assert.deepEqual(d.priorityLabels[0], ["S0"]);
+  assert.deepEqual(d.priorityLabels[1], ["S1"]);
   assert.deepEqual(d.priorityLabels.at(-1), ["chore"]);
   assert.deepEqual(d.dependencyBranchPrefixes, ["dependabot/"]);
   assert.equal(d.dependencyBatchTitlePrefix, "chore(deps): validate and land ");
@@ -75,6 +85,23 @@ test("config: a blocked label that clashes, or a signature naming an issue, fail
   assert.throws(() => load({ github: { signature: "see #5" } }), /#<number>/);
   assert.throws(() => load({ github: { priorityLabels: [] } }));
   assert.equal(githubConventionsSchema.parse({ signature: "  " }).signature, "");
+});
+
+test("issueStage: release pending + blocked is releaseParked; the label alone, or a held verify, stays blocked; lifting it returns to the release stage", () => {
+  const R = { ...L, releasePending: "release pending", prodVerifyHeld: "prod verification held" };
+  assert.equal(issueStage(["release pending", "blocked"], false, R, "approved"), "releaseParked");
+  assert.equal(issueStage(["release pending", "prod verification held", "blocked"], false, R, "approved"), "blocked");
+  assert.equal(issueStage(["blocked"], false, R, "approved"), "blocked");
+  assert.equal(issueStage(["release pending"], false, R, "approved"), "releasing", "restored to where it was, with no grant added");
+});
+
+test("issueStage: a repo held out of production parks what waits on the EM's grant, and only that; lifting it returns the stage", () => {
+  const R = { ...L, releasePending: "release pending", prodVerifyHeld: "prod verification held" };
+  assert.equal(issueStage(["pr approved"], false, R, "approved", "blocked", false, true), "releaseParked");
+  assert.equal(issueStage(["approved"], true, R, "approved", "blocked", false, true), "releaseParked");
+  assert.equal(issueStage(["pr approved"], false, R, "approved", "blocked", false, false), "pendingVerification");
+  assert.equal(issueStage(["pr merged"], false, R, "approved", "blocked", false, true), "merged", "dev verification is not held");
+  assert.equal(issueStage(["approved"], false, R, "approved", "blocked", false, true), "approved", "building is not held");
 });
 
 test("issueStage: a custom blocked label holds the issue; the default word no longer does", () => {

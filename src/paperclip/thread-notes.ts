@@ -65,7 +65,7 @@ export class ThreadNotes {
 
   constructor(
     private readonly env: PaperclipEnv,
-    private readonly index: Pick<IndexPort, "resolve" | "rowState">,
+    private readonly index: Pick<IndexPort, "resolve" | "rowState" | "write">,
     private readonly placement: Pick<PlacementPort, "move" | "clearBlock" | "rowStage">,
     private readonly lease: Pick<LeasePort, "recovery" | "trackSession" | "writeLease" | "syncAgentStatus">,
     private readonly holds: Holds,
@@ -75,6 +75,8 @@ export class ThreadNotes {
 
   /** A session started, changed hands or ended: one note per item, then the agent's status. */
   async onSession(event: SessionEvent, _logger: Logger): Promise<void> {
+    // An SRE production verification or an EM seat run is a run record for the metrics ledger, not a stage a card sits in.
+    if (!(event.phase in SESSION_STAGE)) return;
     await this.lease.recovery;
     this.lease.trackSession(event);
 
@@ -88,6 +90,8 @@ export class ThreadNotes {
     });
     let leaseChanged = false;
     for (const item of event.items) {
+      // A card the session must not place (an escalated tooling hold, Blocked until a verdict): no move, no note.
+      if (event.cardHeld?.includes(item.issueNumber)) continue;
       const id = await this.index.resolve(item, false);
       if (!id) continue;
       if (phase === "qa") {
@@ -200,7 +204,7 @@ export class ThreadNotes {
     const status = row.ok ? row.value?.status : undefined;
     const held = (["blocked", "done", "cancelled"] as const).map((b) => this.env.statusName(b));
     const sent = status && held.includes(status)
-      ? await this.env.safeCall("post note", () => this.env.client.updateIssue(id, { comment: body, status }, this.env.ownComment()), id)
+      ? ((await this.index.write(id, () => this.env.safeCall("post note", () => this.env.client.updateIssue(id, { comment: body, status }, this.env.ownComment()), id))) ?? { ok: false as const })
       : await this.env.safeCall("post note", () => this.env.client.createComment(id, body, this.env.ownComment()), id);
     if (sent.ok) this.lastNote.set(id, body);
   }

@@ -35,3 +35,11 @@ export function buildRefusal(distDir: string): string | null {
   }
   return null;
 }
+
+/** The commit dist/ was built from (read once at startup for the hourly usage line), or "unknown". */
+export function buildCommit(distDir: string): string {
+  try {
+    const c = (JSON.parse(readFileSync(join(distDir, "build-info.json"), "utf8")) as BuildInfo).commit;
+    return c ? c.slice(0, 12) : "unknown";
+  } catch { return "unknown"; }
+}

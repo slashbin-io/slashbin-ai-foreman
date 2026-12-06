@@ -8,6 +8,12 @@ import type { Logger } from "../logger.js";
 import { stateDir } from "../state-dir.js";
 import { MetricsRecorder, openMetricsDb, readRows, sqlite } from "../metrics/recorder.js";
 import { aggregate, buildTimelines, formatReport } from "../metrics/report.js";
+import { readBlocked, readBlockedRows, parseWindowEdge } from "../metrics/blocked.js";
+import { readRuns, readSessionRows } from "../metrics/runs.js";
+import { BASE_URL_ENV, KEY_ENV, WATERMARK_KEY_ENV, ship, shipClock } from "../metrics/ship.js";
+import { spawnShipAfterRun } from "../session-run.js";
+import { SRE_VERIFY_MAX_DURATION_MS } from "./sre.js";
+import { QA_MAX_DURATION_MS } from "./qa.js";
 import type { ForemanPlugin, PluginContext, PluginCatalogEntry } from "./contract.js";
 
 /** The database file: `metrics.path` (`~` expanded), else `foreman-metrics.db` in the state directory. */
@@ -47,10 +53,127 @@ export async function runReport(config: AgentConfig, argv: readonly string[] = p
   }
 }
 
+/**
+ * `metrics:runs --from <iso> --to <iso> --json`: the billable runs ending in [from, to), as JSON on stdout (docs/metrics.md).
+ * On an unreadable store (or a bad window) nothing goes to stdout and it exits 1.
+ */
+export async function runRuns(config: AgentConfig, argv: readonly string[] = process.argv.slice(3)): Promise<boolean> {
+  const { values } = parseArgs({
+    args: [...argv], strict: false,
+    options: { from: { type: "string" }, to: { type: "string" }, json: { type: "boolean" }, config: { type: "string" } },
+  });
+  const { from, to } = values as { from?: string; to?: string };
+  if (!from || !to || Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to))) {
+    console.error("usage: metrics:runs --from <ISO UTC> --to <ISO UTC> --json");
+    return false;
+  }
+  const path = metricsPath(config);
+  if (!existsSync(path)) {
+    console.error(`No metrics database at ${path}.`);
+    return false;
+  }
+  let out: string;
+  try {
+    const db = new (sqlite().DatabaseSync)(path, { readOnly: true });
+    try {
+      out = JSON.stringify(readRuns(readSessionRows(db), from, to), null, 2);
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    console.error(`metrics:runs: could not read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+  console.log(out);
+  return true;
+}
+
+/**
+ * How old an unended started run must be before it no longer holds the watermark. A top-level run is one session, or
+ * a parent plus one child (verify, qa-before-merge) run in turn, each killed at its cap: the configured session caps
+ * (src/session/runner.ts) and the fixed SRE and QA ceilings. 3x the longest cap in play outlives any live run.
+ */
+export function staleRunAfterMs(config: Pick<AgentConfig, "reviewMaxDurationMs" | "repos">): number {
+  return 3 * Math.max(config.reviewMaxDurationMs, ...config.repos.map((r) => r.maxDurationMs), SRE_VERIFY_MAX_DURATION_MS, QA_MAX_DURATION_MS);
+}
+
+/**
+ * `metrics:ship`: send each finished run (billable and failed, from `readRuns`) to the company-record receiver, then one
+ * watermark event (src/metrics/ship.ts, docs/metrics.md). Exit 0 when sent, nothing to send, or the base URL or key is
+ * unset (the outbox is the recovery copy); exit 1 when a send stops, the next run resends from the failed run.
+ */
+export async function runShip(config: AgentConfig): Promise<boolean> {
+  const path = metricsPath(config);
+  if (!existsSync(path)) {
+    console.log(`metrics:ship: no metrics database at ${path}, nothing to send`);
+    return true;
+  }
+  const nowMs = shipClock();
+  const read = (): ReturnType<typeof readSessionRows> => {
+    const db = new (sqlite().DatabaseSync)(path, { readOnly: true });
+    try { return readSessionRows(db); } finally { db.close(); }
+  };
+  let rows;
+  try { rows = read(); } catch (err) {
+    console.error(`metrics:ship: could not read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+  const env = process.env;
+  return ship({
+    staleRunAfterMs: staleRunAfterMs(config), rows, reloadRows: read, clock: () => shipClock(process.env), nowMs, baseUrl: env[BASE_URL_ENV] || undefined, key: env[KEY_ENV] || undefined, watermarkKey: env[WATERMARK_KEY_ENV] || undefined,
+    log: (line) => console.log(`metrics:ship: ${line}`),
+  });
+}
+
+/**
+ * `metrics:blocked --from <date|ISO> --to <date|ISO> [--now <ISO>] [--db <path>] [--json]`: each card's blocked hours per
+ * Central week, one interval per block (docs/metrics.md). A bare date is that day's Central midnight. `--db` reads a
+ * store other than the configured one; `--now` replaces the clock, which fixes where an open block stops.
+ * On an unreadable store or a bad argument nothing goes to stdout and it exits 1.
+ */
+export async function runBlocked(config: AgentConfig, argv: readonly string[] = process.argv.slice(3)): Promise<boolean> {
+  const { values } = parseArgs({
+    args: [...argv], strict: false,
+    options: { from: { type: "string" }, to: { type: "string" }, now: { type: "string" }, db: { type: "string" }, json: { type: "boolean" }, config: { type: "string" } },
+  });
+  const { from, to } = values as { from?: string; to?: string };
+  const now = (values.now as string | undefined) ?? new Date().toISOString();
+  if (!from || !to || [from, to].some((v) => Number.isNaN(parseWindowEdge(v))) || Number.isNaN(Date.parse(now))) {
+    console.error("usage: metrics:blocked --from <YYYY-MM-DD|ISO> --to <YYYY-MM-DD|ISO> [--now <ISO>] [--db <path>] [--json]");
+    return false;
+  }
+  const path = (values.db as string | undefined) ?? metricsPath(config);
+  if (!existsSync(path)) {
+    console.error(`No metrics database at ${path}.`);
+    return false;
+  }
+  let out: ReturnType<typeof readBlocked>;
+  try {
+    const db = new (sqlite().DatabaseSync)(path, { readOnly: true });
+    try {
+      out = readBlocked(readBlockedRows(db), from, to, now);
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    console.error(`metrics:blocked: could not read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+  if (values.json) {
+    console.log(JSON.stringify(out, null, 2));
+  } else {
+    for (const r of out.rows) {
+      console.log(`${r.repo}#${r.issue}  ${r.week}  ${r.incomplete ? "incomplete" : `${r.hours}h`}${r.open ? "  open" : ""}`);
+    }
+  }
+  return true;
+}
+
 class MetricsObserver implements WorkObserver {
   constructor(private readonly recorder: MetricsRecorder) {}
   async onEvent(event: WorkEvent, logger: Logger): Promise<void> {
     this.recorder.record(event, logger); // never throws
+    if (event.kind === "session" && (event.session.status === "finished" || event.session.status === "failed")) spawnShipAfterRun(logger);
   }
   // Closes and stage moves made outside the Foreman (the EM applying `ready for prod release`) only show in the snapshot.
   wantsSnapshot(): boolean { return true; }
@@ -65,13 +188,16 @@ export class MetricsPlugin implements ForemanPlugin {
   readonly roles = ["observer"] as const;
   readonly catalog: PluginCatalogEntry = {
     name: "Metrics",
-    purpose: "Records how long each stage takes and how each item ends, for `npm run metrics:report`.",
+    purpose: "Records how long each stage takes and how each item ends, for `npm run metrics:report`, each agent run with its outcome and worked cards for `npm run metrics:runs`, and each card's blocked time, one interval per block by Central week, for `npm run metrics:blocked`.",
     onWhen: "`metrics.enabled`",
-    requires: { config: ["metrics.enabled", "metrics.path", "metrics.retentionDays"], env: [] },
+    requires: { config: ["metrics.enabled", "metrics.path", "metrics.retentionDays"], env: [KEY_ENV, WATERMARK_KEY_ENV] },
     whenOff: "Nothing is recorded; the lifecycle is unchanged.",
   };
   readonly commands = {
     "metrics:report": (config: AgentConfig) => runReport(config),
+    "metrics:runs": (config: AgentConfig) => runRuns(config),
+    "metrics:blocked": (config: AgentConfig) => runBlocked(config),
+    "metrics:ship": (config: AgentConfig) => runShip(config),
   };
   private recorder: MetricsRecorder | null = null;
   private obs: MetricsObserver | null = null;

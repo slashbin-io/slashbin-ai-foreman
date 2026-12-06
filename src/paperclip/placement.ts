@@ -6,7 +6,7 @@
 // stage labels. It owns those blocks and the label ids. The card index's state
 // and the session holds reach it by constructor injection, never by import.
 
-import { customerLabelsOf, ensureCustomerLabels, ensureIssueLabel, ensureStageLabels, FOREMAN_BLOCKED_PREFIX, NO_CUSTOMER_LABEL, SESSION_STAGE, stageTarget, withCustomerLabels, withIssueLabel, withStage, type PaperclipBucket } from "./board.js";
+import { customerLabelsOf, ensureCustomerLabels, ensureIssueLabel, ensureStageLabels, findLabelByName, FOREMAN_BLOCKED_PREFIX, NO_CUSTOMER_LABEL, SESSION_STAGE, stageTarget, withCustomerLabels, withIssueLabel, withStage, type PaperclipBucket } from "./board.js";
 import type { PaperclipStage } from "./config.js";
 import type { PaperclipEnv } from "./env.js";
 import type { IndexPort } from "./ports.js";
@@ -17,6 +17,9 @@ import {
 
 type Bucket = PaperclipBucket;
 
+/** How long an absent or unread operator-hold label is trusted before it is looked up again. */
+export const HOLD_LABEL_RETRY_MS = 5 * 60_000;
+
 export class Placement {
   /** Task id → the last lifecycle stage the mirror placed it in, so a resumed card goes back there. */
   readonly rowStage = new Map<string, PaperclipStage>();
@@ -24,6 +27,8 @@ export class Placement {
   readonly blockedReason = new Map<string, string>();
   /** Task id → the role key that holds its Blocked card when it is not the stage's owner (`sre`: a failed dev deploy). */
   readonly blockedOwner = new Map<string, string>();
+  /** Task id → the Paperclip user a card at the `blocked` stage is held by, from its issue's person-hold label (`personHoldLabels`), set each snapshot. */
+  readonly personHolds = new Map<string, string>();
   /** A move a run of the card's assignee in flight deferred, retried at the next snapshot. */
   readonly deferredMoves = new Map<string, PaperclipStepMove>();
   /** Task id → the GitHub stage last seen for its issue, from the cycle snapshot. */
@@ -58,6 +63,12 @@ export class Placement {
   private customerWarned: unknown;
   /** The company's `issue` label id, once ensured (undefined until a label write needed it). */
   private issueLabelId: string | undefined;
+  /**
+   * The operator-hold label's id (`operatorHoldLabel`): a string, null (unset, or the company has none), "unread"
+   * (the lookup failed: every descriptor-less Blocked card is held, fail closed) or undefined (not looked up yet).
+   */
+  private holdLabel: string | null | "unread" | undefined;
+  private holdLabelAt = 0;
   /** Cards confirmed to carry the issue label, so a sync reads and writes each once. */
   private readonly issueLabelled = new Set<string>();
 
@@ -75,6 +86,32 @@ export class Placement {
     this.stageLabelIds = null;
     this.customerLabelIds = null;
     this.issueLabelId = undefined;
+    this.holdLabel = undefined;
+  }
+
+  /**
+   * Look up the operator-hold label before holds are weighed. A found id is kept; an absent label or a failed
+   * read is asked again after HOLD_LABEL_RETRY_MS, so a label made later (the escalation refuses an ask without
+   * it) is seen without a restart.
+   */
+  async loadOperatorHoldLabel(now = Date.now()): Promise<void> {
+    if (typeof this.holdLabel === "string" && this.holdLabel !== "unread") return;
+    if (this.holdLabel !== undefined && now - this.holdLabelAt < HOLD_LABEL_RETRY_MS) return;
+    const name = this.env.cfg.operatorHoldLabel;
+    if (!name) { this.holdLabel = null; this.holdLabelAt = now; return; }
+    const r = await this.env.safeCall("read labels", () => findLabelByName(this.env.client, name));
+    this.holdLabel = r.ok ? r.value : "unread";
+    this.holdLabelAt = now;
+  }
+
+  /**
+   * True when a Blocked card waits on an operator's answer: it carries the operator-hold label, which the escalation
+   * leaves with no unblock descriptor. With the label unread, a descriptor-less Blocked card is held (fail closed).
+   */
+  operatorHold(id: string): boolean {
+    if (this.holdLabel === "unread") return !this.index.blockAction.has(id);
+    if (typeof this.holdLabel !== "string") return false;
+    return this.index.rowContent.get(id)?.labelIds?.includes(this.holdLabel) === true;
   }
 
   /**
@@ -164,10 +201,20 @@ export class Placement {
    */
   externalHold(id: string): boolean {
     if (this.index.rowState.get(id) !== `status:${this.env.statusName("blocked")}`) return false;
+    // A card waiting on an operator carries no descriptor; its label is the hold (EM#2088). It ends when the label goes.
+    if (this.operatorHold(id)) return true;
     const action = this.index.blockAction.get(id);
     if (action === undefined) return false;
     if (action.startsWith(ESCALATION_ACTION_PREFIX)) return true;
     return !action.startsWith(FOREMAN_BLOCKED_PREFIX) && !RECEIVER_HOLD_ENTRY.test(action);
+  }
+
+  /**
+   * True when a Blocked card waits on an operator's answer. Unlike a seat's hold, which GitHub moving on releases, this
+   * one is not tied to a stage: the card keeps its status and holder at every stage until the label is removed.
+   */
+  private waitsOnOperator(id: string): boolean {
+    return this.index.rowState.get(id) === `status:${this.env.statusName("blocked")}` && this.operatorHold(id);
   }
 
   /**
@@ -179,6 +226,7 @@ export class Placement {
    */
   holdOutranks(id: string, stage: PaperclipStage): boolean {
     if (this.rulingHeld.has(id) && this.blockedAt.get(id) === stage) return true;
+    if (this.waitsOnOperator(id)) return true;
     return this.externalHold(id) && (this.escalatedAt.get(id) ?? this.ghStage.get(id)) === stage;
   }
 
@@ -192,9 +240,13 @@ export class Placement {
    */
   async holdOutranksLive(id: string, stage: PaperclipStage): Promise<boolean> {
     const gh = this.ghStage.get(id);
-    if (gh === undefined || gh === stage) {
+    // An operator hold outranks every stage, so a cached one is confirmed live: the label may have come off since.
+    const sameStage = gh === undefined || gh === stage;
+    if (sameStage || this.waitsOnOperator(id)) {
       await this.index.refreshRow(id);
-      if (this.externalHold(id) && !this.escalatedAt.has(id)) {
+      // Only a Blocked card can be waiting on an operator: no other card costs a label read.
+      if (this.index.rowState.get(id) === `status:${this.env.statusName("blocked")}`) await this.loadOperatorHoldLabel();
+      if (sameStage && this.externalHold(id) && !this.escalatedAt.has(id)) {
         const at = gh ?? stage;
         // Anchored by the card's own stage label: a hold from an earlier stage is not this one's.
         const placed = await this.placedLabel(id);
@@ -227,11 +279,33 @@ export class Placement {
    */
   holderMatches(id: string, stage: PaperclipStage | "done"): boolean {
     if (stage === "done") return true;
+    // A person-hold label puts the blocked card on that user; once the label goes, a card still on one of those users is placed again.
+    if (stage === "blocked") {
+      const have = this.index.rowContent.get(id);
+      const user = this.personHolds.get(id);
+      if (user) return !have || (have.assigneeUserId === user && !have.assigneeAgentId);
+      const people = Object.values(this.env.cfg.personHoldLabels ?? {});
+      return !have || !have.assigneeUserId || !people.includes(have.assigneeUserId);
+    }
     const t = stageTarget(this.env.cfg, stage);
     if (t.bucket === "blocked" || !t.agentId) return true;
     const have = this.index.rowContent.get(id);
     if (!have) return true;
     return have.assigneeAgentId === t.agentId && !have.assigneeUserId;
+  }
+
+  /**
+   * True when the card's Release parked label agrees with `stage` (carried on releaseParked, absent on every other
+   * stage), or nothing is known to compare. The stage shares the blocked bucket with `blocked` and `awaitingSignoff`,
+   * so a status match alone left a Blocked card unlabelled, and a restored card still parked (Foreman review of #420).
+   */
+  async stageLabelMatches(id: string, stage: PaperclipStage | "done"): Promise<boolean> {
+    const ids = await this.stageLabels();
+    const parked = ids?.get("releaseParked");
+    if (!ids || !parked) return true;
+    const has = (this.index.rowContent.get(id)?.labelIds ?? []).includes(parked);
+    // Parked takes the label; every other stage must shed it, or a restore to a stage in the same bucket keeps the parked card.
+    return stage === "releaseParked" ? has : !has;
   }
 
   /**
@@ -275,7 +349,7 @@ export class Placement {
       if (to !== SESSION_STAGE[h.phase]) h.restore = to;
       return true;
     }
-    if (await this.runInFlight(id, to === "done" ? "done" : stageTarget(this.env.cfg, to, to === "blocked" ? this.blockedOwner.get(id) : undefined).bucket)) {
+    if (await this.runInFlight(id, to === "done" ? "done" : stageTarget(this.env.cfg, to, (to === "blocked" || to === "releaseParked") ? this.blockedOwner.get(id) : undefined).bucket)) {
       this.deferredMoves.set(id, to);
       return false;
     }
@@ -286,15 +360,17 @@ export class Placement {
     // Done is a closed issue's, and nobody's (Foreman #112): a released card left on its holder.
     if (to === "done") { bucket = "done"; holder = { assigneeAgentId: null, assigneeUserId: null }; }
     else {
-      const t = stageTarget(this.env.cfg, to, to === "blocked" ? this.blockedOwner.get(id) : undefined);
+      const t = stageTarget(this.env.cfg, to, (to === "blocked" || to === "releaseParked") ? this.blockedOwner.get(id) : undefined);
       bucket = t.bucket;
       label = t.label;
-      if (t.agentId) holder = { assigneeAgentId: t.agentId, assigneeUserId: null };
+      const person = to === "blocked" ? this.personHolds.get(id) : undefined;
+      if (person) holder = { assigneeAgentId: null, assigneeUserId: person };
+      else if (t.agentId) holder = { assigneeAgentId: t.agentId, assigneeUserId: null };
       // Paperclip takes `blocked` only with an unblock descriptor.
       if (bucket === "blocked") {
         // A card held on GitHub says why, as the holder wrote it (`ownsCards`).
-        const action = this.blockedReason.get(id) ?? (to === "blocked" ? this.holdAction.get(id) : undefined) ?? LABEL_BLOCK_ACTION;
-        holder.unblockDescriptor = { owner: t.agentId ? { agentId: t.agentId } : "board", action };
+        const action = this.blockedReason.get(id) ?? ((to === "blocked" || to === "releaseParked") ? this.holdAction.get(id) : undefined) ?? LABEL_BLOCK_ACTION;
+        holder.unblockDescriptor = { owner: t.agentId && !person ? { agentId: t.agentId } : "board", action };
       }
     }
     const labelIds = await this.labelIdsFor(id, label);
@@ -304,7 +380,7 @@ export class Placement {
       const unblock = holder.unblockDescriptor as { action: string } | undefined;
       if (unblock) this.index.blockAction.set(id, unblock.action);
       if (to !== "done") this.rowStage.set(id, to);
-      if ("assigneeAgentId" in holder) this.index.setHolder(id, holder.assigneeAgentId as string | null);
+      if ("assigneeAgentId" in holder) this.index.setHolder(id, holder.assigneeAgentId as string | null, holder.assigneeUserId as string | null);
       if (to === "done") this.index.markClosed(id);
       if (bucket !== "blocked") {
         this.blockedReason.delete(id);
@@ -391,6 +467,8 @@ export class Placement {
    * label to read falls back to the stage this process first saw it hold at.
    */
   async holdStandsAt(id: string, stage: PaperclipStage | "done"): Promise<boolean> {
+    // A card waiting on an operator stays put at every stage until the label comes off; a close still releases it.
+    if (stage !== "done" && this.waitsOnOperator(id)) return true;
     const placed = await this.placedLabel(id);
     if (placed) {
       const want = stage === "done" ? null : stageTarget(this.env.cfg, stage).label;
@@ -489,7 +567,8 @@ export class Placement {
    * person's words, or no agent with that login); omitted = the Foreman, as every write is.
    */
   async patch(id: string, body: Record<string, unknown>, commentAuthor?: string | null): Promise<boolean> {
-    const r = await this.env.safeCall("update task", () => this.env.client.updateIssue(id, body, { commentAuthor }), id);
+    const r = await this.index.write(id, () => this.env.safeCall("update task", () => this.env.client.updateIssue(id, body, { commentAuthor }), id));
+    if (!r) return false;
     if (r.ok && this.issueLabelId && Array.isArray(body.labelIds) && body.labelIds.includes(this.issueLabelId)) this.issueLabelled.add(id);
     return r.ok;
   }

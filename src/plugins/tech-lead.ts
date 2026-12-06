@@ -1,14 +1,14 @@
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
-import { pickEnv, setLabelEnv, SESSION_ENV_ESSENTIALS } from "../session/env.js";
+import { pickEnv, shipperEnvNames, setLabelEnv, SESSION_ENV_ESSENTIALS } from "../session/env.js";
 import { SUMMARY_DISPLAY_LIMIT, extractStreamResult, type ReviewResult, type ReviewTrailer } from "../session/protocol.js";
 import { readResultV1, waitUntilSlug, type RoleResult } from "../contract/result-v1.js";
 import { recordContractPath } from "../contract/usage.js";
 import { setContractReaderEnv } from "../handoff-contract.js";
 import { milestoneReader, withoutProgressLines, type ReviewMilestone } from "../review-progress.js";
 import { isTransientGhError } from "../github/gh.js";
-import { cliTail, lastLine, parseReviewTrailerRecords, runAgentCli } from "./agent-cli.js";
-import type { ForemanPlugin, PromotionApproval, Reviewer, ReviewFallback, PluginCatalogEntry } from "./contract.js";
+import { cliTail, lastLine, refusalReason, parseReviewTrailerRecords, runAgentCli } from "./agent-cli.js";
+import type { ForemanPlugin, HeadReview, LandedReview, LandedVerdict, PromotionApproval, Reviewer, ReviewFallback, PluginCatalogEntry } from "./contract.js";
 
 /**
  * The Tech Lead (slashbin_ai_tech_lead, EM#427) as the reviewer
@@ -29,6 +29,8 @@ export function buildTechLeadEnv(agentConfig: AgentConfig, repoConfig: RepoConfi
   const env = pickEnv([...SESSION_ENV_ESSENTIALS, ...(agentConfig.sessionEnv ?? [])]);
   pickEnv(Object.keys(process.env).filter((n) => n.startsWith("TECH_LEAD_")), env);
   pickEnv(["TECHLEAD_GITHUB_KEY"], env);
+  // Company-record shipper (EM#2104): the exact names the Tech Lead's detached drain reads, nothing wider.
+  pickEnv(shipperEnvNames("tech-lead-review"), env);
   // The configured label names, exactly as every Claude session gets them
   // (buildSessionEnv), so the Tech Lead never writes a hardcoded name.
   setLabelEnv(env, repoConfig.triggerLabel, repoConfig.lifecycleLabels, repoConfig.github);
@@ -85,13 +87,15 @@ export async function reviewViaTechLead(
   noMerge = false,
   /** `--merge-approved <sha>`: merge only this exact head, on the Tech Lead's own APPROVE of it; never judges (qaBeforeMerge). */
   mergeApprovedSha?: string,
+  /** `--rejudge`: the PR was returned to review at the head the Tech Lead already blocked; without it the run writes nothing. */
+  rejudge = false,
 ): Promise<ReviewResult | ReviewFallback> {
   const techLead = agentConfig.techLeadPath;
   if (!techLead) return { fallback: true, reason: "techLeadPath not configured" };
   if (!process.env.TECHLEAD_GITHUB_KEY) {
     return { success: false, error: "TECHLEAD_GITHUB_KEY not set — refusing to run review without Tech Lead attribution" };
   }
-  const args = ["review-pr", "--repo", repoConfig.githubRepo, "--pr", String(prNumber), ...(noMerge ? ["--no-merge"] : []), ...(mergeApprovedSha ? ["--merge-approved", mergeApprovedSha] : [])];
+  const args = ["review-pr", "--repo", repoConfig.githubRepo, "--pr", String(prNumber), ...(noMerge ? ["--no-merge"] : []), ...(mergeApprovedSha ? ["--merge-approved", mergeApprovedSha] : []), ...(rejudge ? ["--rejudge"] : [])];
   logger.info(`Offering PR #${prNumber} on ${repoConfig.githubRepo} to the Tech Lead`);
 
   const milestones = onProgress ? milestoneReader(onProgress) : null;
@@ -112,6 +116,14 @@ export async function reviewViaTechLead(
     return githubDown ? { fallback: true, reason, unavailable: true } : { fallback: true, reason };
   }
   if (out.timedOut) return { success: false, error: "Tech Lead review timed out" };
+  // An empty response on the review POST (gh: "unexpected end of JSON input"): the write is unconfirmed, never
+  // assumed landed. Re-offering is duplicate-safe (a run that finds its review on this sha only reports it), and
+  // the core bounds the retries, so this is the same tooling defer as a transport error.
+  if (out.code === 1 && isEmptyPostResponseError(out.stderr)) {
+    const reason = `empty response on the Tech Lead's GitHub review POST (exit 1, write unconfirmed): ${out.stderr.trim().slice(-200)}`;
+    logger.info(`Tech Lead PR #${prNumber}: ${reason} — deferred, not charged`);
+    return { fallback: true, reason, unavailable: true, ambiguousPost: true };
+  }
   // A transient GitHub error inside the Tech Lead (`gh pr view` hit a TLS handshake timeout, 2026-11-02,
   // foreman#180) is a network blip, not a failed review. The Tech Lead retries its own reads and exits 3
   // when GitHub stays down; this is the same answer for a build that does not, or a failure it did not
@@ -137,6 +149,50 @@ export async function reviewViaTechLead(
   const summary = out.stdout.trim().slice(0, SUMMARY_DISPLAY_LIMIT);
   logger.info(`Tech Lead review of ${repoConfig.githubRepo} PR #${prNumber}: ${statusLine || "no-op"}`);
   return { success: true, summary, statusLine, trailers };
+}
+
+/**
+ * Start the Tech Lead's review of PR `prNumber` at exactly `sha`, for a repo whose PRs the Foreman does not
+ * build (`review-pr --sha <head> --no-merge`). The Tech Lead writes every status, `pending` included; the Foreman
+ * writes none. Exit 0 = the review ran and its status is written; 3 = it wrote nothing (retry); 4 = refused;
+ * anything else is a failure that may have written.
+ */
+export async function reviewHeadViaTechLead(
+  repoConfig: RepoConfig,
+  agentConfig: AgentConfig,
+  prNumber: number,
+  sha: string,
+  logger: Logger,
+  abortSignal?: AbortSignal,
+  transcriptPath?: string,
+): Promise<HeadReview> {
+  const techLead = agentConfig.techLeadPath;
+  if (!techLead) return { kind: "retry", reason: "techLeadPath not configured" };
+  if (!process.env.TECHLEAD_GITHUB_KEY) return { kind: "retry", reason: "TECHLEAD_GITHUB_KEY not set: refusing to review without Tech Lead attribution" };
+  logger.info(`Offering PR #${prNumber} head ${sha.slice(0, 10)} on ${repoConfig.githubRepo} to the Tech Lead (review only)`);
+  const r = await runAgentCli(techLead, "bin/tech-lead.mjs",
+    ["review-pr", "--repo", repoConfig.githubRepo, "--pr", String(prNumber), "--sha", sha, "--no-merge"],
+    buildTechLeadEnv(agentConfig, repoConfig), agentConfig, agentConfig.reviewMaxDurationMs, abortSignal, transcriptPath);
+  if (r.timedOut) return { kind: "failed", reason: "Tech Lead review timed out" };
+  if (r.code === 0) return { kind: "done" };
+  if (r.code === 3) return { kind: "retry", reason: lastLine(r) || "reviewer unavailable" };
+  if (r.code === 4) return { kind: "refused", reason: refusalReason(r) || "refused" };
+  return { kind: "failed", reason: `exit ${r.code}: ${cliTail(r)}` };
+}
+
+/**
+ * A GitHub POST that came back empty: `gh` could not decode the (absent) body, so the write may or may not have
+ * landed. The Tech Lead's `review-pr` retries reads only; this exact signature is a `gh api` call with
+ * `--method POST` / `-X POST` AND `unexpected end of JSON input` on one line. A bare parse error (a programming
+ * error), and any auth, 404, 422 or rate-limit text, is not it. Pure, exported for tests.
+ */
+export function isEmptyPostResponseError(stderr: string): boolean {
+  return stderr.split("\n").some((line) => {
+    const l = line.toLowerCase();
+    if (!l.includes("unexpected end of json input")) return false;
+    if (!/\bgh api\b/.test(l) || !/(--method[ =]post\b|-x post\b)/.test(l)) return false;
+    return !/\bhttp[ :]*(401|403|404|422|429)\b|bad credentials|forbidden|not found|validation failed|rate limit|too many requests/.test(l);
+  });
 }
 
 /** A v1 reviewer result as the legacy review trailer. Pure, exported for tests. */
@@ -188,9 +244,46 @@ export async function approvePromotionViaTechLead(
     buildTechLeadEnv(agentConfig, repoConfig), agentConfig, TECH_LEAD_APPROVE_MAX_DURATION_MS, abortSignal, transcriptPath);
   if (r.timedOut) return { kind: "retry", reason: "Tech Lead approval timed out" };
   if (r.code === 0) return { kind: "approved" };
-  const last = lastLine(r);
-  if (r.code === 4) return { kind: "refused", reason: last || "refused" };
+  if (r.code === 4) return { kind: "refused", reason: refusalReason(r) || "refused" };
   return { kind: "retry", reason: `exit ${r.code}: ${cliTail(r)}` };
+}
+
+const LANDED_TRAILER = /^TECHLEAD_LANDED from=([0-9a-f]{40}) to=([0-9a-f]{40}) verdict=(COVERED|APPROVE|REQUEST_CHANGES)(?: posted=(?:true|false))?$/;
+
+/**
+ * The verdict of a `review-landed` run's last line, only when it names exactly `from..to`; null for any other line
+ * (absent, malformed, or another range). Pure, exported for tests.
+ */
+export function parseLandedTrailer(line: string, from: string, to: string): LandedVerdict | null {
+  const m = LANDED_TRAILER.exec(line.trim());
+  return m && m[1] === from && m[2] === to ? (m[3] as LandedVerdict) : null;
+}
+
+/**
+ * Ask the Tech Lead about commits `from..to` that landed on the base branch (`tech-lead.mjs review-landed`). The
+ * provenance rule and the review are the Tech Lead's. Exit 0 with a `TECHLEAD_LANDED` last line for exactly this
+ * range is a verdict; anything else (exit 1, 2, 3, a timeout, a trailer for another range) is retry.
+ */
+export async function reviewLandedViaTechLead(
+  repoConfig: RepoConfig,
+  agentConfig: AgentConfig,
+  from: string,
+  to: string,
+  logger: Logger,
+  abortSignal?: AbortSignal,
+  transcriptPath?: string,
+): Promise<LandedReview> {
+  const techLead = agentConfig.techLeadPath;
+  if (!techLead) return { kind: "retry", reason: "techLeadPath not configured" };
+  if (!process.env.TECHLEAD_GITHUB_KEY) return { kind: "retry", reason: "TECHLEAD_GITHUB_KEY not set — refusing a landed review without Tech Lead attribution" };
+  logger.info(`Asking the Tech Lead to review ${repoConfig.githubRepo} ${repoConfig.baseBranch} ${from.slice(0, 10)}..${to.slice(0, 10)}`);
+  const r = await runAgentCli(techLead, "bin/tech-lead.mjs",
+    ["review-landed", "--repo", repoConfig.githubRepo, "--base", repoConfig.baseBranch, "--from", from, "--to", to],
+    buildTechLeadEnv(agentConfig, repoConfig), agentConfig, TECH_LEAD_APPROVE_MAX_DURATION_MS, abortSignal, transcriptPath);
+  if (r.timedOut) return { kind: "retry", reason: "Tech Lead landed review timed out" };
+  if (r.code !== 0) return { kind: "retry", reason: `exit ${r.code}: ${cliTail(r)}` };
+  const verdict = parseLandedTrailer(lastLine(r), from, to);
+  return verdict ? { kind: "checked", verdict } : { kind: "retry", reason: `no TECHLEAD_LANDED trailer for this range: ${lastLine(r).slice(0, 200)}` };
 }
 
 export class TechLeadPlugin implements ForemanPlugin {
@@ -203,7 +296,7 @@ export class TechLeadPlugin implements ForemanPlugin {
     requires: { config: ["techLeadPath", "reviewEnabled"], env: ["TECHLEAD_GITHUB_KEY"] },
     whenOff: "No automated review: each PR waits for a person to review and merge it, and the Foreman records the merge and carries on. The release stage cannot run (it needs a reviewer and a deployer), so a release PR waits for a person.",
   };
-  readonly reviewer: Reviewer = { reviewPr: reviewViaTechLead, approvePromotion: approvePromotionViaTechLead };
+  readonly reviewer: Reviewer = { reviewPr: reviewViaTechLead, approvePromotion: approvePromotionViaTechLead, reviewLanded: reviewLandedViaTechLead, reviewHead: reviewHeadViaTechLead };
   enabled(config: AgentConfig): boolean {
     return Boolean(config.techLeadPath);
   }

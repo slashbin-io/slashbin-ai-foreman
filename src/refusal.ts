@@ -18,10 +18,26 @@
 // so the daemon hands the live block over at start and on every reload.
 import { z } from "zod";
 
-/** Claude's refusals: a final stream-json result carrying HTTP 429, or the "You've hit your … limit" banner, also behind a wrapper's prefix ("em unstick failed: session ERROR: You've hit …"). */
+/** Claude's account limits: HTTP 429 and the "You've hit your … limit" banner, also behind a wrapper's prefix ("em unstick failed: session ERROR: You've hit …"). These pause the runner daemon-wide. */
 export const CLAUDE_REFUSAL_PATTERNS: readonly string[] = Object.freeze([
   String.raw`"api_error_status"\s*:\s*429\b`,
   String.raw`\bYou(?:'|’)ve hit your\b[^\n]*\blimit`,
+]);
+
+/**
+ * Claude's policy blocks: the model declined this request's content. Not a failure, and retrying the same request
+ * only draws another block (2026-12: a harness that kept retrying blocked requests got a customer's model rate-limited
+ * for an hour). Classified apart from account limits: one holds only the card that hit it (`policy_block`); a burst
+ * escalates to the shared back-off (`backoff.policyBlock`). The tail read is 8,000 characters, so quoted JSON in a
+ * tool result can match: that costs one card, not the runner, and the risk is accepted.
+ */
+export const CLAUDE_POLICY_BLOCK_PATTERNS: readonly string[] = Object.freeze([
+  // https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals
+  // https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
+  String.raw`"stop_reason"\s*:\s*"refusal"`,
+  String.raw`"stop_details"\s*:\s*\{\s*"type"\s*:\s*"refusal"`,
+  // The CLI's own rendering of a refusal (string read from the installed 2.1.335 binary, not from a docs page).
+  String.raw`(?:'|’)s safeguards flagged this message\.`,
 ]);
 
 /** Claude's stated reset: `resets 12:10pm (America/Chicago)`. Named groups hour, minute, ampm, zone. */
@@ -45,6 +61,11 @@ export const runnerConfigSchema = z.object({
   // "You've hit your … limit" banner. Set your runner's own for Codex or any
   // other CLI.
   refusalPatterns: z.array(regex).default([...CLAUDE_REFUSAL_PATTERNS]),
+  // How a policy block shows: the same tail, tried after `refusalPatterns`. A match
+  // holds only the card or session that hit it (the `blocked` label, no retry) and
+  // counts toward `backoff.policyBlock`'s burst. Default: Claude's stop_reason
+  // "refusal" shapes and the CLI's "safeguards flagged this message" notice.
+  policyBlockPatterns: z.array(regex).default([...CLAUDE_POLICY_BLOCK_PATTERNS]),
   // Exit codes that mean a refusal, for a runner that signals one by its exit
   // status. Default none.
   refusalExitCodes: z.array(z.coerce.number().int()).default([]),
@@ -63,6 +84,8 @@ export const DEFAULT_RUNNER: RunnerConfig = Object.freeze(runnerConfigSchema.par
 
 /** A run the runner refused: why, in its own words, and when it said the limit lifts. */
 export interface Refusal {
+  /** `policy_block`: the content was declined; holds one card. Absent: an account limit, shared back-off. */
+  kind?: "policy_block";
   reason: string;
   resetAtMs?: number;
 }
@@ -99,7 +122,7 @@ const TAIL = 8_000;
  * Whether a finished run was a refusal, by `rules` (the live block by default).
  * Pure apart from the clock `now`.
  */
-export function detectRefusal(out: RunOutput, rules: Pick<RunnerConfig, "refusalPatterns" | "refusalExitCodes" | "resetPattern"> = active, now = Date.now()): Refusal | undefined {
+export function detectRefusal(out: RunOutput, rules: Pick<RunnerConfig, "refusalPatterns" | "refusalExitCodes" | "resetPattern"> & { policyBlockPatterns?: readonly string[] } = active, now = Date.now()): Refusal | undefined {
   const text = [out.stdout.slice(-TAIL), (out.stderr ?? "").slice(-TAIL)].filter(Boolean).join("\n");
   let reason: string | undefined;
   for (const p of rules.refusalPatterns) {
@@ -109,7 +132,14 @@ export function detectRefusal(out: RunOutput, rules: Pick<RunnerConfig, "refusal
   if (reason === undefined && out.exitCode !== undefined && out.exitCode !== null && rules.refusalExitCodes.includes(out.exitCode)) {
     reason = `exit ${out.exitCode}`;
   }
-  if (reason === undefined) return undefined;
+  if (reason === undefined) {
+    // An account limit always wins above: only a run with none is read for a policy block.
+    for (const p of rules.policyBlockPatterns ?? []) {
+      const m = new RegExp(p, "mi").exec(text);
+      if (m) return { kind: "policy_block", reason: reasonOf(lineAt(text, m.index)) };
+    }
+    return undefined;
+  }
   return { reason, resetAtMs: parseReset(text, rules.resetPattern, now) };
 }
 

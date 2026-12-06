@@ -37,15 +37,15 @@ test("stageTarget: defaults hand every card to the Foreman; a role takes its sta
 });
 
 test("stageTarget: no lifecycle stage is held by a user, so no result carries a userId key", () => {
-  const cfg = { agentId: "fm", humanUserId: "ray", roles: { em: { name: "EM", id: "em-1" } } };
+  const cfg = { agentId: "fm", humanUserId: "alice", roles: { em: { name: "EM", id: "em-1" } } };
   for (const st of PAPERCLIP_STAGES) assert.equal("userId" in stageTarget(cfg, st), false, st);
 });
 
 test("assigneeFor: approved-for-human goes to the user; nothing else is assigned, an EM-repo item included", () => {
   const EM = "acme/slashbin-engineering-manager";
-  const cfg = { agentId: "fm", humanUserId: "ray-user", roles: { em: { name: "Engineering Manager", id: "em-agent" } } };
-  assert.deepEqual(assigneeFor(cfg, { labels: ["approved-for-human"], repo: "acme/svc" }), { assigneeAgentId: null, assigneeUserId: "ray-user" });
-  assert.deepEqual(assigneeFor(cfg, { labels: ["approved-for-human"], repo: EM }), { assigneeAgentId: null, assigneeUserId: "ray-user" });
+  const cfg = { agentId: "fm", humanUserId: "alice-user", roles: { em: { name: "Engineering Manager", id: "em-agent" } } };
+  assert.deepEqual(assigneeFor(cfg, { labels: ["approved-for-human"], repo: "acme/svc" }), { assigneeAgentId: null, assigneeUserId: "alice-user" });
+  assert.deepEqual(assigneeFor(cfg, { labels: ["approved-for-human"], repo: EM }), { assigneeAgentId: null, assigneeUserId: "alice-user" });
   // An agent is never assigned: the EM agent is bridged and would wake on every row.
   assert.equal(assigneeFor(cfg, { labels: ["approved"], repo: EM }), undefined);
   assert.equal(assigneeFor(cfg, { labels: ["approved"], repo: "acme/svc" }), undefined);
@@ -56,8 +56,19 @@ test("assigneeFor: an unset humanUserId leaves both null, never the Foreman's ag
   assert.deepEqual(assigneeFor({ agentId: "fm" }, { labels: ["approved-for-human"], repo: "acme/svc" }), { assigneeAgentId: null, assigneeUserId: null });
 });
 
+test("assigneeFor: personHoldLabels assign a blocked item to the first matching label's user, and only when blocked", () => {
+  const cfg = { agentId: "fm", personHoldLabels: { "waiting-on-alice": "alice-user", "waiting-on-bob": "bob-user" } };
+  const r = (labels, blocked) => assigneeFor(cfg, { labels, repo: "acme/svc", blocked });
+  assert.deepEqual(r(["blocked", "waiting-on-bob"], true), { assigneeAgentId: null, assigneeUserId: "bob-user" });
+  assert.deepEqual(r(["waiting-on-bob", "waiting-on-alice"], true), { assigneeAgentId: null, assigneeUserId: "alice-user" });
+  assert.equal(r(["blocked"], true), undefined);
+  assert.equal(r(["waiting-on-alice"], false), undefined);
+  assert.equal(r(["waiting-on-alice"], undefined), undefined);
+  assert.equal(assigneeFor({ agentId: "fm" }, { labels: ["waiting-on-alice"], repo: "a/b", blocked: true }), undefined);
+});
+
 test("assigneeFor: two identical calls return equal results", () => {
-  const cfg = { agentId: "fm", humanUserId: "ray-user" };
+  const cfg = { agentId: "fm", humanUserId: "alice-user" };
   for (const item of [{ labels: ["approved-for-human"], repo: "a/b" }, { labels: [], repo: "acme/slashbin-engineering-manager" }, { labels: [], repo: "a/b" }]) {
     assert.deepEqual(assigneeFor(cfg, item), assigneeFor(cfg, item));
   }
@@ -94,8 +105,8 @@ test("ensureStageLabels: creates only the missing labels; a lost race (409) re-l
   const m = await ensureStageLabels(client, { agentId: "fm" });
   assert.equal(m.get("inReview"), "e1");
   assert.equal(m.get("changesRequested"), "race");
-  assert.equal(created.length, 10);
-  assert.equal(m.size, 12);
+  assert.equal(created.length, 11);
+  assert.equal(m.size, 13);
 });
 
 const REG = ["a second customer", "shop", "slashbin-ai", "slashbin-io"];

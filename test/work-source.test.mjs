@@ -59,7 +59,7 @@ else if (args[0] === "api" && /\\/branches\\//.test(args[1])) process.stdout.wri
 else process.stdout.write("[]");
 `);
   writeFileSync(join(bin, "claude"), `#!/usr/bin/env node
-require("node:fs").appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: process.argv[3] }) + "\\n");
+require("node:fs").appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: require("node:fs").readFileSync(0, "utf8") }) + "\\n");
 process.stdout.write("done\\n");
 `);
   chmodSync(join(bin, "gh"), 0o755);

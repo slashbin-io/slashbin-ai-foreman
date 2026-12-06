@@ -5,13 +5,14 @@
 // (src/git-exec.ts for git; src/github/gh.ts for gh). This fails the build when a synchronous
 // process call appears, in the style of plugin-boundary.test.mjs. The allow-list is empty; an
 // entry needs a written reason a subprocess cannot be async there.
+import { scratchDir } from "./scratch-dir.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { git, gitBytes, gitResult } from "../dist/git-exec.js";
 
@@ -62,7 +63,7 @@ async function withFakeGit(script, body) {
   chmodSync(join(bin, "git"), 0o755);
   const saved = process.env.PATH;
   process.env.PATH = `${bin}:${saved}`;
-  try { return await body(); } finally { process.env.PATH = saved; }
+  try { return await body(); } finally { process.env.PATH = saved; rmSync(bin, { recursive: true, force: true }); }
 }
 
 test("git runs off the loop: timers keep turning while a slow git call is in flight", async () => {
@@ -98,7 +99,7 @@ test("git: a non-zero exit carries stderr; success is trimmed stdout; stdin is w
 test("config infers githubRepo from origin without running a subprocess: plain clone, linked worktree, ssh url, no remote", async () => {
   const { loadConfig } = await import("../dist/config.js");
   const { spawnSync } = await import("node:child_process");
-  const tmp = mkdtempSync(join(tmpdir(), "foreman-infer-"));
+  const tmp = scratchDir("foreman-infer-");
   const run = (cwd, ...a) => assert.equal(spawnSync("git", a, { cwd }).status, 0, a.join(" "));
   const infer = (path) => {
     const cfg = join(tmp, `c-${Math.random().toString(36).slice(2)}.json`);

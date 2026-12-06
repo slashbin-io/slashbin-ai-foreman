@@ -82,8 +82,9 @@ export async function findPendingRevisions(
  * open issues cannot be read.
  */
 export async function blockedAmong(config: RepoConfig, issueNumbers: ReadonlyArray<number>, logger: Logger): Promise<number[]> {
+  const wanted = new Set(issueNumbers);
   return (await getOpenIssues(config.githubRepo, config.repoPath, logger))
-    .filter((i) => issueNumbers.includes(i.number) && hasLabel(i, config.github.blockedLabel))
+    .filter((i) => wanted.has(i.number) && hasLabel(i, config.github.blockedLabel))
     .map((i) => i.number);
 }
 
@@ -208,6 +209,7 @@ export async function findPRsNeedingReview(
         return null;
       }
       logger.info(`${config.name}: PR #${pr.number} was returned to review after its last verdict with no new commit — re-reviewing`);
+      return { prNumber: pr.number, prUrl: pr.url, issueNumbers: reviewable.map((i) => i.number), adopted: [], rejudge: true };
     }
 
     logger.info(

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type { DeploymentView, IssueTextRow } from "../code-host.js";
 import type { RepoConfig } from "../config.js";
 import { ghAsync } from "./gh.js";
+import { closedPrVersion, ghKeyed } from "./cache.js";
 import { branchPrefixOf, isForemanOwnedHead, isLegacyFeatureHead } from "../foreman-branch.js";
 
 /** `lastEditedAt` of issue `n` as GraphQL returns it: undefined when absent, null when never edited. Throws on a failed read. */
@@ -35,9 +36,11 @@ export async function deploymentsForSha(repoConfig: RepoConfig, sha: string): Pr
     ".[] | {id, environment} | @json"], repoConfig.repoPath)) as Array<{ id: number; environment: string }>;
   const out: DeploymentView[] = [];
   for (const d of rows) {
-    const status = jsonLines(await ghAsync(["api", `repos/${repoConfig.githubRepo}/deployments/${d.id}/statuses?per_page=1`, "--jq",
-      ".[0] // empty | {state, at: .created_at} | @json"], repoConfig.repoPath))[0] as { state: string; at: string } | undefined;
-    out.push({ environment: d.environment ?? "", state: (status?.state ?? "pending").toLowerCase(), at: status?.at ?? "" });
+    const statuses = (jsonLines(await ghAsync(["api", `repos/${repoConfig.githubRepo}/deployments/${d.id}/statuses?per_page=100`, "--jq",
+      ".[] | {state, at: .created_at} | @json"], repoConfig.repoPath)) as Array<{ state: string; at: string }>)
+      .map((x) => ({ state: x.state.toLowerCase(), at: x.at }));
+    const newest = statuses[0];
+    out.push({ environment: d.environment ?? "", state: newest?.state ?? "pending", at: newest?.at ?? "", statuses });
   }
   return out;
 }
@@ -66,7 +69,9 @@ export async function openPrsForBranch(repo: string, head: string, base: string,
 export async function closedPrsForBranch(repo: string, head: string, base: string, cwd: string): Promise<{
   number: number; url: string; mergedAt: string | null; headRefOid: string; closedAt: string | null;
 }[]> {
-  const json = await ghAsync([
+  // The fleet state holds only OPEN PRs, so it cannot answer this; it can say when a PR was last seen
+  // to close, and the answer cannot change before then: the read repeats only on that.
+  const json = await ghKeyed(`closed:${repo}:${head}:${base}`, async () => await closedPrVersion(repo), [
     "pr", "list",
     "--repo", repo,
     "--head", head,

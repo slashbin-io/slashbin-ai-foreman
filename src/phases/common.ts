@@ -18,12 +18,31 @@ import type { ForemanRuntime } from "../runtime.js";
 import { runnerName } from "../refusal.js";
 
 /**
+ * A policy block holds only the card that hit it: the `blocked` label, so no stage picks it up again until a person
+ * or the EM lifts it. Other cards, repos and seats keep running. A failed label write is logged, never thrown: the
+ * card still shows the note and the shared burst counter still counts it.
+ */
+export async function holdPolicyBlocked(repoConfig: RepoConfig, issueNumbers: ReadonlyArray<number>, limit: UpstreamLimit | undefined, logger: Logger): Promise<number[]> {
+  const held: number[] = [];
+  if (limit?.kind !== "policy_block") return held;
+  for (const n of issueNumbers) {
+    try { await codeHost().holdBlocker(repoConfig, n); held.push(n); } catch (err) {
+      logger.warn(`#${n}: could not label it ${repoConfig.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return held;
+}
+
+/**
  * Why a run stopped, worded for the card. Every stop — the first failure, a
  * runner usage limit, a GitHub rate limit — moves the card to Blocked so the
  * board shows it the moment it happens, not after retries run out. The next
  * attempt's session start moves the card back out on its own.
  */
 export function stoppedReason(what: string, result: { error?: string; upstreamLimit?: UpstreamLimit }, githubBlocked: boolean, attempt?: string): string {
+  if (result.upstreamLimit?.kind === "policy_block") {
+    return `${what} stopped: ${runnerName()} policy block (${result.upstreamLimit.reason}) — not retried; a person or the EM decides, then lifts the blocked label`;
+  }
   if (result.upstreamLimit) {
     const at = result.upstreamLimit.resetAtMs
       ? ` — resumes after ${new Date(result.upstreamLimit.resetAtMs).toISOString().slice(11, 16)}Z`
@@ -162,6 +181,15 @@ export async function notifyOnce(
   }
 }
 
+/** Tell observers one repo-level notice, once per (kind, repo). Resolves whether this call sent it. */
+export async function notifyRepoOnce(rt: ForemanRuntime, kind: string, repoConfig: RepoConfig, detail: string, logger: Logger): Promise<boolean> {
+  const key = `${kind}:${repoConfig.githubRepo}`;
+  if (rt.memory.observerEventsSent.has(key)) return false;
+  rt.memory.observerEventsSent.add(key);
+  await emit(rt, { kind: "repoNotice", repo: repoConfig.githubRepo, notice: kind, detail }, null, logger);
+  return true;
+}
+
 // Agent runs in flight: each run's controller → its repo name. Repos progress
 // CONCURRENTLY, so "the" in-flight run stopped being a single thing; a lone
 // `abortController` would have tracked whichever repo started last and let a
@@ -169,8 +197,32 @@ export async function notifyOnce(
 // not repo: a repo's lanes run side by side (see lanes.ts), so one repo can have
 // a build, a review and a release in flight at once, and a repo key would let
 // the first to finish erase the others from the shutdown drain.
+/** Process-wide: one SIGTERM stops every lane pass in the process. Set once a shutdown starts (see `orchestrator.ts`);
+ *  a stage entry and each later session of a multi-session pass check it before starting a NEW session. */
+let shutdownRequested = false;
+export function requestShutdown(): void {
+  shutdownRequested = true;
+}
+export function isShutdownRequested(): boolean {
+  return shutdownRequested;
+}
+
 /** Process-wide: the shutdown drain aborts every run in the process, whichever runtime started it. */
 export const activeRuns = new Map<AbortController, string>();
+
+/**
+ * Run `fn` as one of `repoName`'s in-flight runs: registered in `activeRuns` while it runs, so a shutdown whose drain
+ * window elapsed aborts it through the signal; unregistered on success or failure. Its result or rejection is `fn`'s.
+ */
+export async function asActiveRun<T>(repoName: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ac = new AbortController();
+  activeRuns.set(ac, repoName);
+  try {
+    return await fn(ac.signal);
+  } finally {
+    activeRuns.delete(ac);
+  }
+}
 
 // A PR sent back this many times is probably not converging: each round answers
 // the last finding and the reviewer finds a new one in the answer. The retry cap

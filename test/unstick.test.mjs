@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  UNSTICK_KINDS, UNSTICK_MAX_ATTEMPTS, derivedCandidates, needsCall, nextStep, handoffGiveUpComment, openEntry, unstickKey, releaseGateReason, releaseGateCandidateReason,
+  UNSTICK_KINDS, UNSTICK_MAX_ATTEMPTS, derivedCandidates, needsCall, nextStep, handoffGiveUpComment, openEntry, unstickKey, releaseGateReason, releaseGateCandidateReason, releaseNotBefore,
 } from "../dist/unstick.js";
 import { applyOutcome } from "../dist/phases/unstick.js";
 import { DEFAULT_BACKOFF } from "../dist/backoff.js";
@@ -31,6 +31,11 @@ test("the kinds are the EM contract, verbatim", () => {
     "epic-ready-to-close",
     "dependency-batch-loop",
     "unlinked-fix",
+    "epic-decompose",
+    "corrective-chain",
+    "check-defect",
+    "stalled",
+    "landed-changes-requested",
   ]);
   assert.equal(EM_UNSTICK_MAX_DURATION_MS, 20 * 60_000);
   assert.equal(emUnstickMaxDurationMs("skip"), 20 * 60_000);
@@ -113,13 +118,14 @@ test("unstickViaEm: unconfigured or tokenless is a failure, never a call", async
   }
 });
 
-test("buildEmEnv carries the EM token and no other agent's", () => {
+test("buildEmEnv carries the EM token and the read-pool keys, never the Foreman's", () => {
   process.env.EM_GITHUB_TOKEN = "em-token-not-real";
   process.env.FOREMAN_GITHUB_TOKEN = "fm-token-not-real";
   process.env.TECHLEAD_GITHUB_KEY = "tl-token-not-real";
   const env = buildEmEnv({ sessionEnv: [] });
   assert.equal(env.EM_GITHUB_TOKEN, "em-token-not-real");
-  assert.equal(env.TECHLEAD_GITHUB_KEY, undefined);
+  assert.equal(env.TECHLEAD_GITHUB_KEY, "tl-token-not-real"); // read-pool key, reads only
+  assert.equal(env.FOREMAN_GITHUB_TOKEN, undefined);
 });
 
 // The handoff watch (SLA-3693, 2026-11-05): the EM answered "invoked" to a
@@ -128,8 +134,9 @@ const H = { maxAttempts: UNSTICK_MAX_ATTEMPTS, handoff: { baseMs: 1_000, capMs: 
 const gate = { issue: 5, kind: "release-gate", reason: "at pr approved" };
 const at = (ms) => new Date(ms).toISOString();
 
-test("nextStep: an invoked handoff that never moved is called again on a growing window, then given up", () => {
+test("nextStep: an invoked blocker handoff that never moved is called again on a growing window, then given up", () => {
   const t0 = 1_000_000;
+  const gate = { issue: 5, kind: "deploy-failed", reason: "at pr approved" };
   let e = { ...gate, status: "pending", attempts: 0, since: at(t0) };
   assert.equal(nextStep(e, gate, t0, H), "call");
   e = applyOutcome(e, { kind: "invoked", detail: "handed to the PO" }, t0, DEFAULT_BACKOFF.upstream);
@@ -145,6 +152,19 @@ test("nextStep: an invoked handoff that never moved is called again on a growing
   assert.equal(nextStep(e, gate, t0 + 3_000 + 4_000, H), "give-up", "recalls spent: tell the owner");
   assert.equal(nextStep({ ...e, gaveUpAt: at(t0) }, gate, t0 + 1e9, H), "wait", "given up once, never again");
   assert.equal(nextStep(e, { ...gate, reason: "new" }, t0, H), "call", "a changed reason is a new question");
+});
+
+// #385: the release gate is a handoff, delivered once per reason.
+test("nextStep: a release gate the EM took is never asked again, never given up on; a new reason is one new call", () => {
+  const t0 = 1_000_000;
+  let e = { ...gate, status: "pending", attempts: 0, since: at(t0) };
+  assert.equal(nextStep(e, gate, t0, H), "call");
+  e = applyOutcome(e, { kind: "invoked", detail: "taken" }, t0, DEFAULT_BACKOFF.upstream);
+  for (const later of [1, 1_000, 1e6, 1e12]) assert.equal(nextStep(e, gate, t0 + later, H), "wait", `+${later} ms`);
+  assert.equal(nextStep({ ...e, recalls: 3, gaveUpAt: at(t0) }, gate, 1e12, H), "wait", "an entry the old watch gave up on stays quiet");
+  assert.equal(nextStep(e, { ...gate, reason: "at pr approved [labels: deliver-to-prod, pr approved]" }, t0 + 1, H), "call", "a new label or grant state is a new call");
+  const failed = { ...gate, status: "failed", attempts: 1, since: at(t0) };
+  assert.equal(nextStep(failed, gate, t0 + 1, H), "call", "a failed handoff keeps its capped retry");
 });
 
 test("nextStep: maxRecalls 0 keeps the old rule (an answer is final)", () => {
@@ -174,8 +194,8 @@ test("a refusal spends no attempt and waits for the stated reset, else the upstr
 });
 
 test("the handoff give-up comment names the owner, the kind and the last answer", () => {
-  const c = handoffGiveUpComment("ray", { kind: "release-gate", reason: "r", attempts: 3, since: "s", lastCallAt: "l", detail: "d" });
-  assert.match(c, /@ray/);
+  const c = handoffGiveUpComment("alice", { kind: "release-gate", reason: "r", attempts: 3, since: "s", lastCallAt: "l", detail: "d" });
+  assert.match(c, /@alice/);
   assert.match(c, /`release-gate`/);
   assert.match(c, /acted 3 times/);
 });
@@ -272,4 +292,59 @@ test("grantStateViaEm: exit 0 gives the trimmed stdout; non-zero, empty, tokenle
   } finally {
     if (saved !== undefined) process.env.EM_GITHUB_TOKEN = saved;
   }
+});
+
+// foreman#423: `**Release not before:** YYYY-MM-DD` re-calls the release gate when the date arrives.
+test("releaseNotBefore: parses the line; a missing line or a malformed or impossible date is null", () => {
+  assert.equal(releaseNotBefore("intro\n**Release not before:** 2026-12-01\nmore"), "2026-12-01");
+  assert.equal(releaseNotBefore("no such line"), null);
+  assert.equal(releaseNotBefore(""), null);
+  assert.equal(releaseNotBefore(undefined), null);
+  assert.equal(releaseNotBefore("**Release not before:** 12/01/2026"), null);
+  assert.equal(releaseNotBefore("**Release not before:** 2026-13-40"), null);
+  assert.equal(releaseNotBefore("**Release not before:** 2026-02-30"), null);
+});
+
+test("releaseGateReason: a future not-before is in the reason; on or after the date it reads release-date-reached, and an acted gate is called again", () => {
+  const labels = ["pr approved", "approved"];
+  const before = new Date("2026-11-30T23:59:59Z");
+  const onDay = new Date("2026-12-01T00:00:00Z");
+  const held = releaseGateReason(labels, null, "2026-12-01", before);
+  const open = releaseGateReason(labels, null, "2026-12-01", onDay);
+  assert.match(held, /\[not-before 2026-12-01\]$/);
+  assert.match(open, /\[release-date-reached 2026-12-01\]$/);
+  assert.doesNotMatch(open, /not-before/);
+  assert.notEqual(releaseGateReason(labels, null, null, before), open, "the reached reason differs from the no-date reason");
+  assert.doesNotMatch(releaseGateReason(labels, null, null, before), /not-before/, "no line: no suffix");
+  const acted = { issue: 5, kind: "release-gate", reason: held, status: "invoked", attempts: 1, since: "t", lastCallAt: new Date(0).toISOString(), recalls: 2 };
+  assert.equal(nextStep(acted, { issue: 5, kind: "release-gate", reason: held }, 1, H0), "wait");
+  assert.equal(nextStep(acted, { issue: 5, kind: "release-gate", reason: open }, 1, H0), "call");
+});
+
+test("releaseGateReason: a date added to an already-answered card, then passed, never restores the answered reason", () => {
+  const labels = ["approved", "pr approved"];
+  const answered = releaseGateReason(labels, '{"granted": true}');
+  const acted = { issue: 7, kind: "release-gate", reason: answered, status: "invoked", attempts: 1, since: "t", lastCallAt: new Date(0).toISOString(), recalls: 2 };
+  const held = releaseGateReason(labels, '{"granted": true}', "2026-12-08", new Date("2026-12-01T00:00:00Z"));
+  const reached = releaseGateReason(labels, '{"granted": true}', "2026-12-08", new Date("2026-12-08T00:00:00Z"));
+  assert.notEqual(reached, answered);
+  assert.notEqual(reached, held);
+  assert.doesNotMatch(reached, /not-before/);
+  assert.equal(nextStep({ ...acted, reason: held }, { issue: 7, kind: "release-gate", reason: reached }, 1, H0), "call");
+});
+
+test("releaseGateCandidateReason: a null grant read keeps the prior reason but the not-before part still follows the date", () => {
+  const labels = ["pr approved"];
+  const before = new Date("2026-11-30T00:00:00Z");
+  const after = new Date("2026-12-02T00:00:00Z");
+  const prior = releaseGateCandidateReason(labels, '{"granted": true}', undefined, "2026-12-01", before);
+  assert.match(prior, /\[grant: .*\] \[not-before 2026-12-01\]$/);
+  assert.equal(releaseGateCandidateReason(labels, null, prior, "2026-12-01", before), prior, "flaky grant read: unchanged");
+  const later = releaseGateCandidateReason(labels, null, prior, "2026-12-01", after);
+  assert.match(later, /\[release-date-reached 2026-12-01\]$/);
+  assert.doesNotMatch(later, /not-before/);
+  assert.equal(later.match(/release-date-reached/g).length, 1, "one date part");
+  assert.match(later, /\[grant: /, "grant part kept");
+  assert.equal(releaseGateCandidateReason(labels, null, later, "2026-12-01", after), later, "reached is stable pass to pass");
+  assert.equal(releaseGateCandidateReason(labels, null, prior, undefined, after), prior, "unreadable body keeps the prior part");
 });

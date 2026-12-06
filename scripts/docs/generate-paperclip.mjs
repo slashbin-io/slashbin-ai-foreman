@@ -98,8 +98,10 @@ const WHEN = {
   released: "That release pull request merges to the production branch.",
   inProduction: "Promotion finds the issue's work already on the production branch, with no release pull request left to merge.",
   releaseQueued: "With the release stage on: promote lists the issue in the release pull request it owns (`ready for prod release` → `release pending`). The Tech Lead approves it, the SRE deploys it, and the SRE verifies production next.",
+  releaseVerifyWait: "The release merged and its deploy verified, but the SRE's production check names a later time it can finish (`wait-until`): said once per time, with the reason; the card stays where it is and nothing is needed from anyone.",
   prodHeld: "The release merged to the production branch but its prod verification (or its 30-minute soak) held or failed: the issue is reopened if it was closed and re-verified on a back-off.",
   prodVerified: "The SRE verified the release in production: the Foreman tags the merge commit and closes the issue with one comment.",
+  prodExpired: "A shipped hold reached its maximum age with production still unverified: the Foreman files a follow-up, then closes the issue with one comment saying verification is unresolved.",
   releaseClosed: "That release pull request is closed without merging; the task stays in review until the next one.",
   backoffPause: "A GitHub or Claude limit pauses the build in progress.",
   backoffResume: "The build in progress resumes after that limit clears.",
@@ -148,6 +150,7 @@ const STAGE_WHEN = {
   awaitingRelease: "In an open release pull request a person merges (the release stage is off); waiting for the release to merge.",
   releasing: "In the release pull request the Foreman owns (`release pending`): Tech Lead approval, SRE deploy and prod verification.",
   awaitingSignoff: "In the release pull request the Foreman owns, but its `foreman/em-sign-off` status is failing: an issue in it lacks `ready for prod release`. The EM signs it off or takes it out of the release.",
+  releaseParked: "Parked: the release PR the Foreman owns carries it, but a stop holds it (`blocked` on a `release pending` issue). It has no maximum age and nothing here promotes, merges or grants it. It returns to Releasing, once, when the `blocked` label is lifted.",
   prodVerifyHeld: "Merged to production, but prod verification held (`prod verification held`); the SRE re-verifies it on a back-off.",
   needsRuling: "Paused for the EM's ruling: a revision (the ruling comment on the PR resumes it), or a skip out of attempts (a person changing the issue resumes it; an agent's edit or label buys one session).",
   blocked: "Needs a person: the issue is labelled `blocked`, or the Foreman declined it or ran out of retries.",
@@ -512,7 +515,9 @@ carries none: the session runs on the seat that already holds the card. On a car
 owns (\`ownsCards\`), the description gets the same action as a third line,
 \`Next: <role name> — <action>\`. SLA-1550 (2026-10-15): a card reached the EM at
 \`pendingVerification\` saying only "Dev verification passed" and "approved", and the release
-gate sat.
+gate sat. A card at \`pendingVerification\` whose issue carries the shipped-dark label gets a
+variant (\`shippedDark\`): the code is in production with its flag off, so the action is to hold it
+on its enablement, naming the step and its owner, and to sign it when that step is done.
 
 ### Live sessions
 
@@ -555,11 +560,13 @@ Release the block on GitHub, where the Foreman looks, and the card follows on it
 A card labelled ${code(HUMAN_HOLD_LABEL)} waits on a person, not on a stage's owner. The plugin
 never reads GitHub; the work source's cards carry each open issue's labels, and the card sync
 (\`syncCard\` in \`snapshot-sync.ts\`, with \`ownsCards\` on) asks \`assigneeFor(cfg, { labels, repo })\` in
-\`board.ts\` who holds a card that is in no lifecycle stage. A closed card stays nobody's.
+\`board.ts\` who holds a card that is in no lifecycle stage, or at the \`blocked\` stage with a
+\`personHoldLabels\` label. A closed card stays nobody's.
 
 | The item | Assignee |
 |---|---|
 | labelled ${code(HUMAN_HOLD_LABEL)} | the Paperclip user \`humanUserId\` |
+| at the \`blocked\` stage, labelled with a key of \`personHoldLabels\` | that label's user (the first in config order when several match); the label or \`blocked\` coming off returns the card to its normal placement |
 | anything else | no assignment: the stage's owner holds it |
 
 Paperclip allows one assignee, so the answer sets \`assigneeUserId\` and leaves

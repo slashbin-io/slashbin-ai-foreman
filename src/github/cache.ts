@@ -4,7 +4,10 @@ import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import { fleetState } from "../github-state.js";
 import { ghAsync } from "./gh.js";
-import { isForemanOwnedHead } from "../foreman-branch.js";
+import { isForemanFeatureHead } from "../foreman-branch.js";
+import { clearReadMemo } from "../read-memo.js";
+import { apiEndpoint } from "../gh-usage.js";
+import { dropSweepSnapshot } from "./sweep-snapshot.js";
 import type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 export type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 
@@ -67,6 +70,8 @@ class ReadCache {
    * cycle re-read the reviews of every open feature PR waiting on a human.
    */
   readonly freshReviews = new Map<string, { key: string; fresh: boolean }>();
+  /** `sweepOpenPrStates` results per repo and base branch, replayed while nothing they depend on moved. Cleared by a write to the repo that can change PR state (`sweepEvictionFor`). */
+  readonly sweeps = new Map<string, { key: string; at: number; prs: { number: number; headRefName: string; isDraft: boolean; mergeStateStatus: string }[] }>();
 }
 export const reads = new ReadCache();
 
@@ -86,32 +91,118 @@ export function configureIssueCache(opts: { ttlMs?: number; snapshotLimit?: numb
 }
 
 /**
+ * Whether a gh invocation only reads. `gh api` is a read unless it names a non-GET method (`-X`, `--method`),
+ * sends fields without a method (gh then POSTs), or posts a GraphQL mutation. Anything else outside the list/view
+ * family is treated as a write: a wrong "write" only costs one extra read.
+ */
+export function isGhRead(args: string[]): boolean {
+  if (args[0] !== "api") return ["list", "view", "diff", "checks", "status"].includes(args[1]);
+  let method: string | undefined;
+  let fields = false;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-X" || a === "--method") method = args[i + 1];
+    else if (a.startsWith("-X") && a.length > 2) method = a.slice(a[2] === "=" ? 3 : 2);
+    else if (a.startsWith("--method=")) method = a.slice(9);
+    // A payload flag in every spelling gh accepts: `-f x`, `-fx`, `-f=x`, `--field x`, `--field=x` (and -F, --raw-field,
+    // --input). Any of them makes a method-less `gh api` a POST.
+    else if (/^-[fF]/.test(a) || /^--(?:field|raw-field|input)(?:=|$)/.test(a)) fields = true;
+  }
+  if (method !== undefined) return method.toUpperCase() === "GET";
+  if (args[1] === "graphql") return !args.some((a) => /\bmutation\b/.test(a));
+  return !fields;
+}
+
+/**
+ * `gh pr`/`gh issue` options whose value is free text, so it may itself start with `-R` or read `--repo`. Only flags
+ * that take a value on every subcommand that has them (`gh help pr merge`: `-m` is the boolean `--merge`, so it is out).
+ */
+const GH_TEXT_VALUE_FLAGS = new Set(["--title", "-t", "--body", "-b", "--subject", "--body-file", "-F", "--jq", "-q", "--template", "-T", "--search", "-S"]);
+/** `--comment`/`-c` is a closing comment's text on `pr close` and `issue close`, but the boolean "comment" verdict on `pr review`. */
+const takesValue = (args: string[], flag: string): boolean =>
+  GH_TEXT_VALUE_FLAGS.has(flag) || ((flag === "--comment" || flag === "-c") && !(args[0] === "pr" && args[1] === "review"));
+
+/**
+ * The repo a `gh` subcommand targets, in every spelling gh accepts: `--repo o/r`, `--repo=o/r`, `-R o/r`, `-Ro/r`,
+ * `-R=o/r`. `undefined` when none is given (gh then uses the current directory's repo, which this process cannot name).
+ * The value of a free-text option is skipped, and an attached `-R` must be `owner/name`: `--title "-Release fixes"`
+ * is not a selector.
+ */
+export function ghRepoArg(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (takesValue(args, a)) { i++; continue; }
+    if (a === "--repo" || a === "-R") return args[i + 1];
+    if (a.startsWith("--repo=")) return a.slice(7);
+    const attached = /^-R=?([^\s/=-][^\s/]*\/[^\s/]+)$/.exec(a);
+    if (attached) return attached[1];
+  }
+  return undefined;
+}
+
+/**
+ * REST writes that cannot change an open PR's merge state, its base or the open-PR set: comments (the record
+ * store's marker comments are most of them), a new issue, a label definition. Anything else under `repos/:repo/`
+ * may (a merge, a ref, a status, an issue PATCH that closes a PR by number, a label a CI workflow keys on).
+ */
+const SWEEP_NEUTRAL_REST = /^repos\/[^/]+\/[^/]+\/(?:issues\/\d+\/comments|issues\/comments\/\d+|issues|labels(?:\/[^/]+)?)$/;
+/** `gh` subcommands that write only a comment, an issue or a label definition. */
+const SWEEP_NEUTRAL_CLI = new Set(["issue comment", "issue create", "pr comment", "label create", "label edit"]);
+
+/**
+ * Which replayable sweep results (`sweepOpenPrStates`) a gh write can make stale: none (`null`, a read or a
+ * comment-only write), one repo's, or every repo's when the write names no repo (a GraphQL mutation).
+ * 2026-11-29: every explicit-method `gh api` write cleared every repo's sweep, so ~146 record-comment PATCHes an
+ * hour kept the replay cold fleet-wide and `pr list` from the sweep stayed the top GraphQL caller (681/h). What the
+ * fleet state and the base gate already watch (a PR's update time, the base head) still re-reads on its own.
+ */
+export function sweepEvictionFor(args: string[]): string | "all" | null {
+  if (isGhRead(args)) return null;
+  if (args[0] === "api") {
+    const path = apiEndpoint(args.slice(1))?.replace(/^\//, "").split("?")[0] ?? "";
+    if (SWEEP_NEUTRAL_REST.test(path)) return null;
+    const m = /^repos\/([^/]+\/[^/]+)(?:\/|$)/.exec(path);
+    return m ? m[1] : "all";
+  }
+  if (SWEEP_NEUTRAL_CLI.has(`${args[0]} ${args[1]}`)) return null;
+  return ghRepoArg(args) ?? "all";
+}
+
+/**
  * Drop a repo's cached snapshot when a command mutates issue state, so a later
  * phase re-reads what this cycle just wrote. Keyed off the `--repo` argument;
  * `list`/`view` are reads and left alone.
  */
 export function invalidateSnapshotIfMutating(args: string[]): void {
-  const repoIdx = args.indexOf("--repo");
-  const repo = repoIdx >= 0 ? args[repoIdx + 1] : undefined;
+  // The short read memo (src/read-memo.ts) never outlives a write; reads leave it alone.
+  if (!isGhRead(args)) clearReadMemo();
+  const repo = ghRepoArg(args);
 
   // `gh api --method POST/PATCH/PUT/DELETE` can label, merge, or retarget
   // anything, and the URL shape varies too much to attribute reliably. Clear
-  // everything — conservative, and a cache miss only costs one request.
-  const methodIdx = args.indexOf("--method");
-  if (args[0] === "api" && methodIdx >= 0 && args[methodIdx + 1] !== "GET") {
+  // the issue and PR snapshots everywhere — conservative, and a cache miss only
+  // costs one request. The sweep replay is scoped (`sweepEvictionFor`): it is
+  // the expensive read, and the record store PATCHes a comment ~150 times an hour.
+  if (args[0] === "api" && !isGhRead(args)) {
     reads.issues.clear();
     reads.prs.clear();
-    const m = /^repos\/([^/]+\/[^/]+)\//.exec(args.find((a) => a.startsWith("repos/")) ?? "");
+    const target = sweepEvictionFor(args);
+    if (target === "all") { reads.sweeps.clear(); dropSweepSnapshot(); }
+    else if (target) dropSweeps(target);
+    const m = /^repos\/([^/]+\/[^/]+)\//.exec(apiEndpoint(args.slice(1))?.replace(/^\//, "") ?? "");
     if (m) fleetState.markRepoDirty(m[1]);
     else fleetState.markAllDirty();
     return;
   }
 
-  if (!repo) return;
-
   // Read-only subcommands leave state alone; everything else may change it.
-  const READ_ONLY = new Set(["list", "view", "diff", "checks", "status"]);
-  if (READ_ONLY.has(args[1])) return;
+  if (isGhRead(args)) return;
+
+  // The sweep replay is evicted before the repo check: a write that names no repo may have changed any repo's PRs.
+  const target = sweepEvictionFor(args);
+  if (target === "all") { reads.sweeps.clear(); dropSweepSnapshot(); }
+  else if (target) dropSweeps(target);
+  if (!repo) return;
 
   fleetState.markRepoDirty(repo);
   if (args[0] === "issue") reads.issues.delete(repo);
@@ -215,7 +306,15 @@ export function hasLabel(issue: IssueSnapshot, name: string): boolean {
  */
 export function forgetOpenPrs(repo: string): void {
   reads.prs.delete(repo);
+  reads.issues.delete(repo);
+  dropSweeps(repo);
   fleetState.markRepoDirty(repo);
+}
+
+/** Forget a repo's replayable sweep results (every base branch). */
+export function dropSweeps(repo: string): void {
+  for (const k of [...reads.sweeps.keys()]) if (k.startsWith(`${repo}\u0000`)) reads.sweeps.delete(k);
+  dropSweepSnapshot(repo);
 }
 
 /** Every open PR in the repo, from cache when warm. */
@@ -274,13 +373,13 @@ export async function findOpenPrs(
 }
 
 /**
- * Open PRs into `config.baseBranch` whose head is Foreman-owned (branchPrefix, or the legacy
- * featureBranch), newest first. The ONE way the Foreman finds its own PRs (#208): a human-named
+ * Open feature PRs into `config.baseBranch`: a Foreman-owned head (branchPrefix, or the legacy
+ * featureBranch) that is not the sync branch (`isForemanFeatureHead`), newest first. The ONE way the Foreman finds its own PRs (#208): a human-named
  * head never appears here, so nothing downstream can revise, reconcile or push to it.
  */
 export async function findOpenForemanPrs(config: RepoConfig, limit?: number): Promise<PrSnapshot[]> {
   const matches = (await getOpenPrs(config.githubRepo, config.repoPath))
-    .filter((p) => p.baseRefName === config.baseBranch && isForemanOwnedHead(config, p.headRefName));
+    .filter((p) => p.baseRefName === config.baseBranch && isForemanFeatureHead(config, p.headRefName));
   return limit === undefined ? matches : matches.slice(0, limit);
 }
 
@@ -290,7 +389,7 @@ export async function knownOpenForemanPr(
 ): Promise<{ number: number; url: string; headRefOid: string; headRefName: string } | undefined> {
   if (reads.ttlMs <= 0 || !fleetState.isEnabled(config.githubRepo)) return undefined;
   const pr = (await fleetState.openPrs(config.githubRepo))
-    .find((p) => p.baseRefName === config.baseBranch && isForemanOwnedHead(config, p.headRefName));
+    .find((p) => p.baseRefName === config.baseBranch && isForemanFeatureHead(config, p.headRefName));
   return pr ? { number: pr.number, url: pr.url, headRefOid: pr.headRefOid, headRefName: pr.headRefName } : undefined;
 }
 
@@ -298,7 +397,7 @@ export async function knownOpenForemanPr(
 export async function openForemanPrVersion(config: RepoConfig): Promise<string | null> {
   if (reads.ttlMs <= 0 || !fleetState.isEnabled(config.githubRepo)) return null;
   const pr = (await fleetState.openPrs(config.githubRepo))
-    .find((p) => p.baseRefName === config.baseBranch && isForemanOwnedHead(config, p.headRefName));
+    .find((p) => p.baseRefName === config.baseBranch && isForemanFeatureHead(config, p.headRefName));
   return pr ? `${pr.number}:${pr.headRefOid}@${pr.updatedAt}` : null;
 }
 
@@ -317,6 +416,32 @@ export async function knownOpenPr(
   const pr = (await fleetState.openPrs(repo)).find((p) => p.headRefName === head && p.baseRefName === base);
   return pr ? { number: pr.number, url: pr.url, headRefOid: pr.headRefOid } : undefined;
 }
+
+/**
+ * True when the fleet state AUTHORITATIVELY says no PR is open `head → base`: it is on for the repo,
+ * was brought up to date for this read (a repo this process wrote to is re-read first), and holds fewer
+ * PRs than one page, so the list cannot have been cut short. False is "ask GitHub", as in `knownOpenPr`.
+ * Only for a caller whose wrong "none" costs nothing it cannot afford (branch deletion, which also
+ * needs the head to equal a merged PR's); never for one that would open a PR on it.
+ */
+export async function knownNoOpenPr(repo: string, head: string, base: string): Promise<boolean> {
+  if (reads.ttlMs <= 0 || !fleetState.isEnabled(repo)) return false;
+  const prs = await fleetState.openPrs(repo);
+  if (prs.length >= STATE_PR_PAGE) return false;
+  return !prs.some((p) => p.headRefName === head && p.baseRefName === base);
+}
+
+/**
+ * True when the fleet state AUTHORITATIVELY says the repo has no open PR at all (same bar as `knownNoOpenPr`).
+ * False is "ask GitHub". Lets a per-PR sweep skip the many repos with nothing to sweep.
+ */
+export async function knownNoOpenPrs(repo: string): Promise<boolean> {
+  if (reads.ttlMs <= 0 || !fleetState.isEnabled(repo)) return false;
+  return (await fleetState.openPrs(repo)).length === 0;
+}
+
+/** The fleet state reads this many open PRs per repo; a view that full may be missing some. */
+const STATE_PR_PAGE = 100;
 
 /**
  * Deep reads keyed on what the fleet state says about the repo, so they repeat
@@ -340,6 +465,14 @@ export async function openPrVersion(repo: string, head: string, base: string): P
   if (reads.ttlMs <= 0 || !fleetState.isEnabled(repo)) return null;
   const pr = (await fleetState.openPrs(repo)).find((p) => p.headRefName === head && p.baseRefName === base);
   return pr ? `${pr.number}:${pr.headRefOid}@${pr.updatedAt}` : null;
+}
+
+/** Every open PR's number, head commit and last update, or null when the state cannot vouch (off, or the list may be cut short). */
+export async function openPrsVersion(repo: string): Promise<string | null> {
+  if (reads.ttlMs <= 0 || !fleetState.isEnabled(repo)) return null;
+  const prs = await fleetState.openPrs(repo);
+  if (prs.length >= STATE_PR_PAGE) return null;
+  return prs.map((p) => `${p.number}:${p.headRefOid}@${p.updatedAt}`).join(",");
 }
 
 /** Changes whenever a PR in the repo was seen merged or closed, or null when the state is off. */

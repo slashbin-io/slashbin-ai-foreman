@@ -40,6 +40,7 @@ its own section contents and links back here.
 | [Running the daemon](running.md) | How do I start, stop, inspect, and restart it? How do retries and GitHub API use work? |
 | [Repos and labels](config-guide.md) | How do single-repo and multi-repo configs work? How do I use my own labels and branches, or a config profile? |
 | [Configuration reference](configuration.md) *(generated)* | What does each setting mean, what is its default, and which environment variable overrides it? |
+| [External plugins and the change signal](plugins.md) | How do I load a plugin from outside this repo, cut idle polling with a change signal, or slow one lane down? |
 | [Pipeline](pipeline.md) | Which stages run, what do they require, and how do lanes and custom gates work? |
 | [Review](review.md) | How does the Tech Lead review and merge? How are missing outcome labels and deliberate holds handled? |
 | [Lifecycle reference](lifecycle.md) *(generated)* | What state is an issue in, what moves it, how is a Blocked card released, and what constitutes a verified release? |
@@ -70,12 +71,15 @@ instructions, see [implement](../skills/implement/SKILL.md) and
 | `npm run paperclip:register` | Register Foreman and configured roles in Paperclip; write their IDs into the local config. |
 | `npm run paperclip:doctor` | Check the Paperclip integration read-only; exit nonzero on a FAIL. |
 | `npm run metrics:report` | Read the metrics log (`-- --repo`, `--issue`, `--since <days>`, `--json`). See [metrics](metrics.md). |
+| `npm run metrics:runs` / `npm run metrics:blocked` | Every agent run in a window, and each card's blocked hours per week, as JSON (`-- --from <iso> --to <iso> --json`). See [metrics](metrics.md). |
+| `node dist/cli.js stalls --json` | Read-only: unresolved stalls on the open issues. |
+| `npm run schemas` | Build, then regenerate the contract JSON schemas. |
 | `npm test` | Build, then run the tests in `test/` with `FOREMAN_STATE_DIR` set to a temp directory. |
 | `npm run acceptance` | Build, then run every script in `scripts/acceptance/` (fakes and temp dirs only). Include it beside `npm test` in a PR's Run evidence. |
 | `npm run docs:generate` / `npm run docs:check` | Rebuild generated references, or check whether they are current. Build first. |
 
 CLI: `node dist/cli.js [--config <path>] [--repo <name>] [--once]`; use `--help`
-for usage. Repo and package names differ: the package and executable are
+for usage (it also lists the subcommands). Repo and package names differ: the package and executable are
 `slashbin-ai-agent`.
 
 ## Skills in this repo

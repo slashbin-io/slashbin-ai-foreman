@@ -9,14 +9,17 @@ import type { BlockKind } from "../unblock.js";
 import { emit, advance } from "../work-source.js";
 import { roleFor } from "../plugins/registry.js";
 import type { VerifyResult } from "../plugins/contract.js";
-import { applyQaGate, postMergeQaNeeded, postMergeQaState, qaApplies, qaBeforeMergeApplies, realQaDeps } from "../qa-report.js";
+import { applyQaGate, isDeliveredVerdict, postMergeQaNeeded, postMergeQaState, qaApplies, qaBeforeMergeApplies, realQaDeps } from "../qa-report.js";
 import { isUpstreamBlocked } from "../upstream-backoff.js";
-import { fieldTable, type VerifyHold } from "../issue-records.js";
+import { fieldTable, holdOrigin, type VerifyHold } from "../issue-records.js";
+import { report as reportStall, resolve as resolveStall, type StallTable } from "../stall-clock.js";
+import { clearCheckPass, deferredCheck, recordCheckFailure, releasedByDefect, releasedIssues, resolveFreedStalls, syncCheckDefects, type CheckDefect } from "./check-defect.js";
 import { handoffSubject } from "../unstick.js";
 import { BackoffTracker, DEFAULT_BACKOFF, backoffDelay, formatWait, type BackoffConfig } from "../backoff.js";
 import { CycleEvent, activeRuns, baseAdvancedSince, issueEditedSince, itemOf, releaseIfResolved } from "./common.js";
 import { codeHost } from "../plugins/registry.js";
 import type { ForemanRuntime } from "../runtime.js";
+import { newRunId, NO_RESULT, stamp, type SessionEnd } from "../session-run.js";
 
 /**
  * Whether new commits on base may reopen an exhausted hold. Not one the SRE
@@ -39,9 +42,19 @@ export const SRE_LOGIN = "slashbin-sre";
 /** A deployment environment that is dev: Railway posts `<project> / development` (or `dev`). */
 export const isDevEnvironment = (environment: string): boolean => /(^|\/\s*)(dev|development)\s*$/i.test(environment);
 
+/** A deployment status that says a deploy ran (or is running) rather than one that ended badly: it counts as an attempt. */
+const ATTEMPT_STATES = new Set(["success", "in_progress", "queued", "pending"]);
+
 /**
- * The merge's newest dev deployment is SUCCESS and reached it after the hold: the environment was repaired
- * (a redeploy, a rebuilt commit) with no change to the spec or the base branch. Pure.
+ * The merge's dev environment was given a new chance after the hold, with no change to the spec or the base branch.
+ * Pure. Two shapes count:
+ *  - the newest dev deployment is SUCCESS and reached it after the hold (a redeploy, a rebuilt commit);
+ *  - a dev deployment's status history holds a `success`, `in_progress`, `queued` or `pending` entry created after the
+ *    hold: a redeploy of the same SHA began. Railway reuses the one GitHub deployment for every deploy of a SHA and
+ *    can write a stale `failure` after the redeploy it reports SUCCESS (SLA-4625, 2026-11-12: a `failure` 4s after
+ *    Railway's SUCCESS), so the newest status cannot say how the redeploy ended. The Foreman reads no Railway; this
+ *    releases the hold to a forced SRE re-verify, which does, and a genuinely failed redeploy fails there and re-holds.
+ * A failure alone after the hold, no deployments, and an unreadable `heldAt` never release (unknown never releases).
  */
 export function devDeployRepaired(deployments: readonly DeploymentView[], heldAtIso: string): boolean {
   const heldAt = Date.parse(heldAtIso);
@@ -49,7 +62,8 @@ export function devDeployRepaired(deployments: readonly DeploymentView[], heldAt
   const dev = deployments.filter((d) => isDevEnvironment(d.environment) && !Number.isNaN(Date.parse(d.at)));
   if (dev.length === 0) return false;
   const newest = dev.reduce((a, b) => (Date.parse(b.at) > Date.parse(a.at) ? b : a));
-  return newest.state === "success" && Date.parse(newest.at) > heldAt;
+  if (newest.state === "success" && Date.parse(newest.at) > heldAt) return true;
+  return dev.some((d) => (d.statuses ?? []).some((s) => ATTEMPT_STATES.has(s.state) && Date.parse(s.at) > heldAt));
 }
 
 const EVIDENCE_HEADING = /^\s*## Dev Verification Evidence\b/;
@@ -96,6 +110,30 @@ export async function deployHoldFacts(repoConfig: RepoConfig, h: VerifyHold): Pr
 /** The files a PR touched, for the EM's call; an unreadable list throws and fails the pass (EM#1244 f5). */
 async function prFilesTouched(repoConfig: RepoConfig, pr: number, vlog: Logger): Promise<string[]> {
   return (await codeHost().prChangedFiles(repoConfig.githubRepo, pr, repoConfig.repoPath, vlog)).slice(0, 40);
+}
+
+/**
+ * Whether an issue that corrects `holder` (`CodeHost.correctorsOf`: blocked-by, sub-issue, legacy title) had its PR
+ * merged into the base branch after `heldAt`. A corrective merged before the hold changed nothing the verdict saw, an
+ * unmerged one has not landed, and an unrelated base commit is `baseAdvanced`'s. Undefined when the relation cannot be
+ * read: unknown never unblocks. The merge scan sees the newest merged PRs only, so a corrective older than that window
+ * is never found (it would long predate any hold still waiting).
+ */
+export async function correctionMergedSince(repoConfig: RepoConfig, holder: number, heldAt: string, logger: Logger): Promise<boolean | undefined> {
+  const since = Date.parse(heldAt);
+  if (Number.isNaN(since)) return undefined;
+  let fixes: number[];
+  try {
+    fixes = await codeHost().correctorsOf(repoConfig, holder, logger);
+    // A blocker in another repo is a corrective too: its closing as completed is its merge.
+    if (await codeHost().foreignBlockerClosedSince(repoConfig, holder, since)) return true;
+  } catch (err) {
+    logger.warn(`#${holder}: its corrections could not be read (${(err instanceof Error ? err.message : String(err)).split("\n")[0]}) — a merged fix is not known`);
+    return undefined;
+  }
+  if (fixes.length === 0) return false;
+  const merged = await codeHost().findIssuesMergedToBase(repoConfig, fixes, logger);
+  return merged.some((m) => Date.parse(m.mergedAt) > since);
 }
 
 export function reopensOnBaseAdvance(reason: string): boolean {
@@ -184,16 +222,25 @@ export function verifyHoldPlan(reason: string): { kind: "defer" } | { kind: "wai
  * is built on top. A merge holds while the SRE has it: not yet verified, or
  * held and still retrying. It frees the repo once its attempts are spent (it
  * waits on a person) or it waits on a named time, so one stuck verification
- * never stalls every issue behind it.
+ * never stalls every issue behind it. A `verify-deferred` stall that StallClock has escalated frees it too: one broken
+ * checker must not stall the repo (slashbin-ai-foreman#350, #376). So does a `filed` check-defect that lists the issue and
+ * names the check it is held on (#366): its defect card blocks it; any other hold on it stands.
  */
 export function devVerifyHolding(
   merged: readonly number[],
   held: Readonly<Record<number, VerifyHold>>,
   maxAttempts: number,
+  stalls: StallTable = {},
+  checkDefects: Readonly<Record<string, CheckDefect>> = {},
 ): number | null {
+  const released = releasedIssues(checkDefects);
   for (const n of [...merged].sort((a, b) => a - b)) {
     const h = held[n];
     if (h && (h.attempts >= maxAttempts || h.retryAt)) continue;
+    const deferred = stalls[n]?.["verify-deferred"];
+    if (deferred?.state === "escalated") continue;
+    // A charged verification hold (h) stands: the defect frees only an issue held on the deferred check alone.
+    if (!h && releasedByDefect(released, n, deferredCheck(deferred))) continue;
     return n;
   }
   return null;
@@ -249,19 +296,29 @@ export function evidenceLinks(summary: string, max = 8): string[] {
  * One PR per pass, oldest issue first. A PR is skipped while ANY of its issues
  * is held within its retry window or has spent its attempts: the SRE verifies
  * the PR, not the issue, so one held issue holds its PR. The Nth failed attempt
- * waits backoffDelay(N, retry) from when it was held.
+ * waits backoffDelay(N, retry) from when it was held. A PR whose issues all carry an escalated `verify-deferred` stall (or one a filed defect released)
+ * comes after every other PR: it is re-asked only when no other PR awaits verification,
+ * so later merges are still verified (slashbin-ai-foreman#350).
  */
 export function pickVerifyTarget(
   refs: ReadonlyArray<{ issueNumber: number; prNumber: number }>,
   held: Readonly<Record<number, VerifyHold>>,
   now: number,
   retry: BackoffConfig["verifyRetry"] = DEFAULT_BACKOFF.verifyRetry,
+  stalls: StallTable = {},
 ): { prNumber: number; issueNumbers: number[] } | null {
   const byPr = new Map<number, number[]>();
   for (const r of [...refs].sort((a, b) => a.issueNumber - b.issueNumber)) {
     byPr.set(r.prNumber, [...(byPr.get(r.prNumber) ?? []), r.issueNumber]);
   }
-  for (const [prNumber, issueNumbers] of byPr) {
+  // Known to defer on a check: escalated, or released by a filed defect (its stall resolved, the check kept in evidence).
+  // Either way it must not keep the front of the queue and starve a PR that has not deferred.
+  const escalated = (issueNumbers: readonly number[]): boolean => issueNumbers.every((n) => {
+    const s = stalls[n]?.["verify-deferred"];
+    return s?.state === "escalated" || (s?.state === "resolved" && (s.evidence ?? []).some((e) => e.startsWith("check ")));
+  });
+  const ordered = [...byPr].filter(([, ns]) => !escalated(ns)).concat([...byPr].filter(([, ns]) => escalated(ns)));
+  for (const [prNumber, issueNumbers] of ordered) {
     const waiting = issueNumbers.some((n) => {
       const h = held[n];
       if (!h) return false;
@@ -275,6 +332,12 @@ export function pickVerifyTarget(
   }
   return null;
 }
+
+/**
+ * How often each repo's merged PRs are read for an EM QA re-run request. 2026-11-14: reading them
+ * every 60 s pass was 245 of ~2,560 gh calls/hr; a re-run request waits at most this long.
+ */
+export const QA_RERUN_POLL_MS = 5 * 60_000;
 
 /**
  * The EM's QA re-run (slashbin-ai-foreman#158): an issue at `pr approved`, not yet authorized for production,
@@ -324,11 +387,16 @@ export async function tryVerify(
   if (!verifier) return false;
   if (isUpstreamBlocked("github")) return false;
   const repoName = repoConfig.name;
+  const vlog = logger.child({ cycle: cycleNumber, repo: repoName, phase: "verify" });
+  // Read a filed check-defect back on every verify pass (discovery and closure), even while verification is backed off or no build is eligible (#366). Dark: nothing.
+  await syncCheckDefects(rt, repoConfig, vlog).catch((err) => vlog.warn(`check-defects not read (${String(err).split("\n")[0]})`));
   if (rt.memory.verifyDefer.waiting(repoName)) return false;
   const { verifyRetry, agentUnavailable } = config.backoff;
-  const vlog = logger.child({ cycle: cycleNumber, repo: repoName, phase: "verify" });
 
-  if ((await qaApplies(repoConfig, config)) === true) await takeQaRerunRequests(rt, repoConfig, config, vlog);
+  if (Date.now() >= (rt.memory.qaRerunDueAt.get(repoConfig.name) ?? 0) && (await qaApplies(repoConfig, config)) === true) {
+    rt.memory.qaRerunDueAt.set(repoConfig.name, Date.now() + QA_RERUN_POLL_MS);
+    await takeQaRerunRequests(rt, repoConfig, config, vlog);
+  }
   const awaiting = await codeHost().findIssuesAwaitingVerify(repoConfig, vlog);
   // The holds of the issues this pass looks at: the ones awaiting verification, and the repo's other open
   // issues, whose holds are stale. An issue whose record cannot be read is left alone, not read as unheld.
@@ -342,6 +410,8 @@ export async function tryVerify(
   const waiting = awaiting.filter((n) => !loaded.unavailable.has(n));
   if (waiting.length < awaiting.length) vlog.warn(`Records unreadable, not verifying ${awaiting.filter((n) => loaded.unavailable.has(n)).map((n) => `#${n}`).join(", ")} this pass`);
   const held: Record<number, VerifyHold> = fieldTable(loaded, "verifyHeld");
+  // The stalls a deferral opens (StallClock, slashbin-ai-foreman#376): reported on every defer, resolved by a verdict.
+  const stalls: StallTable = fieldTable(loaded, "stalls");
   // What the store holds, so a save writes only what changed since the last one.
   const persisted: Record<number, VerifyHold> = { ...held };
   const persist = async (): Promise<void> => {
@@ -363,8 +433,9 @@ export async function tryVerify(
   const refs = await codeHost().findIssuesMergedToBase(repoConfig, waiting, vlog);
   // The blocked verify holds, re-checked: a merged PR now closes a
   // "no merged PR" hold; an edited spec reopens any failed one at once, with a
-  // fresh attempt count, because retrying an unchanged spec cannot pass; new
-  // commits on base reopen an exhausted one, unless dev could not observe it.
+  // fresh attempt count, because retrying an unchanged spec cannot pass; a merged
+  // corrective (an issue that corrects it) reopens any charged one; new commits on base reopen an exhausted
+  // one, unless dev could not observe it (`acceptance-not-verified`).
   let released = false;
   // Issues the SRE's earlier PASS advanced this pass: their label moves on the next read, so they are not verified again now.
   const passedBySre = new Set<number>();
@@ -397,10 +468,15 @@ export async function tryVerify(
       released = true;
       continue;
     }
+    // A charged hold waits on the fix the EM filed: its merge releases it, whatever the reason. A tooling hold or a
+    // named wait charges nothing and retries on its own, so it reads nothing.
+    const charged = !noPr && ["charge", "decide"].includes(verifyHoldPlan(h.reason).kind);
+    const correctionMerged = charged ? await correctionMergedSince(repoConfig, n, h.heldAt, vlog) : undefined;
     const ok = noPr
       ? await releaseIfResolved(rt, "verify-no-pr", { mergedPrFound: refs.some((r) => r.issueNumber === n) }, [n], repoConfig, vlog)
       : await releaseIfResolved(rt, kind, {
         specEdited: await issueEditedSince(repoConfig, n, h.heldAt),
+        ...(correctionMerged !== undefined ? { correctionMerged } : {}),
         ...(exhausted && reopensOnBaseAdvance(h.reason) ? { baseAdvanced: await baseAdvancedSince(repoConfig, h.heldAt) } : {}),
         // Exhausted on a reason that no longer charges (it joined TOOLING_HOLDS after the
         // attempts were spent): those attempts were never verdicts, so it reopens.
@@ -411,7 +487,8 @@ export async function tryVerify(
       delete held[n];
       released = true;
       // The SRE would replay its cached failure for the same merge and spec; this re-verify must run again.
-      if (deployFacts.deployRepaired === true || deployFacts.srePassedSince === true) rt.memory.verifyForce.add(`${repoName}#${h.prNumber}`);
+      // So does a merged corrective: the merge and spec are unchanged, so the cached verdict would be the old failure.
+      if (deployFacts.deployRepaired === true || deployFacts.srePassedSince === true || correctionMerged === true) rt.memory.verifyForce.add(`${repoName}#${h.prNumber}`);
     }
   }
   if (released) await persist();
@@ -419,13 +496,14 @@ export async function tryVerify(
   for (const n of unmatched) {
     // Labelled merged, but no merged PR closes it — nothing to verify against.
     const reason = `"${repoConfig.lifecycleLabels.prMerged}" but no merged PR into ${repoConfig.baseBranch} closes it`;
-    held[n] = { heldAt: new Date().toISOString(), prNumber: 0, reason: "no-merged-pr", attempts: verifyRetry.maxAttempts };
+    const now = new Date().toISOString();
+    held[n] = { heldAt: now, originatedAt: holdOrigin(undefined, now), prNumber: 0, reason: "no-merged-pr", attempts: verifyRetry.maxAttempts };
     vlog.warn(`#${n}: ${reason} — needs a person`);
     await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: reason }, repoConfig, vlog);
   }
   if (unmatched.length > 0) await persist();
 
-  const target = pickVerifyTarget(refs.filter((r) => !passedBySre.has(r.issueNumber)), held, Date.now(), verifyRetry);
+  const target = pickVerifyTarget(refs.filter((r) => !passedBySre.has(r.issueNumber)), held, Date.now(), verifyRetry, stalls);
   if (!target) return false;
 
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
@@ -433,18 +511,27 @@ export async function tryVerify(
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoName);
   const items = target.issueNumbers.map((n) => itemOf(repoConfig, n));
-  const session: Omit<SessionEvent, "status"> = { phase: "verify", repo: repoConfig.githubRepo, pr: target.prNumber, items, reviewer: "SRE" };
+  // An escalated `verify-deferred` stall is Blocked on the board (the sweep's raise published it): its re-ask is still a
+  // run (the metrics ledger records it), but its card stays where it is (`cardHeld`), since a session start would move it
+  // to in progress and clear the block before any verdict. Only a verdict releases it (`unblocked` below).
+  const cardHeld = target.issueNumbers.filter((n) => stalls[n]?.["verify-deferred"]?.state === "escalated");
+  const session: Omit<SessionEvent, "status" | "at"> = {
+    phase: "verify", repo: repoConfig.githubRepo, pr: target.prNumber, items, reviewer: "SRE", runId: newRunId(),
+    ...(cardHeld.length > 0 ? { cardHeld } : {}),
+  };
   let scheduled: { resumeAt: string; waitReason: string } | undefined;
-  let ended: { status: "finished" | "failed"; detail: string } = { status: "failed", detail: "the verification ended without a result" };
+  let ended: SessionEnd = { ...NO_RESULT, detail: "the verification ended without a result" };
   const issues = target.issueNumbers.map((n) => `#${n}`).join(", ");
   vlog.info(`Verifying ${repoName} PR #${target.prNumber} in dev (issues: ${issues}), transcript: ${transcriptPath}`);
   events?.push({ message: `Verifying ${repoConfig.githubRepo} PR #${target.prNumber} in dev (issues: ${issues})`, level: "info" });
 
   try {
-    await emit(rt, { kind: "session", session: { ...session, status: "started" } }, null, vlog);
+    await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp() } }, null, vlog);
     const forceKey = `${repoName}#${target.prNumber}`;
     const sre = await verifier.verifyDev(repoConfig, config, target.prNumber, vlog, runAbort.signal, transcriptPath, rt.memory.verifyForce.has(forceKey))
       .catch((e: unknown) => ({ kind: "error" as const, error: `SRE launch threw: ${String(e)}` }));
+    // The SRE is a foreign process that writes labels and comments: its run must invalidate what the next scan reads.
+    codeHost().forgetOpenPrs(repoConfig.githubRepo);
     if (sre.kind === "verdict") rt.memory.verifyForce.delete(forceKey);
     // Errors the SRE excluded as not this release's go to the EM to route (unrelated-error); they never hold it.
     // Held in memory until the record has them; the gate runs on EVERY result, so a clean re-verification cannot advance past an unsaved report.
@@ -466,14 +553,27 @@ export async function tryVerify(
       r = { ...sre, pass: false, reason: "qa-coverage-unknown", summary: "QA could not say whether it covers this repo (its registry was unavailable or the question timed out)", by: "QA" };
     } else if (sre.kind === "verdict" && sre.pass && ((config.qaGate && !qaBeforeMerge && qaCovers === true) || qaAgain)) {
       // QA is its own board stage (qaReviewing, its own seat): the card moves there while the gate runs.
-      const qaSession = { ...session, phase: "qa" as const, reviewer: "QA" };
-      await emit(rt, { kind: "session", session: { ...qaSession, status: "started" } }, null, vlog);
+      // QA runs inside this verify run: its own run, parented, so the verify run's time is never counted twice.
+      const qaSession = { ...session, phase: "qa" as const, reviewer: "QA", runId: newRunId(), parentRunId: session.runId };
+      await emit(rt, { kind: "session", session: { ...qaSession, status: "started", at: stamp() } }, null, vlog);
       r = await applyQaGate(sre, repoConfig.githubRepo, target.prNumber, realQaDeps(repoConfig, config, vlog), vlog);
-      await emit(rt, { kind: "session", session: { ...qaSession, status: r.kind === "verdict" && r.pass ? "finished" : "failed" } }, null, vlog);
+      // A QA verdict is delivered whether it passes or fails; a hold, an error or a crash is not.
+      await emit(rt, { kind: "session", session: { ...qaSession, status: r.kind === "verdict" && r.pass ? "finished" : "failed", outcome: isDeliveredVerdict(r) ? "completed" : "failed", workedItems: items, at: stamp() } }, null, vlog);
     }
+
+    // A verdict on this PR ends the `verify-deferred` stall of each of its issues; a launch error leaves it standing.
+    const endStalls = async (): Promise<void> => {
+      for (const n of target.issueNumbers) {
+        await resolveStall(rt, repoConfig, n, "verify-deferred", new Date().toISOString())
+          .catch((err) => vlog.warn(`#${n}: its verify-deferred stall was not resolved (${String(err).split("\n")[0]})`));
+        if (cardHeld.includes(n)) await emit(rt, { kind: "unblocked", item: itemOf(repoConfig, n), reason: "dev verification returned a verdict" }, repoConfig, vlog);
+      }
+    };
 
     if (r.kind === "verdict" && r.pass) {
       rt.memory.verifyDefer.clear(repoName);
+      await clearCheckPass(rt, repoConfig, target.prNumber).catch((err) => vlog.warn(`check-defect not cleared for PR #${target.prNumber} (${String(err).split("\n")[0]})`));
+      await endStalls();
       const kept = { ...held };
       for (const n of target.issueNumbers) {
         await advance(rt, itemOf(repoConfig, n), "verifyPassed", repoConfig, vlog);
@@ -482,9 +582,10 @@ export async function tryVerify(
       await rt.records.saveFieldChanges(repoConfig, "verifyHeld", persisted, kept);
       // Report-only QA (gate off), after the card has moved and not awaited: it can never delay or hold it.
       if (!config.qaGate && !qaBeforeMerge && qaCovers === true) {
-        void rt.qaReports.run(repoConfig.githubRepo, target.prNumber, realQaDeps(repoConfig, config, vlog), vlog);
+        void rt.qaReports.run(repoConfig.githubRepo, target.prNumber, realQaDeps(repoConfig, config, vlog), vlog,
+          { base: { phase: "qaReport", repo: repoConfig.githubRepo, pr: target.prNumber, items, reviewer: "QA" } });
       }
-      ended = { status: "finished", detail: `PR #${target.prNumber} verified in dev (deploy ${r.trailer.deploy})` };
+      ended = { status: "finished", outcome: "completed", detail: `PR #${target.prNumber} verified in dev (deploy ${r.trailer.deploy})` };
       events?.push({ message: `✅ ${repoConfig.githubRepo} PR #${target.prNumber} verified in dev — ${issues} → "${repoConfig.lifecycleLabels.prApproved}"`, level: "info" });
       return true;
     }
@@ -495,21 +596,51 @@ export async function tryVerify(
       const waitMs = rt.memory.verifyDefer.start(repoName, agentUnavailable);
       const wait = formatWait(waitMs);
       scheduled = { resumeAt: new Date(Date.now() + waitMs).toISOString(), waitReason: `the SRE could not run (${reason})` };
-      ended = { status: "failed", detail: `deferred — the SRE could not run (${reason}); retry in ${wait}` };
+      ended = { status: "failed", outcome: "failed", detail: `deferred — the SRE could not run (${reason}); retry in ${wait}` };
       vlog.info(`Verify of PR #${target.prNumber} deferred: ${reason} — retry in ${wait}`);
+      // Before the hold is charged or aged: a check that defers a second, different PR is the checker's defect (#366),
+      // and the deferral is a stall with its own start (StallClock, #376). Neither changes the verdict; a failure in
+      // either is logged and the defer goes on.
+      const now = Date.now();
+      const at = new Date(now).toISOString();
+      const slug = repoConfig.githubRepo;
+      for (const n of target.issueNumbers) {
+        let filed: CheckDefect | null = null;
+        try {
+          ({ defect: filed } = await recordCheckFailure(rt, repoConfig, { repo: slug, check: reason, issue: n, pr: target.prNumber, at }));
+        } catch (err) {
+          vlog.warn(`#${n}: check-defect not recorded (${(err instanceof Error ? err.message : String(err)).split("\n")[0]})`);
+        }
+        // Always reported, even under a defect already filed: the stall carries the check this issue waits on, which
+        // is what lets the filed defect free it (`devVerifyHolding`); a filed defect then resolves it at once.
+        try {
+          await reportStall(rt, repoConfig, {
+            issue: n, cause: "verify-deferred", eventAt: at, affected: target.issueNumbers.map((i) => `${slug}#${i}`),
+            resolver: "EM", nextAction: `fix the verifier's \`${reason}\` check, or file a defect against it`,
+            resumptionCondition: "the check passes on a retry, or its check-defect closes", evidence: `check ${reason}`,
+          });
+        } catch (err) {
+          vlog.warn(`#${n}: the verify-deferred stall was not recorded (${(err instanceof Error ? err.message : String(err)).split("\n")[0]})`);
+        }
+        if (filed?.state === "filed") await resolveFreedStalls(rt, repoConfig, filed, at, vlog);
+      }
       const why = `waiting on the SRE: it could not run (${reason}) — dev verification of PR #${target.prNumber} retries automatically in ${wait}`;
-      for (const n of target.issueNumbers) await emit(rt, { kind: "verifyWaiting", item: itemOf(repoConfig, n), reason: why }, repoConfig, vlog);
+      for (const n of target.issueNumbers) {
+        await emit(rt, { kind: "verifyWaiting", item: itemOf(repoConfig, n), reason: why }, repoConfig, vlog);
+      }
       return false;
     }
     rt.memory.verifyDefer.clear(repoName);
+    if (r.kind === "verdict") await endStalls();
     const kept = { ...held };
     if (plan.kind === "wait") {
       for (const n of target.issueNumbers) {
-        kept[n] = { heldAt: new Date().toISOString(), prNumber: target.prNumber, reason, attempts: kept[n]?.attempts ?? 0, retryAt: plan.retryAt };
+        const now = new Date().toISOString();
+        kept[n] = { heldAt: now, originatedAt: holdOrigin(kept[n], now), prNumber: target.prNumber, reason, attempts: kept[n]?.attempts ?? 0, retryAt: plan.retryAt };
       }
       await rt.records.saveFieldChanges(repoConfig, "verifyHeld", persisted, kept);
       scheduled = { resumeAt: plan.retryAt, waitReason: reason };
-      ended = { status: "failed", detail: `waiting — PR #${target.prNumber} is observable from ${plan.retryAt}` };
+      ended = { status: "failed", outcome: "failed", detail: `waiting — PR #${target.prNumber} is observable from ${plan.retryAt}` };
       vlog.info(`Verify of PR #${target.prNumber} waits until ${plan.retryAt}`);
       events?.push({ message: `⏳ ${repoConfig.githubRepo} ${issues}: dev verification resumes at ${plan.retryAt.slice(0, 16)}Z (${reason})`, level: "info" });
       const why = `waiting until ${plan.retryAt.slice(0, 16)}Z: the SRE says PR #${target.prNumber} is not observable before then (${reason}) — dev verification resumes automatically then`;
@@ -534,20 +665,22 @@ export async function tryVerify(
       // The same failure keeps its first evidence, so a retry that fails the same way is not a new question for the EM.
       const prior = kept[n]?.reason === reason ? kept[n]?.decision : undefined;
       const d = prior ?? decision;
-      kept[n] = { heldAt: new Date().toISOString(), prNumber: target.prNumber, reason, attempts, ...(d ? { decision: d } : {}) };
+      const now = new Date().toISOString();
+      kept[n] = { heldAt: now, originatedAt: holdOrigin(kept[n], now), prNumber: target.prNumber, reason, attempts, ...(d ? { decision: d } : {}) };
     }
     await rt.records.saveFieldChanges(repoConfig, "verifyHeld", persisted, kept);
     const final = attempts >= verifyRetry.maxAttempts;
     const why = `dev verification of PR #${target.prNumber} did not pass (${reason}) — attempt ${attempts}/${verifyRetry.maxAttempts}` +
       (plan.kind === "decide" ? "; the EM decides the fix (a follow-up issue or a spec edit releases it)" : final ? "; no more retries, a person must look" : `; retrying in ${formatWait(backoffDelay(attempts, verifyRetry))}`);
     for (const n of target.issueNumbers) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why, ...(isDeployFailureHold(reason) ? { owner: "sre" as const } : {}) }, repoConfig, vlog);
-    ended = { status: "failed", detail: why };
+    // A failing verdict (the SRE's or QA's) is a delivered one; an error result is not.
+    ended = { status: "failed", outcome: isDeliveredVerdict(r) ? "completed" : "failed", detail: why };
     vlog.warn(`${repoName}: ${why}`);
     events?.push({ message: `⏸️ ${repoConfig.githubRepo} ${issues}: ${why}`, level: final ? "error" : "warn" });
     return false;
   } finally {
     activeRuns.delete(runAbort);
-    await emit(rt, { kind: "session", session: { ...session, ...ended, ...(scheduled ?? {}) } }, null, vlog);
+    await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems: items, ...(scheduled ?? {}) } }, null, vlog);
   }
 }
 

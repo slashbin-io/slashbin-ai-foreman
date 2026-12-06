@@ -81,6 +81,33 @@ export class CardIndex {
   readonly blockAction = new Map<string, string>();
   /** Task id → its title, description and holders, as the last scan or write left them (`ownsCards`). */
   readonly rowContent = new Map<string, RowContent>();
+  /**
+   * Second cards this process has retired or is retiring. No write reaches one again: a retire
+   * runs beside snapshot passes and stage events, so a move that resolved the card before the
+   * retire must still find it here at its PATCH (SLA-6373, 2026-11-30: cancelled at 23:36:53.612,
+   * then an in-flight stage move put it back in review, assigned to the Foreman).
+   */
+  readonly retired = new Set<string>();
+  /** Writes to a card that are sent and not yet answered, so a retire can wait them out. */
+  private readonly inflight = new Map<string, Set<Promise<unknown>>>();
+
+  /**
+   * The one gate every write to a card goes through: refused for a retired card, checked with
+   * nothing awaited before the send, and tracked until answered so a retire lands after it.
+   */
+  async write<T>(id: string, send: () => Promise<T>): Promise<T | null> {
+    if (this.retired.has(id)) return null;
+    const sent = send();
+    let set = this.inflight.get(id);
+    if (!set) this.inflight.set(id, (set = new Set()));
+    set.add(sent);
+    try {
+      return await sent;
+    } finally {
+      set.delete(sent);
+      if (!set.size) this.inflight.delete(id);
+    }
+  }
   /** Every second card the last scan found, for housekeeping to retire (`ownsCards`). */
   private readonly dupsByRepo = new Map<string, Duplicate[]>();
   get duplicates(): Duplicate[] { return [...this.dupsByRepo.values()].flat(); }
@@ -210,8 +237,13 @@ export class CardIndex {
     this.rowState.set(id, waiting ? `waiting\n${action ?? ""}` : `status:${row.status}`);
     if (row.status === blockedName && action) this.blockAction.set(id, String(action));
     else this.blockAction.delete(id);
-    const have = this.rowContent.get(id);
-    if (have) this.rowContent.set(id, { ...have, assigneeAgentId: row.assigneeAgentId ?? null, assigneeUserId: row.assigneeUserId ?? null });
+    // A cold cache (a restarted process, before its first scan) takes the row's content from this read,
+    // as the scan would: without it the card's labels, an operator hold among them, go unseen.
+    const have = this.rowContent.get(id) ?? { title: String(row.title ?? ""), description: String(row.description ?? "") };
+    this.rowContent.set(id, {
+      ...have, assigneeAgentId: row.assigneeAgentId ?? null, assigneeUserId: row.assigneeUserId ?? null,
+      ...(Array.isArray(row.labelIds) ? { labelIds: row.labelIds } : {}),
+    });
   }
 
   /** The repo (`githubRepo`) card `id` belongs to, from the identity key its row was read under. */
@@ -455,9 +487,9 @@ export class CardIndex {
   }
 
   /** Record that card `id` is now `agentId`'s, so the next pass compares holders on fact. */
-  setHolder(id: string, agentId: string | null): void {
+  setHolder(id: string, agentId: string | null, userId: string | null = null): void {
     const have = this.rowContent.get(id);
-    if (have) this.rowContent.set(id, { ...have, assigneeAgentId: agentId, assigneeUserId: null });
+    if (have) this.rowContent.set(id, { ...have, assigneeAgentId: agentId, assigneeUserId: userId });
   }
 
   /**
@@ -473,6 +505,10 @@ export class CardIndex {
       if (left-- <= 0) break; // the rest stay listed and retire on a later pass
       if (!this.mirroredKey(d.repo)) continue;
       const tag = `[duplicate of ${d.winner}] `;
+      // Marked first, so no new write is sent; then every write already sent is answered before the
+      // cancel, so none can land after it (SLA-6373).
+      this.retired.add(d.id);
+      for (let set; (set = this.inflight.get(d.id)); ) await Promise.allSettled([...set]);
       const r = await this.env.safeCall("retire duplicate", () => this.env.client.updateIssue(d.id, {
         status: cancelled,
         assigneeAgentId: null,
@@ -486,7 +522,7 @@ export class CardIndex {
         // Only a retired duplicate leaves the list: a failed or capped one persists until it is done.
         const list = this.dupsByRepo.get(d.repo);
         if (list) this.dupsByRepo.set(d.repo, list.filter((x) => x.id !== d.id));
-      }
+      } else this.retired.delete(d.id);
     }
   }
 

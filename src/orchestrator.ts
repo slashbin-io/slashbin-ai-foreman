@@ -6,7 +6,11 @@ import { publishSnapshot, wantsSnapshot, workSourceFor } from "./work-source.js"
 import { type ImplementationResult } from "./session/protocol.js";
 import { dispatchStages, hasStage, isCustomStage, type StageEntry, type StageResult } from "./stages.js";
 import { getQueuedSessionCount, lanesFor, setSessionLimit, stageNeedsCheckout, stageSpawnsSession, withCheckoutLock, withLaneLock, withSessionSlot, type Lane } from "./lanes.js";
-import { CycleEvent, activeRuns } from "./phases/common.js";
+import { CycleEvent, activeRuns, isShutdownRequested, requestShutdown } from "./phases/common.js";
+
+// The flag lives in phases/common.ts so a phase that starts several sessions in one pass can read it
+// without importing the orchestrator; it is re-exported here for the daemon and the tests.
+export { isShutdownRequested, requestShutdown };
 import { tryCustomStage } from "./phases/custom.js";
 import { tryBatchImplementation } from "./phases/implement.js";
 import { trySkillDeliver } from "./phases/skill-deliver.js";
@@ -15,6 +19,7 @@ import { runReconcileStage } from "./phases/reconcile.js";
 import { tryRelease } from "./phases/release.js";
 import { tryUnstick } from "./phases/unstick.js";
 import { tryReview } from "./phases/review.js";
+import { codeHost } from "./plugins/registry.js";
 import { tryRevision } from "./phases/revise.js";
 import { tryVerify } from "./phases/verify.js";
 import type { ForemanRuntime } from "./runtime.js";
@@ -90,15 +95,6 @@ export function getActiveLanePassCount(): number {
  * start an implement session in the same pass — work begun inside the drain
  * window and then cut off when the window elapsed, leaving a half-built branch.
  */
-/** Process-wide: one SIGTERM stops every lane pass in the process. */
-let shutdownRequested = false;
-export function requestShutdown(): void {
-  shutdownRequested = true;
-}
-export function isShutdownRequested(): boolean {
-  return shutdownRequested;
-}
-
 /** Abort every in-flight run. Only for a shutdown whose drain window elapsed —
  *  this destroys work in progress. */
 export function abortAllRuns(): void {
@@ -161,16 +157,21 @@ export async function runLanePass(
   rt: ForemanRuntime,
   repoConfig: RepoConfig,
   config: AgentConfig,
-  lane: Lane,
+  laneIn: Lane,
   logger: Logger,
   snapshot: SnapshotPolicy = "always",
 ): Promise<RepoCycleResult> {
   // A sync-only (human-lane) repo runs the skill-deliver stage and nothing else; every other repo never runs it.
   // Checked first: no onboarding (it would create labels), no records import, no board snapshot for a human repo.
+  // The exception is the review lane: a sync-only repo admits it, and `tryReview` runs only the review intake there.
+  let lane = laneIn;
   const delivers = lane.stages.some((s) => !isCustomStage(s) && s.type === "skill-deliver");
-  if (!!repoConfig.syncOnly !== delivers) return { processed: 0, lastImplementation: null, events: [] };
+  const reviews = lane.stages.some((s) => !isCustomStage(s) && s.type === "review");
+  if (!!repoConfig.syncOnly !== delivers && !(repoConfig.syncOnly && reviews)) return { processed: 0, lastImplementation: null, events: [] };
   // No lane runs on a repo before it is onboarded: its labels exist (onboarding.ts).
   // A sync-only repo skips onboarding and the records import: both write (labels, records) and delivery must not depend on them.
+  // On a sync-only repo the review lane is the intake alone: no custom stage that gates it runs there.
+  if (repoConfig.syncOnly && reviews && !delivers) lane = { ...lane, stages: lane.stages.filter((s) => !isCustomStage(s)) };
   if (!repoConfig.syncOnly) {
     if (config.onboarding && !(await rt.onboarding.onboardRepo(repoConfig, logger))) return { processed: 0, lastImplementation: null, events: [] };
     // The legacy per-issue entries of `.agent-state.json` move into the record store once, before any lane reads a record.
@@ -268,7 +269,7 @@ async function runLaneCycle(
     // not START once a shutdown is under way — see `shutdownRequested`. The
     // release lane's deploy must never be cut off half-way; the drain waits for
     // every lane pass already running.
-    if (stageSpawnsSession(stage) && shutdownRequested) return { outcome: "stop", reason: "shutdown requested" };
+    if (stageSpawnsSession(stage) && isShutdownRequested()) return { outcome: "stop", reason: "shutdown requested" };
     const run = () => runStage(rt, stage, repoConfig, config, base, cycleNumber, events);
     // Lock first, then the session slot: a stage waiting for the checkout never
     // holds a slot another repo could use.
@@ -308,7 +309,7 @@ async function runStage(
   let processed = 0;
   let lastImplementation: ImplementationResult | undefined;
   // A shutdown can begin while this stage waited for the checkout or a slot.
-  if (stageSpawnsSession(stage) && shutdownRequested) return { result: { outcome: "stop", reason: "shutdown requested" }, processed };
+  if (stageSpawnsSession(stage) && isShutdownRequested()) return { result: { outcome: "stop", reason: "shutdown requested" }, processed };
 
   if (isCustomStage(stage)) {
     const r = await tryCustomStage(rt, repoConfig, stage, base, events);
@@ -325,6 +326,13 @@ async function runStage(
     // --- Review open feature PRs (invokes the configured review skill). The
     //    outcome-label reconcile (reviewLabelReconcile) runs inside tryReview. ---
     case "review":
+      // Every open Foreman-owned PR's structural state is read first, whether or not the review will be offered
+      // it: a BEHIND head is updated (strict protection never clears it by waiting) and any other refusal repeated
+      // across cycles warns. Best effort: a failed read never blocks the review. A sync-only repo's PRs are people's:
+      // its review lane is the intake alone and writes to no branch, so it is never swept.
+      if (!repoConfig.syncOnly) {
+        try { await codeHost().sweepOpenPrStates(repoConfig.githubRepo, repoConfig.baseBranch, repoConfig.productionBranch, repoConfig.repoPath, base, repoConfig); } catch { /* the next cycle retries */ }
+      }
       if (await tryReview(rt, repoConfig, config, base, cycleNumber, events)) processed++;
       break;
 

@@ -12,7 +12,9 @@
 //      evidence). A hold or fail reopens it at `prod verification held` and the
 //      SRE re-verifies on the prodVerifyRetry back-off.
 //   5. 30 minutes after the merge the SRE soaks the release once (`sre.mjs
-//      verify --mode soak`); a soak hold reopens the issues the same way.
+//      verify --mode soak`); a soak hold reopens the issues, except that a soak whose
+//      failure is graded on issue rows (an acceptance hold, or the generic `soak-verify-failed` with gap class
+//      `real-defect`) holds only the issues whose own rows did not pass; any release-level soak hold holds all.
 //
 // It also adopts what it did not deploy: a base → production PR merged in the
 // last 48 hours (by a person, or before this stage ran) whose issues it has not
@@ -38,22 +40,26 @@ import type { Logger } from "../logger.js";
 import { emit, advance } from "../work-source.js";
 import type { Move } from "../lifecycle.js";
 import { roleFor } from "../plugins/registry.js";
-import type { DeployTrailer, IssueAcceptance, VerifyResult } from "../plugins/contract.js";
+import type { DeployTrailer, IssueAcceptance, VerifyResult, Unsticker } from "../plugins/contract.js";
 import { parseWaitUntil } from "../contract/result-v1.js";
 import { isUpstreamBlocked } from "../upstream-backoff.js";
 import { releaseIssues } from "../release-tracker.js";
-import type { ProdRelease } from "../issue-records.js";
+import type { IssueRecord, PredeployStop, ProdRelease, ReleaseReadHold } from "../issue-records.js";
 import { fieldTable } from "../issue-records.js";
 import { BackoffTracker, backoffDelay, formatWait } from "../backoff.js";
-import { activeRuns, itemOf } from "./common.js";
-import { epicChildClosedAlert } from "../unstick.js";
+import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
+import { epicChildClosedAlert, type UnstickKind } from "../unstick.js";
 import { verifyHoldPlan } from "./verify.js";
 import { followRelease } from "./promote.js";
 import { epicRefs, handoffSubject } from "../unstick.js";
+import { evidenceLinks, expireHeldRelease, holdExpiry } from "./verify-expiry.js";
 import { codeHost } from "../plugins/registry.js";
+import { report, resolve as resolveStall, stallClockEnabled, unresolvedStalls, type StallCause } from "../stall-clock.js";
 import { releaseTagName } from "../config-schema/github.js";
-import type { ReleasePrView } from "../code-host.js";
+import type { IssueSnapshot, ReleasePrView } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
+import type { WorkItem } from "../adapters.js";
+import { recordRun, type SessionEnd } from "../session-run.js";
 
 /** The SRE's soak window: it runs once this long after the merge. */
 export const SOAK_DELAY_MS = 30 * 60_000;
@@ -61,8 +67,8 @@ export const SOAK_DELAY_MS = 30 * 60_000;
 export const REARM_SETTLE_MS = 10 * 60_000;
 /** How far back the release stage adopts merged releases it did not deploy. */
 export const ADOPT_WINDOW_MS = 48 * 3_600_000;
-/** How often a repo is scanned for releases to adopt: one `gh pr list` each time. */
-export const ADOPT_SCAN_MS = 10 * 60_000;
+/** How often a repo is scanned for releases to adopt: one `gh pr list` each time. 30 min (was 10, 2026-11-14: 162 gh calls/hr); a release merged outside the Foreman is already live, so adopting it later costs only bookkeeping latency. */
+export const ADOPT_SCAN_MS = 30 * 60_000;
 
 /** How many unlabeled open issues one scan looks at for the stranded sweep (their records are read, one call each). */
 export const STRANDED_SCAN_CAP = 25;
@@ -73,24 +79,31 @@ export const STRANDED_MARK = "<!-- foreman:stranded-issue";
 /** Spacing of those head reads: one `commits/<branch>` call per repo per minute while a release is held. */
 export const HEAD_PROBE_MS = 60_000;
 
-type Verdict =
+export type Verdict =
   | { kind: "pass"; evidence?: string; /** What the verifier could not check, passed anyway: named in the close comment. */ note?: string }
   | { kind: "hold"; hold: string; evidence?: string; /** The verifier's grade of each issue on its own rows (foreman#117). */ rows?: IssueAcceptance[] }
   /** Not a failure: the SRE named the time the rest becomes observable. */
-  | { kind: "wait"; retryAt: string; hold: string }
+  | { kind: "wait"; retryAt: string; hold: string; evidence?: string; /** The SRE's stated reason, when it gave one. */ reason?: string }
   /** Nothing was verified (the SRE could not run): back off, write nothing. */
   | { kind: "defer"; reason: string };
 
 /** A hold slug's verdict: `defer` and `wait` are not failures (verifyHoldPlan). */
-function holdVerdict(hold: string, evidence?: string, rows?: IssueAcceptance[]): Verdict {
+function holdVerdict(hold: string, evidence?: string, rows?: IssueAcceptance[], reason?: string): Verdict {
   const plan = verifyHoldPlan(hold);
   if (plan.kind === "defer") return { kind: "defer", reason: hold };
-  if (plan.kind === "wait") return { kind: "wait", retryAt: plan.retryAt, hold };
+  if (plan.kind === "wait") return { kind: "wait", retryAt: plan.retryAt, hold, ...(evidence ? { evidence } : {}), ...(reason ? { reason } : {}) };
   return { kind: "hold", hold, ...(evidence ? { evidence } : {}), ...(rows?.length ? { rows } : {}) };
 }
 
-/** Hold slugs that are a verdict on acceptance rows: only these are split per issue. */
-const ACCEPTANCE_HOLD = /acceptance/;
+/**
+ * Hold slugs that are a verdict on per-issue rows: only these are split per issue. An acceptance hold, and the soak's
+ * own generic failure (`soak-verify-failed`, carried as `soak:soak-verify-failed` once held): the verifier contract
+ * grades each issue on its own rows in soak mode too, "so one failing issue holds only itself" (result-v1.ts). A named
+ * release-level soak hold (`error-rate-up`) or a deploy hold stays the release's as a whole.
+ */
+const ACCEPTANCE_HOLD = /acceptance|(?:^|:)soak-verify-failed$/;
+/** The soak's generic failure slug: it names no cause, so a split also needs the gap class (see `fromVerifyResult`). */
+const SOAK_GENERIC_HOLD = /^soak-verify-failed$/;
 
 /**
  * Which of a release's issues a failing verdict holds, and which it passes (foreman#117). The verifier grades each
@@ -113,10 +126,37 @@ export function splitByIssueRows(issues: readonly number[], hold: string, rows: 
   return { passing, held };
 }
 
-/** Production verification (or the soak) by the enabled verifier; an error result when none is enabled. */
-function verifyProd(repoConfig: RepoConfig, config: AgentConfig, pr: number, logger: Logger, signal: AbortSignal, path: string, mode: "prod" | "soak", recheck = false): Promise<VerifyResult | { kind: "nothing"; reason: string }> {
+/**
+ * Production verification (or the soak) by the enabled verifier; an error result when none is enabled. Each call is one
+ * `prodVerify` run, recorded with the release's issues as the cards it verified. A verdict read from an already-posted
+ * comment never reaches here, so it records nothing.
+ */
+function verifyProd(repoConfig: RepoConfig, config: AgentConfig, rel: Pick<ProdRelease, "pr" | "issues">, logger: Logger, signal: AbortSignal, path: string, mode: "prod" | "soak", recheck = false): Promise<VerifyResult | { kind: "nothing"; reason: string }> {
   const v = roleFor("verifier", config);
-  return v ? v.verifyProd(repoConfig, config, pr, logger, signal, path, mode, recheck) : Promise.resolve({ kind: "error", error: "no verifier is enabled" });
+  const items = rel.issues.map((n) => itemOf(repoConfig, n));
+  return recordRun(
+    { phase: "prodVerify", repo: repoConfig.githubRepo, pr: rel.pr, items, reviewer: "SRE" },
+    logger,
+    () => v ? v.verifyProd(repoConfig, config, rel.pr, logger, signal, path, mode, recheck) : Promise.resolve({ kind: "error" as const, error: "no verifier is enabled" }),
+    (r) => prodVerifyEnd(r, mode, items),
+  );
+}
+
+/** A verdict that is a wait or a deferral (verifyHoldPlan), not a graded result. */
+const isUndelivered = (r: { pass: boolean; reason?: string }): boolean => !r.pass && ["defer", "wait"].includes(verifyHoldPlan(r.reason ?? "held").kind);
+
+/**
+ * How a production verification ended. completed: a delivered verdict, a failing one too. noWork: nothing to verify.
+ * failed: an error, a scheduled wait or a tooling deferral (the SRE did not deliver a verdict). Pure, exported for tests.
+ */
+export function prodVerifyEnd(r: VerifyResult | { kind: "nothing"; reason: string }, mode: "prod" | "soak", items: readonly WorkItem[]): SessionEnd & { workedItems: readonly WorkItem[] } {
+  const said = r.kind === "verdict" ? (r.pass ? "pass" : r.reason ?? "held") : r.kind === "nothing" ? r.reason : r.error;
+  return {
+    status: r.kind === "error" ? "failed" : "finished",
+    outcome: r.kind === "verdict" ? (isUndelivered(r) ? "failed" : "completed") : r.kind === "nothing" ? "noWork" : "failed",
+    detail: `${mode}: ${said}`,
+    workedItems: items,
+  };
 }
 
 /** The evidence link for a verification the SRE just posted: its latest Production Verification comment. */
@@ -144,7 +184,11 @@ async function fromVerifyResult(rt: ForemanRuntime, r: VerifyResult, repoConfig:
   if (soak && r.soak === "NOT-VERIFIED" && r.gap?.class === "tooling-gap" && !REGRESSION_HOLD.test(r.reason ?? "")) {
     return { kind: "pass", ...(evidence ? { evidence } : {}), note: gapNote ?? "the SRE could not check part of it (gap: `tooling-gap`)" };
   }
-  return holdVerdict(r.reason ?? "prod-verify-held", evidence, r.issues);
+  // The soak's generic failure is split per issue only when the verifier attributes it to the issue rows: its gap class
+  // is `real-defect`. Any other class (or none) cannot be told apart from a release-level failure that also fails a
+  // row, so the rows are dropped and the whole release stays held.
+  const rowsAttributed = !(soak && SOAK_GENERIC_HOLD.test(r.reason ?? "")) || r.gap?.class === "real-defect";
+  return holdVerdict(r.reason ?? "prod-verify-held", evidence, rowsAttributed ? r.issues : undefined);
 }
 
 const now = () => Date.now();
@@ -205,15 +249,7 @@ function transcript(repoConfig: RepoConfig, what: string, cycleNumber: number): 
 }
 
 /** Run one Tech Lead / SRE subprocess as this repo's in-flight run, so a shutdown aborts it. */
-async function asRun<T>(repoConfig: RepoConfig, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const ac = new AbortController();
-  activeRuns.set(ac, repoConfig.name);
-  try {
-    return await fn(ac.signal);
-  } finally {
-    activeRuns.delete(ac);
-  }
-}
+const asRun = <T>(repoConfig: RepoConfig, fn: (signal: AbortSignal) => Promise<T>): Promise<T> => asActiveRun(repoConfig.name, fn);
 
 /** Tag the release's merge commit once; a failure is logged and retried with the release's next step. */
 async function tagRelease(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<void> {
@@ -234,12 +270,80 @@ async function tagRelease(repoConfig: RepoConfig, rel: ProdRelease, logger: Logg
   }
 }
 
-/** The release's issues a write may touch: not blocked by a person (an SRE sweep hold was already taken over). */
-async function writable(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<number[]> {
-  const blocked = new Set(
+/** Releases whose not_planned shed already ran this pass (the shed is one read per issue: never twice for the same record). */
+const shedChecked = new WeakSet<ProdRelease>();
+/** The issues the shed took out of a record, so the verdict settled for it can lose their rows. */
+const shedIssues = new WeakMap<ProdRelease, number[]>();
+
+/**
+ * The release without the issues closed `not_planned` at or before it ACTUALLY merged (GitHub's `mergedAt` for the release PR,
+ * read live: the record's own `mergedAt` is when the Foreman saw the merge, possibly hours late). A release PR listed an issue
+ * reverted and closed before the merge; its own failing acceptance rows held the release for work nobody shipped.
+ * Such an issue is never held, reopened, commented on or verified: it leaves the record. Null when nothing is left
+ * (the release is dropped). An unreadable merge time or history keeps the issue, so a failed read never drops a real one.
+ */
+async function shedNotPlanned(rt: ForemanRuntime, repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<ProdRelease | null> {
+  let mergedMs = NaN;
+  try {
+    mergedMs = Date.parse((await codeHost().viewReleasePr(repoConfig, rel.pr)).mergedAt ?? "");
+  } catch (err) {
+    logger.debug(`Release PR #${rel.pr}: could not read its merge time: ${errText(err)}`);
+  }
+  if (!Number.isFinite(mergedMs)) { shedChecked.add(rel); return rel; }
+  const shed: number[] = [];
+  for (const n of rel.issues) {
+    try {
+      if (await codeHost().closedNotPlannedBefore(repoConfig, n, mergedMs)) shed.push(n);
+    } catch (err) {
+      logger.debug(`Release PR #${rel.pr}: could not read #${n}'s close history: ${errText(err)}`);
+    }
+  }
+  if (shed.length === 0) { shedChecked.add(rel); return rel; }
+  logger.info(`Release PR #${rel.pr}: ${shed.map((n) => `#${n}`).join(", ")} closed as not planned before the merge; not part of this release`);
+  const rest = rel.issues.filter((n) => !shed.includes(n));
+  if (rest.length === 0) {
+    await dropRelease(rt, repoConfig, rel.pr, logger);
+    return null;
+  }
+  const next = { ...rel, issues: rest };
+  shedChecked.add(next);
+  shedIssues.set(next, shed);
+  return (await putRelease(rt, repoConfig, next, logger)) ? next : null;
+}
+
+/**
+ * The verdict without the shed issues' acceptance rows. When the shed issues held the only FAIL rows and every issue the
+ * release still tracks has a PASS row of its own, the release passes on the rest, instead of holding all of it for an issue
+ * it no longer tracks. A retained issue with no row was never graded, so the hold stands (as `splitByIssueRows` requires).
+ * Exported for tests.
+ */
+export function withoutShedRows(v: Verdict, shed: readonly number[], retained: readonly number[]): Verdict {
+  if (v.kind !== "hold" || !v.rows || shed.length === 0) return v;
+  const rows = v.rows.filter((r) => !shed.includes(r.issue));
+  if (rows.length === v.rows.length) return v;
+  const passed = new Set(rows.filter((r) => r.state === "PASS").map((r) => r.issue));
+  const everyRetainedPassed = retained.length > 0 && retained.every((n) => passed.has(n));
+  if (everyRetainedPassed && rows.every((r) => r.state === "PASS") && ACCEPTANCE_HOLD.test(v.hold)) {
+    return { kind: "pass", ...(v.evidence ? { evidence: v.evidence } : {}) };
+  }
+  return { ...v, ...(rows.length > 0 ? { rows } : { rows: undefined }) };
+}
+
+/** The open issues a person blocked: one inspection of the snapshot, shared by every release a pass writes to. */
+async function blockedByPerson(repoConfig: RepoConfig, logger: Logger): Promise<Set<number>> {
+  return new Set(
     (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger))
       .filter((i) => codeHost().hasLabel(i, repoConfig.github.blockedLabel)).map((i) => i.number),
   );
+}
+
+/**
+ * The release's issues a write may touch: not blocked by a person (an SRE sweep hold was already taken over).
+ * `blockedSet` is the pass's one indexed snapshot (`blockedByPerson`): a caller writing to many releases passes it,
+ * so each release costs its own members, never the whole snapshot (O(releases + issues), not their product).
+ */
+async function writable(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger, blockedSet?: ReadonlySet<number>): Promise<number[]> {
+  const blocked = blockedSet ?? await blockedByPerson(repoConfig, logger);
   const skip = rel.issues.filter((n) => blocked.has(n));
   if (skip.length > 0) logger.info(`Release PR #${rel.pr}: leaving ${skip.map((n) => `#${n}`).join(", ")} alone (blocked by a person)`);
   return rel.issues.filter((n) => !blocked.has(n));
@@ -344,8 +448,43 @@ async function passRelease(rt: ForemanRuntime, repoConfig: RepoConfig, rel: Prod
   const mergedAt = Date.parse(rel.mergedAt ?? "") || now();
   await putRelease(rt, repoConfig, {
     ...rel, phase: "soaking", soakAt: iso(mergedAt + SOAK_DELAY_MS),
-    ...(evidence ? { evidence } : {}), retryAt: undefined, hold: undefined,
+    ...(evidence ? { evidence } : {}), retryAt: undefined, hold: undefined, originatedAt: undefined,
   }, logger);
+}
+
+/**
+ * A hold past its maximum age (`backoff.holdMaxAgeMs`, off at 0): file each card's follow-up through the EM plugin, then
+ * close the card as shipped, verification unresolved. A card whose follow-up is not filed stays open and is retried next
+ * pass. Never records `prodVerified`: nothing was verified. A card a person blocked is left alone (`writable`).
+ */
+async function expireHold(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, rel: ProdRelease, logger: Logger): Promise<void> {
+  const plugin = roleFor("unstick", config);
+  if (!plugin?.fileVerifyFollowUp) { logger.warn(`Release PR #${rel.pr}: past its maximum hold age, but no plugin files follow-ups; it stays held`); return; }
+  const open = new Set((await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger)).map((i) => i.number));
+  const cards = await writable(repoConfig, rel, logger);
+  const age = formatWait(now() - Date.parse(rel.originatedAt ?? ""));
+  const res = await expireHeldRelease(rel, cards, config.unstickEscalationOwner ?? "", {
+    isOpen: (n) => open.has(n),
+    epicOf: async (n) => {
+      try {
+        const label = repoConfig.epicRefLabel;
+        return label ? (epicRefs(await codeHost().readIssueBody(repoConfig, n), label)[0] ?? null) : null;
+      } catch { return null; }
+    },
+    fileFollowUp: (input) => plugin.fileVerifyFollowUp!(repoConfig, config, input, logger),
+    closeCard: (n) => advance(rt, itemOf(repoConfig, n), "prodExpired", repoConfig, logger),
+    noteClosed: (n, url) => comment(repoConfig, n,
+      `**Shipped, verification unresolved.** Release PR #${rel.pr} reached \`${repoConfig.productionBranch}\`, but production verification stayed held ` +
+      `(\`${rel.hold ?? "no reason recorded"}\`) for ${age}, the maximum. It was never verified. The open question moved to ${url}; this issue is closed.`, logger),
+  }, logger);
+  logger.warn(`Release PR #${rel.pr}: hold expired after ${age}; closed ${res.done.map((n) => `#${n}`).join(", ") || "none"}${res.kept.length ? `, kept ${res.kept.map((n) => `#${n}`).join(", ")}` : ""}`);
+  const completed = new Set(res.done);
+  const kept = rel.issues.filter((n) => !completed.has(n));
+  // Cards still open (a filing that failed, a close that did not land, a card a person blocked): wait one window, so
+  // the stages behind this release are not starved by it.
+  if (kept.length > 0) rt.memory.releaseBackoff.start(`${repoConfig.githubRepo}#${rel.pr}`, config.backoff.releaseRetry);
+  if (kept.length === 0) await dropRelease(rt, repoConfig, rel.pr, logger);
+  else if (kept.length < rel.issues.length) await putRelease(rt, repoConfig, { ...rel, issues: kept }, logger);
 }
 
 /**
@@ -409,6 +548,8 @@ async function holdRelease(
   const first = rel.hold !== v.hold || rel.phase !== "held";
   const held: ProdRelease = {
     ...rel, phase: "held", attempts, retryAt, hold: v.hold,
+    // The hold's age starts at the first hold and is kept across every re-hold.
+    originatedAt: rel.originatedAt ?? iso(now()).replace(/\.\d+Z$/, "Z"),
     ...(verifiedHead ? { verifiedHead } : {}),
     ...(v.evidence ? { evidence: v.evidence } : {}),
   };
@@ -434,7 +575,42 @@ async function holdRelease(
     for (const n of await writable(repoConfig, rel, logger)) await comment(repoConfig, n, body, logger);
   }
   logger.warn(`Release PR #${rel.pr}: prod verification held (${v.hold}), attempt ${attempts}; re-verify at ${retryAt}`);
+  if (v.hold === "acceptance-failed") await notifyEmOwedStep(repoConfig, config, held, await writable(repoConfig, rel, logger), logger);
   return true;
+}
+
+/** A card body that names a step the EM owes after the deploy (`EM-owned`); the card's author writes it. */
+export const EM_OWED_STEP = /\bEM[- ]owned\b/i;
+
+/**
+ * A prod acceptance that failed on a card naming an EM-owned step: file the EM's follow-up now, on the first failure,
+ * not after the maximum hold age. The failure is the trigger, so the EM never has to remember the step. Idempotent
+ * (one card per hold origin; the EM's script finds it by marker), so each re-hold may call it and a failed filing is
+ * retried. Never throws.
+ */
+export async function notifyEmOwedStep(
+  repoConfig: RepoConfig, config: AgentConfig, held: ProdRelease, cards: readonly number[], logger: Logger,
+  readBody: (card: number) => Promise<string> = (n) => codeHost().readIssueBody(repoConfig, n),
+  plugin: Pick<Unsticker, "fileVerifyFollowUp"> | undefined = roleFor("unstick", config),
+): Promise<void> {
+  if (!plugin?.fileVerifyFollowUp) return;
+  for (const card of cards) {
+    try {
+      const body = await readBody(card);
+      if (!EM_OWED_STEP.test(body)) continue;
+      const label = repoConfig.epicRefLabel;
+      const res = await plugin.fileVerifyFollowUp(repoConfig, config, {
+        prNumber: held.pr, card, originatedAt: held.originatedAt ?? "", reason: held.hold ?? "", outcome: "failed",
+        verdict: `prod acceptance failed (${held.hold}) and the card names an EM-owned step`,
+        evidence: evidenceLinks(held.evidence), epic: label ? (epicRefs(body, label)[0] ?? null) : null,
+        owner: config.unstickEscalationOwner ?? "",
+      }, logger);
+      if (res.kind === "failed") logger.warn(`Release PR #${held.pr}: #${card} names an EM-owned step but its follow-up was not filed (${res.detail}); retried next hold`);
+      else logger.info(`Release PR #${held.pr}: #${card} EM-owned step follow-up ${res.kind}: ${res.url}`);
+    } catch (err) {
+      logger.warn(`Release PR #${held.pr}: could not check #${card} for an EM-owned step: ${errText(err)}`);
+    }
+  }
 }
 
 /** A STOP: the issues need a person. Blocked, with the reason on each; `release pending` stays. */
@@ -452,6 +628,10 @@ export const DEPLOY_STOPS: Readonly<Record<string, string>> = {
 
 /** The longest a time hold is waited for before the release is asked about again: a far `eligible_at` is re-checked daily. */
 export const MAX_TIME_HOLD_MS = 24 * 3_600_000;
+/** The floor of a follow-up's observation window: its endpoint is never earlier than the deploy time plus this (EM epic #2985). */
+export const FOLLOW_UP_WINDOW_MS = 7 * 86_400_000;
+/** The follow-up's endpoint is also never earlier than its first run plus this, so a far check is never refused. */
+export const FOLLOW_UP_AFTER_RUN_MS = 86_400_000;
 
 /**
  * What an unmerged deploy's hold means (agent contract v1). The deployer's own
@@ -475,20 +655,122 @@ export function deployHoldPlan(
   return { kind: "backoff" };
 }
 
-async function stopRelease(rt: ForemanRuntime, repoConfig: RepoConfig, pr: number | null, issues: number[], reason: string, evidence: string | undefined, logger: Logger): Promise<void> {
+async function stopRelease(
+  rt: ForemanRuntime, repoConfig: RepoConfig, pr: number | null, issues: number[], reason: string, evidence: string | undefined, logger: Logger,
+  /** Set for a `predeploy-stop`: the head and the STOP's full text, kept so the SRE is asked again later and an identical STOP stays silent. */
+  predeploy?: { head: string; reason: string; recheckMs: number },
+  /** Set during a re-check that ended in `owner-hold` only: the retry record stays (its clock restarts). Every other non-predeploy stop (Tech Lead refusal, merge-refused-repeatedly, merge-blocked-check) ends the timed retry. */
+  keep?: PredeployStop,
+  /** Set when the EM seat's unstick must be told (the event carries it; a stop with none reaches the EM only by the board). */
+  stuck?: UnstickKind,
+): Promise<{ recorded: boolean }> {
+  let repeat = false;
+  let recorded = true;
+  if (pr) {
+    // What the last STOP said, read before it is replaced: a repeat of it is not commented again. An unreadable record says it again.
+    const prev = predeploy ? (await rt.records.loadPrRecord(repoConfig, pr))?.predeployStop : undefined;
+    repeat = !!prev && prev.reason === predeploy!.reason;
+    recorded = await rt.records.updatePrRecord(repoConfig, pr, (d) => {
+      if (predeploy) d.predeployStop = { at: iso(now()), issues: [...issues], head: predeploy.head, reason: predeploy.reason } satisfies PredeployStop;
+      else if (keep) d.predeployStop = { ...keep, at: iso(now()) };
+      else delete d.predeployStop;
+    });
+    if (!recorded) logger.warn(`Release PR #${pr}: could not record the stop; it is not re-checked until the record saves`);
+  }
+  const blockedLabel = repoConfig.github.blockedLabel;
   const body =
     `${codeHost().RELEASE_STOP_MARK} ${pr ? `Release PR #${pr}: ` : ""}${reason}${evidence ? ` (${evidence})` : ""}. ` +
-    `The Foreman will not retry it while this issue carries \`${repoConfig.github.blockedLabel}\`; remove the label to release it again.`;
+    (predeploy
+      ? `The Foreman asks the SRE to run the pre-deploy check again ${formatWait(predeploy.recheckMs)} after this stop and lifts \`${blockedLabel}\` ` +
+        `itself when it passes; a repeat of this stop is not commented again. A \`${blockedLabel}\` you apply yourself is never retried, ` +
+        "and removing the label releases it at once."
+      : `The Foreman will not retry it while this issue carries \`${blockedLabel}\`; remove the label to release it again.`);
   for (const n of issues) {
     try {
       await codeHost().addBlockedLabel(repoConfig, n);
     } catch (err) {
       logger.warn(`Could not block #${n}: ${errText(err)}`);
     }
+    if (repeat) continue;
     await comment(repoConfig, n, body, logger);
-    await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: `release stopped: ${reason}` }, repoConfig, logger);
+    await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: `release stopped: ${reason}`, ...(stuck ? { stuck } : {}) }, repoConfig, logger);
   }
-  logger.warn(`${pr ? `Release PR #${pr}` : "Release"} stopped (${reason}); blocked ${issues.map((n) => `#${n}`).join(", ")}`);
+  logger.warn(`${pr ? `Release PR #${pr}` : "Release"} stopped (${reason}); blocked ${issues.map((n) => `#${n}`).join(", ")}${repeat ? " (same stop as last time; not commented)" : ""}`);
+  return { recorded };
+}
+
+/**
+ * Is this open release PR's `predeploy-stop` due for the SRE's re-check? Only when the Foreman's own record says it
+ * blocked every issue that is blocked now (a `blocked` it did not record is a person's), no `blocked` label on them was
+ * ever applied by anyone but the Foreman, and `backoff.predeployStopRecheckMs` has passed since the last
+ * STOP. Returns the record, or null: left blocked.
+ */
+async function predeployRecheck(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, pr: number, rec: PredeployStop | undefined, blocked: number[], open: number[], logger: Logger): Promise<PredeployStop | null> {
+  if (!rec) return null;
+  // Linear: the recorded issues once, then each blocked issue against them.
+  const recorded = new Set(rec.issues);
+  // A person who removes `blocked` from one issue the stop names releases the whole stop: the rest are lifted and the SRE
+  // asked on this pass, not when the timer runs out. WHY (#347): a release sat 11 hours after the EM
+  // lifted two of its three issues. Only issues in the record are lifted; a `blocked` outside it holds the release below.
+  const blockedNow = new Set(blocked);
+  const released = open.some((n) => recorded.has(n) && !blockedNow.has(n));
+  if (!released && !(now() >= Date.parse(rec.at) + config.backoff.predeployStopRecheckMs)) return null;
+  if (blocked.some((n) => !recorded.has(n))) return null;
+  for (const n of blocked) {
+    const key = `${repoConfig.githubRepo}#${pr}#${n}`;
+    if (rt.memory.personBlocked.has(key)) return null;
+    try {
+      if (await codeHost().blockedByPerson(repoConfig, n)) {
+        rt.memory.personBlocked.add(key);
+        logger.info(`Release PR #${pr}: #${n} is blocked by a person; the pre-deploy stop is not re-checked`);
+        return null;
+      }
+    } catch (err) {
+      logger.warn(`Could not tell who blocked #${n}; the pre-deploy stop is not re-checked this pass: ${errText(err)}`);
+      return null;
+    }
+  }
+  return rec;
+}
+
+/**
+ * Before the SRE is asked again: lift `blocked` from the issues the Foreman itself stopped (the SRE's deploy returns
+ * `owner-hold` without validating while any carried issue has it). False when a label could not be lifted: the ones
+ * lifted are put back and the SRE is not called.
+ */
+async function liftForRecheck(repoConfig: RepoConfig, pr: number, issues: number[], logger: Logger): Promise<boolean> {
+  const lifted: number[] = [];
+  for (const n of issues) {
+    try {
+      await codeHost().removeBlockedLabel(repoConfig, n);
+      lifted.push(n);
+    } catch (err) {
+      logger.warn(`Release PR #${pr}: could not lift ${repoConfig.github.blockedLabel} from #${n} for the pre-deploy re-check: ${errText(err)}`);
+      await reapplyBlocked(repoConfig, lifted, logger);
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Put the Foreman's own `blocked` back on `issues` after a re-check that did not promote. */
+async function reapplyBlocked(repoConfig: RepoConfig, issues: number[], logger: Logger): Promise<void> {
+  for (const n of issues) {
+    try {
+      await codeHost().addBlockedLabel(repoConfig, n);
+    } catch (err) {
+      logger.warn(`Could not re-apply ${repoConfig.github.blockedLabel} to #${n}: ${errText(err)}`);
+    }
+  }
+}
+
+/** The re-check passed (the SRE merged; `blocked` is already lifted): say so on each issue and drop the retry record. */
+async function finishPredeployRecheck(rt: ForemanRuntime, repoConfig: RepoConfig, pr: number, issues: number[], logger: Logger): Promise<void> {
+  for (const n of issues) {
+    await comment(repoConfig, n, `The SRE's pre-deploy re-check of release PR #${pr} passed. The Foreman lifted \`${repoConfig.github.blockedLabel}\` and the release went on.`, logger);
+  }
+  await rt.records.updatePrRecord(repoConfig, pr, (d) => { delete d.predeployStop; });
+  logger.info(`Release PR #${pr}: pre-deploy re-check passed; lifted ${repoConfig.github.blockedLabel} from ${issues.map((n) => `#${n}`).join(", ")}`);
 }
 
 /**
@@ -590,6 +872,7 @@ async function adoptMergedReleases(rt: ForemanRuntime, repoConfig: RepoConfig, r
     // Only issues the Foreman's lifecycle owns (they carry the trigger label):
     // a `#N` in the body can be a PR or a passing mention.
     const issues: number[] = [];
+    const views: IssueSnapshot[] = [];
     try {
       for (const n of named) {
         const v = await codeHost().viewIssue(repoConfig, n);
@@ -597,11 +880,27 @@ async function adoptMergedReleases(rt: ForemanRuntime, repoConfig: RepoConfig, r
         if (v?.state === "CLOSED" && (verified[n] || noop[n])) continue;
         // A net-zero issue whose merge is not on production was closed with its own outcome: no release carries it.
         if (noop[n]) continue;
-        if (v?.labels.includes(repoConfig.triggerLabel)) issues.push(n);
+        if (v?.state === "CLOSED" && pr.mergedAt && await codeHost().closedNotPlannedBefore(repoConfig, n, Date.parse(pr.mergedAt))) continue;
+        if (!v?.labels.includes(repoConfig.triggerLabel)) continue;
+        issues.push(n);
+        views.push({ number: n, title: "", labels: v.labels.map((name) => ({ name })) });
       }
     } catch (err) {
       logger.debug(`Could not read release PR #${pr.number}'s issues: ${errText(err)}`);
       continue;
+    }
+    // An unsigned dark issue shipped switched off (withoutDark): this release neither verifies nor closes it, so it is
+    // not adopted either. Its turn-on is a later, signed release (#353). Dark by its Pre-Flight alone: a flag the code
+    // did not name yet never let the release past the sign-off gate, so it is no turn-on either.
+    // Unsigned by the sign-off gate's own reading, so a sign-off label the Foreman wrote itself is no sign-off here either.
+    const unsigned = views.length === 0 ? [] : await codeHost().unsignedIssues(views, new Set(issues), repoConfig.lifecycleLabels,
+      codeHost().foremanAppliedOrHold(repoConfig, logger));
+    if (unsigned.length > 0) {
+      const dark = await codeHost().darkIssues(repoConfig, unsigned, logger);
+      for (const n of dark.keys()) issues.splice(issues.indexOf(n), 1);
+      // Recorded here too: a release first seen merged never passed deploy(), so its dark issues hold on their
+      // enablement only if adoption marks them (SLA-5216).
+      await markDark(repoConfig, pr.number, pr.mergeSha ?? undefined, dark, logger);
     }
     if (issues.length === 0) {
       rt.memory.adoptChecked.add(key);
@@ -642,7 +941,7 @@ async function closeNetZero(rt: ForemanRuntime, repoConfig: RepoConfig, n: numbe
  * An issue joined to a held release before it was known to be net-zero (foreman#117): it stops being carried. It is
  * closed with the no-op note and leaves the release's record; the release stays held for the issues that remain.
  */
-async function closeHeldNetZero(rt: ForemanRuntime, repoConfig: RepoConfig, releases: readonly ProdRelease[], logger: Logger): Promise<void> {
+async function closeHeldNetZero(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, releases: readonly ProdRelease[], logger: Logger): Promise<void> {
   const held = releases.filter((r) => r.phase === "held" && r.issues.length > 0);
   if (held.length === 0) return;
   const open = new Set((await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger)).map((i) => i.number));
@@ -654,24 +953,102 @@ async function closeHeldNetZero(rt: ForemanRuntime, repoConfig: RepoConfig, rele
       noop = await codeHost().netZeroOffProduction(repoConfig, candidates, logger);
     } catch (err) {
       logger.warn(`Release PR #${rel.pr}: could not tell whether ${candidates.map((n) => `#${n}`).join(", ")} changed anything; left alone this scan: ${errText(err)}`);
+      await noteReleaseRead(rt, repoConfig, config, candidates, errText(err), `release PR #${rel.pr}'s`, logger);
       continue;
     }
+    await noteReleaseRead(rt, repoConfig, config, candidates, null, "", logger);
     const closed: number[] = [];
     for (const [n, w] of noop) if (await closeNetZero(rt, repoConfig, n, w, "prodReverified", logger)) closed.push(n);
     if (closed.length === 0) continue;
-    const rest = rel.issues.filter((n) => !closed.includes(n));
+    const closedSet = new Set(closed);
+    const rest = rel.issues.filter((n) => !closedSet.has(n));
     if (rest.length === 0) await dropRelease(rt, repoConfig, rel.pr, logger);
     else await putRelease(rt, repoConfig, { ...rel, issues: rest }, logger);
   }
 }
 
-async function blockOrphans(rt: ForemanRuntime, repoConfig: RepoConfig, releases: readonly ProdRelease[], logger: Logger): Promise<void> {
-  await closeHeldNetZero(rt, repoConfig, releases, logger);
+/**
+ * The release-read failure a scan leaves on an issue whose row was `prev`, and whether this failure escalates it. Pure,
+ * exported for tests (the outcome-returning pattern). `firstFailedAt` is kept while the reads keep failing; it
+ * escalates once, the first failure at or past `limitMs` from it; an escalated row keeps its `escalatedAt`.
+ */
+export function nextReleaseReadHold(
+  prev: ReleaseReadHold | undefined, error: string, now: number, limitMs: number,
+): { hold: ReleaseReadHold; escalates: boolean } {
+  const same = prev !== undefined && !Number.isNaN(Date.parse(prev.firstFailedAt));
+  const firstFailedAt = same ? prev.firstFailedAt : new Date(now).toISOString();
+  if (same && prev.escalatedAt) return { hold: { error, firstFailedAt, escalatedAt: prev.escalatedAt }, escalates: false };
+  const escalates = now - Date.parse(firstFailedAt) >= limitMs;
+  return { hold: { error, firstFailedAt, ...(escalates ? { escalatedAt: new Date(now).toISOString() } : {}) }, escalates };
+}
+
+/** The reason an escalated release-read failure blocks its issue with: what failed, the error and since when. Pure, exported for tests. */
+export function releaseReadHoldReason(what: string, hold: ReleaseReadHold, now: number, limitMs: number): string {
+  return `${what} read of whether this issue changed anything has failed on every scan since ${hold.firstFailedAt} ` +
+    `(${formatWait(now - Date.parse(hold.firstFailedAt))}, past the ${formatWait(limitMs)} bound): ${hold.error}. ` +
+    "Nothing was decided about the issue, so the release stage could neither carry nor close it; it needs a person to look at the failing read";
+}
+
+/**
+ * Records the outcome of one release-stage read for `issues`. A failure (`error` set) starts or keeps each issue's
+ * `releaseReadHeld`; past `toolingHoldLimitMs` the issues are blocked once through `stopRelease`, and the EM seat's
+ * unstick is told (`dead-zone`: the stage has no path for it). A success (`error` null) clears the row and lifts the
+ * block this escalation applied, unless a person owns it (`blockedByPerson`). Resolves the issues whose block it lifted.
+ */
+export async function noteReleaseRead(
+  rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, issues: readonly number[], error: string | null, what: string, logger: Logger,
+): Promise<number[]> {
+  const lifted: number[] = [];
+  if (issues.length === 0) return lifted;
+  const loaded = await rt.records.loadIssueRecords(repoConfig, [...issues]);
+  const held = fieldTable(loaded, "releaseReadHeld");
+  const t = now();
+  const escalating: number[] = [];
+  let reason = "";
+  for (const n of issues) {
+    if (loaded.unavailable.has(n)) continue;  // not acted on while its record cannot be read
+    const prev = held[n];
+    if (error === null) {
+      if (!prev) continue;
+      if (prev.escalatedAt) {
+        let person: boolean;
+        // Ownership unknown: keep the marker so the next scan reads it again, never guess either way.
+        try { person = await codeHost().blockedByPerson(repoConfig, n); } catch (err) { logger.warn(`Could not tell who blocked #${n}: ${errText(err)}`); continue; }
+        if (!person) {
+          try { await codeHost().removeBlockedLabel(repoConfig, n); } catch (err) { logger.warn(`Could not unblock #${n}: ${errText(err)}`); continue; }
+          lifted.push(n);
+          await emit(rt, { kind: "unblocked", item: itemOf(repoConfig, n), reason: "the release stage's read works again" }, repoConfig, logger);
+          logger.info(`#${n}: the release read works again; its read-failure block is lifted`);
+        }
+      }
+      await rt.records.updateIssueRecord(repoConfig, n, (d) => { delete d.releaseReadHeld; });
+      continue;
+    }
+    const next = nextReleaseReadHold(prev, error, t, config.toolingHoldLimitMs);
+    if (JSON.stringify(next.hold) !== JSON.stringify(prev)) {
+      if (!(await rt.records.updateIssueRecord(repoConfig, n, (d) => { d.releaseReadHeld = next.hold; }))) continue;
+    }
+    if (next.escalates) { escalating.push(n); reason = releaseReadHoldReason(what, next.hold, t, config.toolingHoldLimitMs); }
+  }
+  if (escalating.length > 0) await stopRelease(rt, repoConfig, null, escalating, reason, undefined, logger, undefined, undefined, "dead-zone");
+  return lifted;
+}
+
+async function blockOrphans(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, releases: readonly ProdRelease[], logger: Logger): Promise<void> {
+  await closeHeldNetZero(rt, repoConfig, config, releases, logger);
   const { releasePending } = repoConfig.lifecycleLabels;
   const tracked = new Set(releases.flatMap((r) => r.issues));
-  const orphans = (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger))
-    .filter((i) => codeHost().hasLabel(i, releasePending) && !codeHost().hasLabel(i, repoConfig.github.blockedLabel) && !tracked.has(i.number))
-    .map((i) => i.number);
+  const pending = (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, logger))
+    .filter((i) => codeHost().hasLabel(i, releasePending) && !tracked.has(i.number));
+  // An orphan this stage blocked for a failing read stays in the scan: the read is how it recovers. Any other blocked one is not read.
+  const blockedPending = pending.filter((i) => codeHost().hasLabel(i, repoConfig.github.blockedLabel)).map((i) => i.number);
+  const blockedSet = new Set(blockedPending);
+  const readBlocked = new Set<number>();
+  if (blockedPending.length > 0) {
+    const rec = fieldTable(await rt.records.loadIssueRecords(repoConfig, blockedPending), "releaseReadHeld");
+    for (const n of blockedPending) if (rec[n]?.escalatedAt) readBlocked.add(n);
+  }
+  const orphans = pending.filter((i) => !blockedSet.has(i.number) || readBlocked.has(i.number)).map((i) => i.number);
   if (orphans.length === 0) return;
   if (await codeHost().findOpenPromotionPR(repoConfig.githubRepo, repoConfig.productionBranch, repoConfig.baseBranch, repoConfig.repoPath, logger)) return;
   const diff = await codeHost().countBranchDiffFiles(repoConfig.githubRepo, repoConfig.productionBranch, repoConfig.baseBranch, repoConfig.repoPath, logger);
@@ -687,10 +1064,16 @@ async function blockOrphans(rt: ForemanRuntime, repoConfig: RepoConfig, releases
     noop = await codeHost().netZeroOffProduction(repoConfig, ok, logger);
   } catch (err) {
     logger.warn(`Release orphans: could not tell whether ${ok.map((n) => `#${n}`).join(", ")} changed anything; left alone this scan: ${errText(err)}`);
+    await noteReleaseRead(rt, repoConfig, config, ok, errText(err), "the orphan scan's", logger);
     return;
   }
-  for (const [n, w] of noop) await closeNetZero(rt, repoConfig, n, w, "prodVerified", logger);
-  const carried = ok.filter((n) => !noop.has(n));
+  const lifted = await noteReleaseRead(rt, repoConfig, config, ok, null, "", logger);
+  // A read-blocked orphan whose block was not lifted (a person owns it) is left alone.
+  const liftedSet = new Set(lifted);
+  const free = ok.filter((n) => !readBlocked.has(n) || liftedSet.has(n));
+  const freeSet = new Set(free);
+  for (const [n, w] of noop) if (freeSet.has(n)) await closeNetZero(rt, repoConfig, n, w, "prodVerified", logger);
+  const carried = free.filter((n) => !noop.has(n));
   if (carried.length === 0) return;
   const joined = await joinCarryingRelease(rt, repoConfig, releases, carried, logger);
   // Unreadable is not "no release carries them": they are not blocked on a record that could not be read.
@@ -869,13 +1252,115 @@ async function mergedVerdict(rt: ForemanRuntime, repoConfig: RepoConfig, config:
   }
   const path = transcript(repoConfig, `verify-pr${rel.pr}`, cycleNumber);
   logger.info(`Release PR #${rel.pr}: SRE prod verification, transcript: ${path}`);
-  const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, rel.pr, logger, signal, path, "prod"));
+  const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, rel, logger, signal, path, "prod"));
   if (r.kind === "nothing") return { kind: "defer", reason: r.reason };
   return await fromVerifyResult(rt, r, repoConfig, rel.pr, logger);
 }
 
+/** `2026-12-01T06:00:00.000Z` as `2026-12-01 06:00 UTC`. */
+const utcMinute = (isoTime: string): string => `${isoTime.slice(0, 10)} ${isoTime.slice(11, 16)} UTC`;
+
+/** A hold slug or the class word is not a reason: only prose the SRE wrote is. */
+const SLUG_PREFIX = /^wait-until(-\d{8}T\d{4}Z)?(: |$)/;
+const statedReason = (reason: string | undefined, hold: string): string | undefined => {
+  const r = reason?.trim().replace(/\.+$/, "").replace(SLUG_PREFIX, "").trim();
+  return r && r !== hold ? r : undefined;
+};
+
+/**
+ * The SRE named the time the rest of the production check becomes observable: record it, then announce it.
+ * It never changes when or whether the release closes.
+ */
+async function settleWait(
+  rt: ForemanRuntime, repoConfig: RepoConfig, rel: ProdRelease, v: Extract<Verdict, { kind: "wait" }>, logger: Logger,
+): Promise<void> {
+  const next: ProdRelease = { ...rel, retryAt: v.retryAt };
+  if (await putRelease(rt, repoConfig, next, logger)) await announceWait(rt, repoConfig, next, v, logger);
+}
+
+/**
+ * Say once per `retryAt`, on each of the release's issues (comment and card note), that it is live, verified and
+ * needs nobody: without it the card sits unchanged for the whole wait. The issues are read before the marker is
+ * saved, so a failed read says nothing and is tried again; a save that fails likewise.
+ */
+async function announceWait(
+  rt: ForemanRuntime, repoConfig: RepoConfig, rel: ProdRelease, v: Extract<Verdict, { kind: "wait" }>, logger: Logger,
+  blockedSet?: ReadonlySet<number>,
+): Promise<void> {
+  if (rel.waitNoted === v.retryAt) return;
+  const issues = await writable(repoConfig, rel, logger, blockedSet);
+  if (!(await putRelease(rt, repoConfig, { ...rel, waitNoted: v.retryAt }, logger))) return;
+  const at = utcMinute(v.retryAt);
+  const stated = statedReason(v.reason, v.hold);
+  const why = stated ?? `the part of the SRE's production check that cannot be observed before then${v.evidence ? ` (${v.evidence})` : ""}`;
+  const body = [
+    `**Live in production; waiting until ${at}.** Release PR #${rel.pr} merged to \`${repoConfig.productionBranch}\` as ` +
+    `\`${short(rel.mergeSha)}\`${rel.tag ? ` (tag \`${rel.tag}\`)` : ""} and the SRE verified the deploy.`,
+    "",
+    `The Foreman is waiting until ${at} for ${why}. Nothing is needed from anyone: it re-verifies then and closes this ` +
+    `issue on a pass.${stated && v.evidence ? ` Evidence: ${v.evidence}` : ""}`,
+  ].join("\n");
+  for (const n of issues) {
+    await comment(repoConfig, n, body, logger);
+    await emit(rt, {
+      kind: "release",
+      release: { repo: repoConfig.githubRepo, state: "waiting", pr: rel.pr, ...(rel.url ? { url: rel.url } : {}), issues: [itemOf(repoConfig, n)], productionBranch: repoConfig.productionBranch, owned: true, waitUntil: at, waitReason: why },
+    }, repoConfig, logger);
+  }
+}
+
+/**
+ * A check observable only after the next 24 hours is a scheduled Paperclip follow-up, not an open card; the card
+ * closes on everything observable now (owner, 2026-11-15: security_tests#407/#412/#429/#436 sat live in production for
+ * up to 19 days waiting on a monthly cron). The EM books the follow-up, which re-runs the SRE's prod verification at
+ * that time; a failure or an inconclusive run files a follow-up card, and the closed issues stay closed. The booking
+ * carries the release's origin (when it deployed), a finite endpoint (the later of the origin plus `FOLLOW_UP_WINDOW_MS` and the first run plus a day) and the
+ * epic, so a re-arm can never push the check past the window. False, and the release waits as before, when the time is
+ * within 24 hours or nothing was booked: a card is never closed on a check nobody will run.
+ */
+async function deferToFollowUp(
+  rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, rel: ProdRelease, v: Extract<Verdict, { kind: "wait" }>, logger: Logger,
+): Promise<boolean> {
+  const at = Date.parse(v.retryAt);
+  if (!Number.isFinite(at) || at - now() <= MAX_TIME_HOLD_MS) return false;
+  const originMs = Date.parse(rel.mergedAt ?? rel.since);
+  const originatedAt = iso(Number.isFinite(originMs) ? originMs : now()).replace(/\.\d+Z$/, "Z");
+  // Never hold the card for a deferred check (EM ruling, #2985): the endpoint is the later of the 7-day observation floor
+  // and a day after the first run, so a check due 19 days out still books and the card closes at deploy.
+  const endpoint = iso(Math.max(Date.parse(originatedAt) + FOLLOW_UP_WINDOW_MS, at + FOLLOW_UP_AFTER_RUN_MS)).replace(/\.\d+Z$/, "Z");
+  let epic: number | null = null;
+  const label = repoConfig.epicRefLabel;
+  if (label) {
+    for (const n of rel.issues) {
+      try { epic = epicRefs(await codeHost().readIssueBody(repoConfig, n), label)[0] ?? null; } catch { epic = null; }
+      if (epic !== null) break;
+    }
+  }
+  const booked = await roleFor("unstick", config)?.scheduleProdFollowUp?.(repoConfig, config, rel.pr, rel.issues, v.retryAt, { originatedAt, endpoint, epic }, logger);
+  if (!booked) {
+    logger.warn(`Release PR #${rel.pr}: its follow-up at ${v.retryAt} could not be booked; waiting on the card instead`);
+    return false;
+  }
+  rt.memory.releaseBackoff.clear(`${repoConfig.githubRepo}#${rel.pr}`);
+  const why = statedReason(v.reason, v.hold) ?? "the part of the SRE's production check that cannot be observed before then";
+  logger.info(`Release PR #${rel.pr}: ${why} is a scheduled follow-up at ${v.retryAt} (${booked}); closing on the rest`);
+  await passRelease(rt, repoConfig, { ...rel, retryAt: undefined }, rel.phase === "held" ? "prodReverified" : "prodVerified", v.evidence, logger,
+    `everything observable now passed; ${why} is re-checked at ${utcMinute(v.retryAt)} by a scheduled follow-up (${booked.replace(/^scheduled /, "routine ")}); if the check fails or cannot be run, a follow-up card is filed and this issue stays closed`);
+  return true;
+}
+
 /** Act on a verdict for a release that has merged (first verification, or a held re-verify). */
-async function settle(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, rel: ProdRelease, v: Verdict, logger: Logger): Promise<void> {
+async function settle(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, relIn: ProdRelease, vIn: Verdict, logger: Logger): Promise<void> {
+  let rel = relIn;
+  let v = vIn;
+  // Every path that reaches issue effects (the immediate settlement after a deploy, merged processing, held retries) passes
+  // here: an issue cancelled before the merge leaves the release, and its rows the verdict, before any comment, reopen or label.
+  if (!shedChecked.has(rel)) {
+    const kept = await shedNotPlanned(rt, repoConfig, rel, logger);
+    if (!kept) return;
+    rel = kept;
+  }
+  v = withoutShedRows(v, shedIssues.get(rel) ?? [], rel.issues);
   const key = `${repoConfig.githubRepo}#${rel.pr}`;
   // The gate: nothing settles (pass, hold, wait, defer, prodReverified) while an unrelated-error report for this PR is unsaved.
   await rt.handoffs.settleHandoffs(repoConfig, handoffSubject(repoConfig.githubRepo, rel.pr));
@@ -889,8 +1374,9 @@ async function settle(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
       await holdFailing(rt, repoConfig, config, rel, v, v.rows, "prodHeld", rel.phase === "held" ? "prodReverified" : "prodVerified", logger);
       return;
     case "wait":
+      if (await deferToFollowUp(rt, repoConfig, config, rel, v, logger)) return;
       logger.info(`Release PR #${rel.pr}: the SRE can verify the rest after ${v.retryAt} (${v.hold})`);
-      await putRelease(rt, repoConfig, { ...rel, retryAt: v.retryAt }, logger);
+      await settleWait(rt, repoConfig, rel, v, logger);
       return;
     case "defer": {
       const ms = rt.memory.releaseBackoff.start(key, config.backoff.releaseRetry);
@@ -954,12 +1440,13 @@ async function settleSoak(
       rt.memory.releaseBackoff.clear(key);
       const hold = { hold: `soak:${v.hold}`, ...(v.evidence ? { evidence: v.evidence } : {}) };
       if (held) {
-        // Still held by its soak: keep the attempt count, so the re-verify backs off. An issue whose own rows
-        // passed was reopened with the rest: it closes now.
+        // Still held by its soak: keep the attempt count, so the re-verify backs off. An issue reopened by an earlier
+        // whole-release soak hold whose own row now passes closes now (a row-graded failure only; see splitByIssueRows).
         await holdFailing(rt, repoConfig, config, { ...rel, soaked: true }, hold, v.rows, "soakHeld", "prodReverified", logger);
         return;
       }
-      // The issues whose own rows passed stay closed with their verification; the rest are reopened and held.
+      // Only when the failure is graded on issue rows (splitByIssueRows): the issues whose own rows passed stay closed
+      // with their verification and the rest are reopened and held. A release-level soak hold reopens and holds all.
       const split = splitByIssueRows(rel.issues, v.hold, v.rows);
       for (const n of split?.held ?? rel.issues) await rt.records.updateIssueRecord(repoConfig, n, (d) => { delete d.prodVerified; });
       await holdFailing(rt, repoConfig, config, { ...rel, soaked: true, attempts: 0, phase: "soaking", hold: undefined }, hold, v.rows, "soakHeld", null, logger);
@@ -972,14 +1459,122 @@ async function settleSoak(
 async function soak(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, rel: ProdRelease, logger: Logger, cycleNumber: number): Promise<void> {
   const path = transcript(repoConfig, `soak-pr${rel.pr}`, cycleNumber);
   logger.info(`Release PR #${rel.pr}: SRE 30-minute soak, transcript: ${path}`);
-  const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, rel.pr, logger, signal, path, "soak"));
+  const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, rel, logger, signal, path, "soak"));
   await settleSoak(rt, repoConfig, config, rel, r, logger, false);
+}
+
+/**
+ * `unsigned` less the dark issues: an issue whose Pre-Flight names `Dark flag: <ENV_NAME>` ships with its flag off, so
+ * an unsigned one never holds the release (#353: one unsigned feature held a service's release and seven signed issues).
+ * It is not `release pending`, so this release neither verifies nor closes it; once signed, a later release carries
+ * its turn-on (foreman#283). `shipped` is the head the release carries: a flag counts only once that code names it.
+ * `seen` collects the dark issues and their flags, for the sign-off status and the shipped-dark record.
+ */
+async function withoutDark(repoConfig: RepoConfig, pr: number, unsigned: number[], logger: Logger, shipped: string, seen?: Map<number, string>): Promise<number[]> {
+  if (unsigned.length === 0) return unsigned;
+  const dark = await codeHost().darkIssues(repoConfig, unsigned, logger, shipped);
+  if (dark.size === 0) return unsigned;
+  for (const [n, flag] of dark) seen?.set(n, flag);
+  logger.info(`Release PR #${pr}: ${[...dark].map(([n, flag]) => `#${n} (\`${flag}\` off)`).join(", ")} unsigned but dark; it ships switched off and does not hold the release`);
+  return unsigned.filter((n) => !dark.has(n));
+}
+
+/**
+ * The unsigned dark issues a merged release carried but does not verify: those its deploy recorded (`rel.dark`), and
+ * the open lifecycle issues its body lists outside `rel.issues`, unsigned by the gate's reading and dark by their
+ * Pre-Flight, so a record written before `dark` existed is covered too (SLA-5216).
+ */
+async function mergedDark(repoConfig: RepoConfig, body: string, rel: ProdRelease, logger: Logger): Promise<Map<number, string>> {
+  const recorded = new Map(Object.entries(rel.dark ?? {}).map(([n, flag]) => [Number(n), flag]));
+  try {
+    const listed = releaseIssues(body).filter((n) => n !== rel.pr && !rel.issues.includes(n) && !recorded.has(n));
+    const views: IssueSnapshot[] = [];
+    for (const n of listed) {
+      const v = await codeHost().viewIssue(repoConfig, n);
+      if (v?.state === "OPEN" && v.labels.includes(repoConfig.triggerLabel)) views.push({ number: n, title: "", labels: v.labels.map((name) => ({ name })) });
+    }
+    if (views.length === 0) return recorded;
+    const unsigned = await codeHost().unsignedIssues(views, new Set(views.map((v) => v.number)), repoConfig.lifecycleLabels,
+      codeHost().foremanAppliedOrHold(repoConfig, logger));
+    if (unsigned.length > 0) for (const [n, flag] of await codeHost().darkIssues(repoConfig, unsigned, logger)) recorded.set(n, flag);
+  } catch (err) {
+    logger.warn(`Release PR #${rel.pr}: could not read its body's dark issues: ${errText(err)}`);
+  }
+  return recorded;
+}
+
+/**
+ * Each issue `pr` shipped dark is labelled shipped-dark (`github.shippedDarkLabel`) and told so once, so its card holds on its enablement rather
+ * than asking for a release gate that has nothing left to release (SLA-5216). A failure is logged: the release stands.
+ */
+async function markDark(repoConfig: RepoConfig, pr: number, mergeSha: string | undefined, dark: ReadonlyMap<number, string>, logger: Logger): Promise<void> {
+  for (const [n, flag] of dark) {
+    try {
+      await codeHost().markShippedDark(repoConfig, n, flag, pr, mergeSha);
+      logger.info(`Release PR #${pr}: #${n} shipped dark (\`${flag}\` off); marked \`shipped dark\`, enablement unsigned`);
+    } catch (err) {
+      logger.warn(`Release PR #${pr}: could not mark #${n} shipped dark: ${errText(err)}`);
+    }
+  }
+}
+
+/** What each release hold tells StallClock besides its issues: the one action that clears it and the clearing event. */
+const RELEASE_STALLS = {
+  "release-sign-off": { nextAction: "sign", resumptionCondition: "every issue the release lists is signed off by the EM, ships dark, or leaves the release" },
+  "release-blocked-label": { nextAction: "revert", resumptionCondition: "the blocked label is removed from every affected issue" },
+} as const satisfies Partial<Record<StallCause, { nextAction: string; resumptionCondition: string }>>;
+
+/**
+ * Tell StallClock whether the release is held for `cause` right now: `held` non-empty reports it, empty resolves it.
+ * StallClock owns the clock, so this only passes the facts and never decides about time; the release is one stall,
+ * stored on the issue already carrying the standing one, else the first held issue. `known` is the records the pass
+ * already read. A report that cannot be made is logged and changes nothing: the caller's hold stands either way.
+ */
+async function trackHold(rt: ForemanRuntime, repoConfig: RepoConfig, cause: keyof typeof RELEASE_STALLS, held: readonly number[], pr: number, known: ReadonlyMap<number, IssueRecord>, logger: Logger): Promise<void> {
+  if (!stallClockEnabled()) return;
+  try {
+    const at = new Date().toISOString();
+    const standing = [...known].filter(([, r]) => unresolvedStalls(r.stalls).some((s) => s.cause === cause)).map(([n]) => n);
+    if (held.length === 0) {
+      for (const n of standing) await resolveStall(rt, repoConfig, n, cause, at);
+      return;
+    }
+    const affected = [...held].sort((a, b) => a - b);
+    await report(rt, repoConfig, {
+      issue: standing[0] ?? affected[0]!, cause, eventAt: at, affected: affected.map((n) => `${repoConfig.githubRepo}#${n}`),
+      resolver: "EM", ...RELEASE_STALLS[cause], evidence: `https://github.com/${repoConfig.githubRepo}/pull/${pr}`,
+    });
+  } catch (err) {
+    logger.warn(`Release PR #${pr}: could not record the ${cause} hold with the stall clock: ${errText(err)}`);
+  }
 }
 
 /**
  * Deploy the open release PR: Tech Lead approval at its head, then the SRE's
  * deploy. Returns false when there is nothing to deploy this pass.
  */
+const PREREQ_PREVIEW_HEADING = "## Production Prerequisites (preview)";
+
+/**
+ * While a release waits on sign-off, ask the SRE for its read-only production-prerequisites preview, once per
+ * head sha: "already previewed" is the PR's own preview comment carrying `sha=<head>`, so a restart forgets
+ * nothing. Never throws, never charges an attempt, and its result reaches nothing that approves, merges or
+ * verifies: a refused or unavailable preview only logs, and the sign-off sync that follows still runs.
+ */
+async function previewPrerequisites(repoConfig: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger): Promise<void> {
+  const preview = roleFor("deployer", config)?.previewPrerequisites;
+  if (!preview) return;
+  try {
+    const comments = await codeHost().commentsWithTimes(repoConfig, pr);
+    if (comments.some((c) => c.body.startsWith(PREREQ_PREVIEW_HEADING) && c.body.includes(`sha=${sha}`))) return;
+    const deployer = roleFor("deployer", config);
+    const r = await asRun(repoConfig, (signal) => preview.call(deployer, repoConfig, config, pr, sha, logger, signal));
+    if (r.kind !== "posted") logger.info(`Release PR #${pr}: no prerequisite preview at ${short(sha)} (${r.kind}: ${r.reason})`);
+  } catch (err) {
+    logger.warn(`Release PR #${pr}: prerequisite preview failed: ${errText(err)}`);
+  }
+}
+
 async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, logger: Logger, cycleNumber: number): Promise<boolean> {
   const open = await codeHost().findOpenPromotionPR(repoConfig.githubRepo, repoConfig.productionBranch, repoConfig.baseBranch, repoConfig.repoPath, logger);
   if (!open) return false;
@@ -1008,24 +1603,55 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   // while the release lists an issue without `ready for prod release` (or a label
   // it moves on to). Before the back-off wait, so the hold shows at once; it
   // clears itself on the pass after the last issue is signed.
-  const unsigned = await codeHost().unsignedIssues(issues, listed, repoConfig.lifecycleLabels, codeHost().foremanAppliedOrHold(repoConfig, logger));
+  // The dark issues this release ships switched off: named on the sign-off status, recorded on each once it merges.
+  const dark = new Map<number, string>();
+  const unsigned = await withoutDark(repoConfig, open.number,
+    await codeHost().unsignedIssues(issues, listed, repoConfig.lifecycleLabels, codeHost().foremanAppliedOrHold(repoConfig, logger)), logger,
+    repoConfig.baseBranch, dark);
+  await trackHold(rt, repoConfig, "release-sign-off", unsigned, open.number, gate.loaded.records, logger);
   if (unsigned.length > 0) {
     try {
-      await codeHost().syncSignoff(repoConfig, open.number, (await codeHost().viewReleasePr(repoConfig, open.number)).headSha, unsigned, logger);
+      const headSha = (await codeHost().viewReleasePr(repoConfig, open.number)).headSha;
+      await previewPrerequisites(repoConfig, config, open.number, headSha, logger);
+      await codeHost().syncSignoff(repoConfig, open.number, headSha, unsigned, logger);
     } catch (err) {
       logger.warn(`Could not read release PR #${open.number}: ${errText(err)}`);
     }
     logger.info(`Release PR #${open.number}: ${unsigned.map((n) => `#${n}`).join(", ")} not signed off by the EM; not deploying`);
     return false;
   }
-  if (rt.memory.releaseBackoff.waiting(key)) return false;
+  // Every listed issue is signed. A release held below (back-off, a `blocked` issue) still settles the
+  // sign-off status first: a stale failure would keep its cards at awaiting sign-off, naming the EM for a
+  // hold that is the SRE's or a person's.
+  const settleSignoff = async (): Promise<void> => {
+    try {
+      const headSha = (await codeHost().viewReleasePr(repoConfig, open.number)).headSha;
+      const head = await codeHost().unsignedInHead(repoConfig, logger);
+      if (head === null) return;
+      const lateUnsigned = await withoutDark(repoConfig, open.number, head.unsigned, logger, headSha, dark);
+      const clear = lateUnsigned.length === 0 && head.unresolved.length === 0;
+      await codeHost().syncSignoff(repoConfig, open.number, headSha, lateUnsigned, logger, head.unresolved, clear ? [...dark.keys()] : []);
+    } catch (err) {
+      logger.warn(`Could not settle the sign-off status of release PR #${open.number}: ${errText(err)}`);
+    }
+  };
+  if (rt.memory.releaseBackoff.waiting(key)) {
+    await settleSignoff();
+    return false;
+  }
   const pending = issues.filter((i) => codeHost().hasLabel(i, repoConfig.lifecycleLabels.releasePending)).map((i) => i.number);
   if (pending.length === 0) return false;
   const stopped = issues.filter((i) => codeHost().hasLabel(i, repoConfig.github.blockedLabel)).map((i) => i.number);
-  if (stopped.length > 0) {
+  // A `predeploy-stop` the Foreman recorded is asked about again once its interval has passed (the SRE's pre-deploy
+  // check only reads); every other `blocked` is a person's, or a stop that needs one, and holds the release.
+  const recheck = stopped.length > 0 ? await predeployRecheck(rt, repoConfig, config, open.number, own.predeployStop, stopped, issues.map((i) => i.number), logger) : null;
+  if (stopped.length === 0 || !recheck) await trackHold(rt, repoConfig, "release-blocked-label", stopped, open.number, gate.loaded.records, logger);
+  if (stopped.length > 0 && !recheck) {
+    await settleSignoff();
     logger.debug(`Release PR #${open.number}: ${stopped.map((n) => `#${n}`).join(", ")} blocked; not deploying`);
     return false;
   }
+  if (recheck) logger.info(`Release PR #${open.number}: re-checking the pre-deploy stop of ${stopped.map((n) => `#${n}`).join(", ")} (last STOP ${recheck.at})`);
 
   let pr: ReleasePrView;
   try {
@@ -1038,12 +1664,15 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   // The body is a snapshot: an issue that merged to the base branch after it was written is in
   // this head all the same. Read what the head carries now, then the head again: if it moved,
   // the decision was about another commit, so decide again next pass.
-  const late = await codeHost().unsignedInHead(repoConfig, logger);
-  if (late === null) {
+  const head = await codeHost().unsignedInHead(repoConfig, logger);
+  if (head === null) {
     logger.warn(`Release PR #${pr.number}: could not read what ${repoConfig.baseBranch} carries; not deploying`);
     return false;
   }
+  const late = { ...head, unsigned: await withoutDark(repoConfig, pr.number, head.unsigned, logger, pr.headSha, dark) };
   if (late.unsigned.length > 0 || late.unresolved.length > 0) {
+    await trackHold(rt, repoConfig, "release-sign-off", late.unsigned, pr.number, gate.loaded.records, logger);
+    await previewPrerequisites(repoConfig, config, pr.number, pr.headSha, logger);
     await codeHost().syncSignoff(repoConfig, pr.number, pr.headSha, late.unsigned, logger, late.unresolved);
     logger.info(`Release PR #${pr.number}: ${late.unsigned.map((n) => `#${n}`).join(", ")} merged but not signed off by the EM, ${late.unresolved.length} merged PR(s) unread; not deploying`);
     return false;
@@ -1054,8 +1683,10 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
     logger.warn(`Could not re-read release PR #${pr.number}: ${errText(err)}`);
     return false;
   }
-  await codeHost().syncSignoff(repoConfig, pr.number, pr.headSha, [], logger);
+  await codeHost().syncSignoff(repoConfig, pr.number, pr.headSha, [], logger, [], [...dark.keys()]);
 
+  // A shutdown under way starts no new session; the release stays as it is for the next daemon (#462).
+  if (isShutdownRequested()) return false;
   const approvePath = transcript(repoConfig, `approve-pr${pr.number}`, cycleNumber);
   const approval = await asRun(repoConfig, (signal) =>
     roleFor("reviewer", config)?.approvePromotion(repoConfig, config, pr.number, pr.headSha, logger, signal, approvePath) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));
@@ -1069,13 +1700,34 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
     return true;
   }
 
+  // The approval finished while a shutdown began: no deploy starts. Nothing is recorded, so the next daemon approves again
+  // (an approval of the same head is read back) and deploys. A deploy already running is never cut short here.
+  if (isShutdownRequested()) {
+    logger.info(`Release PR #${pr.number}: Tech Lead approved; shutdown requested, the SRE deploy is left for the next daemon`);
+    return true;
+  }
   const t = iso(now());
-  const rel: ProdRelease = { pr: pr.number, url: pr.url, headSha: pr.headSha, issues: pending, phase: "deploying", attempts: 0, since: t };
+  const rel: ProdRelease = { pr: pr.number, url: pr.url, headSha: pr.headSha, issues: pending, phase: "deploying", attempts: 0, since: t,
+    ...(dark.size > 0 ? { dark: Object.fromEntries(dark) } : {}) };
   // Recorded before the SRE merges anything: a deploy whose "deploying" record could not be saved does not happen,
   // so a restart can never find a merge it has no record of (and deploy it again).
   if (!(await putRelease(rt, repoConfig, rel, logger))) {
     const ms = rt.memory.releaseBackoff.start(key, config.backoff.releaseRetry);
     logger.warn(`Release PR #${pr.number}: not deploying; retry in ${formatWait(ms)}`);
+    return true;
+  }
+  // Shutdown during the save: the SRE is not started; the record is dropped so the next daemon approves and deploys.
+  if (isShutdownRequested()) {
+    await dropRelease(rt, repoConfig, pr.number, logger);
+    logger.info(`Release PR #${pr.number}: shutdown requested while recording the release; the SRE deploy is left for the next daemon`);
+    return true;
+  }
+  // A recorded predeploy-stop is re-checked with the Foreman's own `blocked` lifted: the SRE would not validate a release
+  // whose issue carries it. It is put back below on every outcome but a merge.
+  if (recheck && !(await liftForRecheck(repoConfig, pr.number, stopped, logger))) {
+    await dropRelease(rt, repoConfig, pr.number, logger);
+    const ms = rt.memory.releaseBackoff.start(key, config.backoff.releaseRetry);
+    logger.warn(`Release PR #${pr.number}: pre-deploy re-check not run; retry in ${formatWait(ms)}`);
     return true;
   }
   const deployPath = transcript(repoConfig, `deploy-pr${pr.number}`, cycleNumber);
@@ -1085,9 +1737,22 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   if (r.kind !== "trailer" || !r.trailer.merged) {
     // If this cannot be cleared the next pass reads the PR: still open, the "deploying" record is dropped then.
     await dropRelease(rt, repoConfig, pr.number, logger);
+    // The re-check did not promote: the Foreman's `blocked` goes back first, whatever the outcome.
+    if (recheck) await reapplyBlocked(repoConfig, stopped, logger);
     const plan = r.kind === "trailer" ? deployHoldPlan(r.trailer, now()) : undefined;
     if (plan?.kind === "stop" && r.kind === "trailer") {
-      await stopRelease(rt, repoConfig, pr.number, pending, plan.reason, r.trailer.evidence, logger);
+      let predeploy: { head: string; reason: string; recheckMs: number } | undefined;
+      if (r.trailer.hold === "predeploy-stop") {
+        // The SRE's diagnosis (its `breaks` text and gap class), never the evidence URL: each run posts a new comment.
+        let diagnosis: string | null = null;
+        try { diagnosis = await codeHost().readPredeployDiagnosis(repoConfig, pr.number, r.trailer.evidence); } catch (err) { logger.warn(`Could not read the pre-deploy diagnosis: ${errText(err)}`); }
+        // An unreadable diagnosis is unknown, never "the same as last time".
+        const said = diagnosis ?? `unread ${iso(now())}`;
+        predeploy = { head: pr.headSha, reason: [plan.reason, said, r.trailer.holdReason ?? ""].join("\n"), recheckMs: config.backoff.predeployStopRecheckMs };
+      }
+      const { recorded } = await stopRelease(rt, repoConfig, pr.number, pending, plan.reason, r.trailer.evidence, logger, predeploy, !predeploy && r.trailer.hold === "owner-hold" ? recheck ?? undefined : undefined);
+      // A stop that could not be recorded is not due again by its clock: back off instead of asking the SRE every pass.
+      if (predeploy && !recorded) rt.memory.releaseBackoff.start(key, config.backoff.releaseRetry);
       return true;
     }
     if (plan?.kind === "wait") {
@@ -1103,6 +1768,12 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   }
 
   rt.memory.releaseBackoff.clear(key);
+  // The pre-deploy re-check passed: the hold goes before anything below acts on the issues (a blocked one is left alone).
+  if (recheck) {
+    await finishPredeployRecheck(rt, repoConfig, pr.number, stopped, logger);
+    // The labels are gone for good, so the blocked-label stall ends with them.
+    await trackHold(rt, repoConfig, "release-blocked-label", [], pr.number, gate.loaded.records, logger);
+  }
   const tr = r.trailer;
   let mergeSha = tr.mergeSha;
   if (!mergeSha) {
@@ -1114,13 +1785,14 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   // The PR is merged. If "merged" cannot be recorded the "deploying" record stands: the next pass reads the PR as
   // MERGED, moves it to merged and verifies it, so the release is neither deployed again nor skipped.
   if (!(await putRelease(rt, repoConfig, merged, logger))) return true;
+  await markDark(repoConfig, pr.number, mergeSha ?? undefined, dark, logger);
   await followRelease(rt, repoConfig, logger, true);
   await tagRelease(repoConfig, merged, logger);
   await putRelease(rt, repoConfig, merged, logger);
   if (tr.verify === "pass") {
     await settle(rt, repoConfig, config, merged, { kind: "pass", ...(tr.evidence ? { evidence: tr.evidence } : {}) }, logger);
   } else if (tr.verify === "hold" || tr.verify === "fail") {
-    const v = holdVerdict(tr.hold ?? (tr.verify === "fail" ? "prod-verify-failed" : "prod-verify-held"), tr.evidence, tr.issues);
+    const v = holdVerdict(tr.hold ?? (tr.verify === "fail" ? "prod-verify-failed" : "prod-verify-held"), tr.evidence, tr.issues, tr.holdReason);
     // A deferred verdict leaves it `merged`: the next pass verifies it.
     if (v.kind !== "defer") await settle(rt, repoConfig, config, merged, v, logger);
   }
@@ -1169,7 +1841,7 @@ export async function tryRelease(
     if (!reloaded) rlog.info("Release orphans: the release PRs cannot be listed; no issue is joined or blocked this scan");
     else if (reloaded.unreadable.size > 0) rlog.info(`Release orphans: release PR(s) ${[...reloaded.unreadable].map((n) => `#${n}`).join(", ")} cannot be read from the work source; no issue is joined or blocked this scan`);
     else {
-      await blockOrphans(rt, repoConfig, releases, rlog);
+      await blockOrphans(rt, repoConfig, config, releases, rlog);
       await sweepStranded(rt, repoConfig, releases, rlog);
     }
     releases = (await rt.releases.loadReleases(repoConfig, rlog))?.releases ?? releases;
@@ -1196,6 +1868,8 @@ export async function tryRelease(
         if (await putRelease(rt, repoConfig, next, rlog)) {
           follow(next);
           rlog.info(`Release PR #${rel.pr} merged while its deploy was in flight; verifying it`);
+          // The deploy stopped before it marked its dark issues; the merge it carried still shipped them (SLA-5216).
+          await markDark(repoConfig, rel.pr, next.mergeSha, await mergedDark(repoConfig, pr.body, rel, rlog), rlog);
         }
       } else if (await dropRelease(rt, repoConfig, rel.pr, rlog)) {
         follow(rel.pr);
@@ -1237,7 +1911,10 @@ export async function tryRelease(
   // A tracked release acts on its issues (verifies, comments, closes, records): it waits while any of them is unreadable.
   const gate = await rt.records.actionableIssues(repoConfig, current.flatMap((r) => r.issues));
   const said = new Set<number>();
+  /** Releases closed onto a follow-up this pass: their stored record moved on, this view of it did not. */
+  const closedNow = new Set<number>();
   const ready = (rel: ProdRelease) => {
+    if (closedNow.has(rel.pr)) return false;
     if (rt.memory.releaseBackoff.waiting(`${repoConfig.githubRepo}#${rel.pr}`)) return false;
     const blocked = rel.issues.filter((n) => gate.loaded.unavailable.has(n));
     if (blocked.length > 0) {
@@ -1248,7 +1925,48 @@ export async function tryRelease(
     return true;
   };
 
-  const merged = current.find((r) => r.phase === "merged" && ready(r) && due(r.retryAt));
+  // A merged release waiting more than 24 hours on a time the SRE named (saved before follow-ups were booked): book
+  // the follow-up and close it now. Not an action: nothing is verified, the SRE's earlier verdict stands.
+  // One per pass: a conversion closes issues, and each close reads the repo's open issues, so converting a backlog in
+  // one pass costs releases x backlog. The rest convert on the next passes (Tech Lead S2, foreman#334). A booking that
+  // fails backs that release off, so the next pass tries another, and its wait is announced on the card as before.
+  const far = (r: ProdRelease) => Boolean(r.retryAt) && Date.parse(r.retryAt!) - now() > MAX_TIME_HOLD_MS;
+  const unbooked = new Set<number>();
+  for (const w of current.filter((r) => r.phase === "merged" && ready(r) && far(r)).slice(0, 1)) {
+    let booked = false;
+    try {
+      const evidence = await evidenceFor(repoConfig, w.pr, rlog);
+      booked = await deferToFollowUp(rt, repoConfig, config, w, { kind: "wait", retryAt: w.retryAt!, hold: "", ...(evidence ? { evidence } : {}) }, rlog);
+    } catch (err) {
+      rlog.warn(`Release PR #${w.pr}: could not book its follow-up: ${errText(err)}`);
+    }
+    if (booked) closedNow.add(w.pr);
+    else {
+      rt.memory.releaseBackoff.start(`${repoConfig.githubRepo}#${w.pr}`, config.backoff.releaseRetry);
+      unbooked.add(w.pr);
+    }
+  }
+
+  // A merged release waiting on a time the SRE named (a `merged` release has a `retryAt` only from a wait) that was
+  // saved before waits were announced: say so now, once. It is not an action: nothing is verified early and the
+  // time is unchanged. A wait past 24 hours is converted above instead, never announced, unless its booking failed:
+  // each announcement reads the repo's open issues, so announcing a backlog of far waits is releases x backlog.
+  const toAnnounce = current.filter((r) => r.phase === "merged" && r.retryAt && !due(r.retryAt) && r.waitNoted !== r.retryAt
+    && (unbooked.has(r.pr) || (ready(r) && !far(r))));
+  // The snapshot is indexed once for the whole backfill; a failed read leaves it unset and each announcement reads it itself.
+  const blockedIndex = toAnnounce.length > 1 ? await blockedByPerson(repoConfig, rlog).catch(() => undefined) : undefined;
+  for (const w of toAnnounce) {
+    try {
+      const evidence = await evidenceFor(repoConfig, w.pr, rlog);
+      await announceWait(rt, repoConfig, w, { kind: "wait", retryAt: w.retryAt!, hold: "", ...(evidence ? { evidence } : {}) }, rlog, blockedIndex);
+    } catch (err) {
+      rlog.warn(`Release PR #${w.pr}: could not announce its wait: ${errText(err)}`);
+    }
+  }
+
+  const mergedPick = current.find((r) => r.phase === "merged" && ready(r) && due(r.retryAt));
+  const merged = mergedPick ? await shedNotPlanned(rt, repoConfig, mergedPick, rlog) : undefined;
+  if (mergedPick && !merged) return true;
   if (merged) {
     if (!merged.mergeSha) {
       try {
@@ -1262,19 +1980,36 @@ export async function tryRelease(
     return true;
   }
 
-  const held = current.find((r) => r.phase === "held" && ready(r) && due(r.retryAt));
+  // A production-verification hold past its maximum age expires, whatever its back-off says; an unclocked one is stamped.
+  const maxAge = config.backoff.holdMaxAgeMs;
+  for (const r of current) {
+    if (!ready(r)) continue;
+    const state = holdExpiry(r, now(), maxAge);
+    if (state === "unclocked") {
+      await putRelease(rt, repoConfig, { ...r, originatedAt: iso(now()).replace(/\.\d+Z$/, "Z") }, rlog);
+    } else if (state === "expired") {
+      // Shed first: expiry files follow-ups and comments on every listed issue.
+      const kept = await shedNotPlanned(rt, repoConfig, r, rlog);
+      if (kept) await expireHold(rt, repoConfig, config, kept, rlog);
+      return true;
+    }
+  }
+
+  const heldPick = current.find((r) => r.phase === "held" && ready(r) && due(r.retryAt));
+  const held = heldPick ? await shedNotPlanned(rt, repoConfig, heldPick, rlog) : undefined;
+  if (heldPick && !held) return true;
   if (held) {
     const path = transcript(repoConfig, `verify-pr${held.pr}`, cycleNumber);
     // A release held by its soak is cleared by a fresh soak, never by a production pass: the soak is what
     // held it, and a prod pass would close the reopened issues with the soak's finding unanswered (foreman#80).
     if (soakHeld(held)) {
       rlog.info(`Release PR #${held.pr}: re-soaking after ${held.hold ?? "a soak hold"}, transcript: ${path}`);
-      const sr = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, held.pr, rlog, signal, path, "soak", true));
+      const sr = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, held, rlog, signal, path, "soak", true));
       await settleSoak(rt, repoConfig, config, held, sr, rlog, true);
       return true;
     }
     rlog.info(`Release PR #${held.pr}: re-verifying production after ${held.hold ?? "a hold"}, transcript: ${path}`);
-    const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, held.pr, rlog, signal, path, "prod"));
+    const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, held, rlog, signal, path, "prod"));
     const v: Verdict = r.kind === "nothing" ? { kind: "defer", reason: r.reason } : await fromVerifyResult(rt, r, repoConfig, held.pr, rlog);
     await settle(rt, repoConfig, config, held, v, rlog);
     return true;

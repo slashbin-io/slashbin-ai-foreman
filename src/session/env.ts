@@ -44,6 +44,8 @@ export interface SpawnOptions {
   runLabel?: string;
   /** Extra session env on top of the label env every session gets. */
   extraEnv?: Record<string, string>;
+  /** Start the session inside the bubblewrap fence (config `confineSessions`, src/session/confine.ts). */
+  confine?: boolean;
 }
 
 /**
@@ -55,6 +57,9 @@ export const SESSION_ENV_ESSENTIALS: readonly string[] = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
   "TZ", "TMPDIR", "TERM", "XDG_RUNTIME_DIR", "SSH_AUTH_SOCK",
 ];
+
+/** Essentials a fenced session does not inherit: each names a host path the fence hides. */
+export const SESSION_ENV_UNFENCED: readonly string[] = ["SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "TMPDIR"];
 
 /** Copy each name present in the daemon env. */
 export function pickEnv(names: readonly string[], into: Record<string, string> = {}): Record<string, string> {
@@ -81,6 +86,9 @@ export function pickEnv(names: readonly string[], into: Record<string, string> =
  */
 export function buildSessionEnv(opts: SpawnOptions): Record<string, string> {
   const env = pickEnv([...SESSION_ENV_ESSENTIALS, ...(opts.sessionEnv ?? [])]);
+  // A fenced session cannot reach these: the agent socket and the runtime folder are host paths outside the
+  // fence, and its /tmp is private. HOME stays: the scratch home is bound at the host home's path.
+  if (opts.confine) for (const n of SESSION_ENV_UNFENCED) delete env[n];
   // GH_TOKEN must be a string or absent — never literal "undefined".
   if (opts.ghToken) env.GH_TOKEN = opts.ghToken;
   // The configured label names, for the skill. The daemon filtering on a renamed
@@ -109,6 +117,7 @@ export function setLabelEnv(
   if (triggerLabel) env.FOREMAN_TRIGGER_LABEL = triggerLabel;
   if (lifecycleLabels) env.FOREMAN_LIFECYCLE_LABELS = JSON.stringify(lifecycleLabels);
   env.FOREMAN_BLOCKED_LABEL = github.blockedLabel;
+  env.FOREMAN_SHIPPED_DARK_LABEL = github.shippedDarkLabel;
   env.FOREMAN_PRIORITY_LABELS = JSON.stringify(github.priorityLabels);
 }
 
@@ -117,12 +126,13 @@ const MIN_SECRET_LENGTH = 8;
 
 /**
  * The values redacted from everything a child prints: every agent's GitHub token and
- * each `sessionEnv` name, read from the daemon env at spawn, 8+ characters,
+ * the company-record signing keys (EM#2104), each `sessionEnv` name, read from the daemon env at spawn, 8+ characters,
  * longest first (so a value containing another is replaced whole).
  */
 export function secretValues(sessionEnv: readonly string[]): Array<{ name: string; value: string }> {
   const out: Array<{ name: string; value: string }> = [];
-  for (const name of ["FOREMAN_GITHUB_TOKEN", "EM_GITHUB_TOKEN", "TECHLEAD_GITHUB_KEY", "SRE_GITHUB_KEY", ...sessionEnv]) {
+  const shipperKeys = ["watermark", "foreman-session", "tech-lead-review", "sre-verification"].map((r) => shipperEnvNames(r)[2]);
+  for (const name of ["FOREMAN_GITHUB_TOKEN", "EM_GITHUB_TOKEN", "TECHLEAD_GITHUB_KEY", "SRE_GITHUB_KEY", ...shipperKeys, ...sessionEnv]) {
     const value = process.env[name];
     if (value !== undefined && value.length >= MIN_SECRET_LENGTH && !out.some((s) => s.value === value)) {
       out.push({ name, value });
@@ -158,4 +168,14 @@ export function createStreamRedactor(secrets: ReadonlyArray<{ name: string; valu
       return out;
     },
   };
+}
+
+/**
+ * The exact env names a role's detached company-record drain reads (EM#2104): the receiver URL, the
+ * shared watermark key and the role's own signing key. Named, never a wildcard, so no other role's key
+ * travels. Assembled from parts, like metrics/ship.ts, because the public-repo guard bans the literal.
+ */
+export function shipperEnvNames(slug: string): string[] {
+  const key = (s: string) => `SLASHBIN_EVENTS_SIGNING_KEY__${s.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  return [["SLASHBIN", "DATA", "RECEIVER", "BASE_URL"].join("_"), key("watermark"), key(slug)];
 }

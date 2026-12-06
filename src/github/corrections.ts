@@ -7,14 +7,17 @@
 //   3. F's title says `follow-up to #N`: kept so everything already filed still works.
 // `mentions`: the issues of this repo F's body names (`#N`, `repo#N`, `owner/repo#N`). A mention never makes F a fix;
 // the core uses it only to say that F looks like one (unlinked-fix). A new signal is added here and nowhere else.
+// "This repo" is the configured name or the canonical one GitHub reports (a transferred repo), case-insensitively.
 
 import type { Relation } from "../adapters.js";
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import { getOpenIssues } from "./cache.js";
-import { dependentRepo, dependentsOf } from "./dead-blocker.js";
+import { dependentsOf } from "./dead-blocker.js";
 import { ghAsync } from "./gh.js";
+import { blockersOf } from "./blockers.js";
 import { readIssueBody } from "./readiness.js";
+import { canonicalRepo, isOwnRow } from "./repo-identity.js";
 
 /** Every issue a title says it follows up ("— follow-up to #N"), in order. The one parser for that phrase. */
 export function titleCorrects(title: string): number[] {
@@ -49,7 +52,7 @@ async function parentOf(config: RepoConfig, n: number): Promise<number | null> {
   }
   const p = JSON.parse(raw || "null") as { number?: number; repository_url?: string } | null;
   if (typeof p?.number !== "number") return null;
-  if (p.repository_url && !p.repository_url.endsWith(`/repos/${config.githubRepo}`)) return null;
+  if (!(await isOwnRow(p.repository_url, config.githubRepo, config.repoPath))) return null;
   return p.number;
 }
 
@@ -62,13 +65,66 @@ export async function relationsOf(config: RepoConfig, issues: readonly number[],
   const titles = new Map((await getOpenIssues(config.githubRepo, config.repoPath, logger)).map((i) => [i.number, i.title]));
   const out = new Map<number, Relation>();
   for (const n of new Set(issues)) {
-    const blocks = (await dependentsOf(config.githubRepo, n, config.repoPath))
-      .filter((d) => dependentRepo(d, config.githubRepo) === config.githubRepo)
-      .map((d) => d.number);
+    const blocks: number[] = [];
+    for (const d of await dependentsOf(config.githubRepo, n, config.repoPath)) {
+      if (await isOwnRow(d.repository_url, config.githubRepo, config.repoPath)) blocks.push(d.number);
+    }
     const parent = await parentOf(config, n);
     const corrects = [...new Set([...blocks, ...(parent === null ? [] : [parent]), ...titleCorrects(titles.get(n) ?? "")])].filter((m) => m !== n);
     const mentions = bodyMentions(await readIssueBody(config, n), config.githubRepo).filter((m) => m !== n);
     out.set(n, { corrects, mentions });
   }
   return out;
+}
+
+/** The numbers of the rows that are this repo's own. */
+async function keepOwn(rows: { number: number; repository_url?: string }[], config: RepoConfig): Promise<number[]> {
+  const out: number[] = [];
+  for (const r of rows) if (await isOwnRow(r.repository_url, config.githubRepo, config.repoPath)) out.push(r.number);
+  return out;
+}
+
+/**
+ * The issues of this repo that correct `holder`, read from its side: the issues it is blocked by, its sub-issues,
+ * and the issues, open or closed, whose title says `follow-up to #holder`. Closed ones count: a corrective that merged and
+ * closed is the very one the caller looks for. Throws when a link cannot be read: a missing link read as
+ * "no corrective" would be a guess.
+ */
+export async function correctorsOf(config: RepoConfig, holder: number, logger: Logger): Promise<number[]> {
+  const own = (rows: { number: number; repository_url?: string }[]) => keepOwn(rows, config);
+  const blockers = await own(await blockersOf(config.githubRepo, holder, config.repoPath));
+  const subs = await own(JSON.parse(await ghAsync(["api", `repos/${config.githubRepo}/issues/${holder}/sub_issues`], config.repoPath) || "[]"));
+  // Every state: the corrective that merged is usually closed by now (security_tests#436 ends "follow-up to #407").
+  // Search on a pre-transfer name answers `[]`, not an error: ask under the canonical name.
+  const searchRepo = await canonicalRepo(config.githubRepo, config.repoPath);
+  const found = JSON.parse(await ghAsync(["issue", "list", "--repo", searchRepo, "--state", "all", "--search", `"follow-up to #${holder}" in:title`, "--json", "number,title", "--limit", "100"], config.repoPath) || "[]") as { number: number; title: string }[];
+  const titled = found.filter((i) => titleCorrects(i.title).includes(holder)).map((i) => i.number);
+  return [...new Set([...blockers, ...subs, ...titled])].filter((m) => m !== holder);
+}
+
+/**
+ * The correctives filed against `holder` since its PR `prNumber` merged: the issues of this repo that `holder` is
+ * "blocked by" and that were created after that merge, open or closed, ascending. A blocker filed before the merge
+ * is a prerequisite, not a corrective. Throws when either read fails: a count that is a guess is not a fact.
+ */
+export async function correctivesOf(config: RepoConfig, holder: number, prNumber: number): Promise<number[]> {
+  const mergedAt = Date.parse((await ghAsync(["api", `repos/${config.githubRepo}/pulls/${prNumber}`, "--jq", ".merged_at // \"\""], config.repoPath)).trim());
+  if (!Number.isFinite(mergedAt)) throw new Error(`PR #${prNumber} has no merge time`);
+  const after = (await blockersOf(config.githubRepo, holder, config.repoPath)).filter((b) => Date.parse(b.created_at ?? "") > mergedAt);
+  return (await keepOwn(after, config)).sort((a, b) => a - b);
+}
+
+/**
+ * Whether an issue of ANOTHER repo that `holder` is "blocked by" closed as completed after `since`. `correctorsOf` keeps this
+ * repo's rows only (a number means nothing in another repo), so a hold on a cross-repo blocker (a service card blocked by
+ * an issue in another repo, 2026-11-24) was never released: it waited 4.5 h for a hand-written ruling after the blocker closed. A foreign
+ * blocker counts exactly as a same-repo one: it releases when it closes as completed, not when it is dropped as not planned.
+ * Throws when the link cannot be read: the caller treats that as unknown.
+ */
+export async function foreignBlockerClosedSince(config: RepoConfig, holder: number, since: number): Promise<boolean> {
+  for (const b of await blockersOf(config.githubRepo, holder, config.repoPath)) {
+    if (await isOwnRow(b.repository_url, config.githubRepo, config.repoPath)) continue;
+    if (b.state === "closed" && b.state_reason === "completed" && Date.parse(b.closed_at ?? "") > since) return true;
+  }
+  return false;
 }

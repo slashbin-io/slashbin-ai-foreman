@@ -38,13 +38,15 @@ export interface BlockFacts {
   baseAdvanced?: boolean;
   /** The issue's body, which is the spec the SRE verifies against, was edited after the hold. */
   specEdited?: boolean;
+  /** An issue that corrects the held one (blocked-by, sub-issue) had its PR merged into the base branch after the hold. */
+  correctionMerged?: boolean;
   /** Someone pushed to the PR after the Foreman stopped on it. */
   prHeadMoved?: boolean;
-  /** The EM posted a scope ruling on the PR after the stalemate's last no-commit round. */
+  /** The EM posted a scope ruling on the PR after the hold: the stalemate's last no-commit round, or the revision retries running out. */
   rulingPosted?: boolean;
   /** An exhausted verify hold's reason is now a tooling hold, which charges no attempt. */
   holdNoLongerCharged?: boolean;
-  /** A deploy-failure hold: the merge SHA gained a SUCCESS dev deployment after the hold, so the environment was repaired. */
+  /** A deploy-failure hold: the merge SHA gained a SUCCESS dev deployment after the hold, or a redeploy of it began after the hold (a status newer than the hold in the reused deployment's history), so the environment may be repaired and the SRE re-verifies. */
   deployRepaired?: boolean;
   /** A deploy-failure hold: the SRE posted a passing Dev Verification Evidence for the merge after the hold. */
   srePassedSince?: boolean;
@@ -56,9 +58,9 @@ export type UnblockCheck = keyof BlockFacts;
 export const UNBLOCK_CHECKS: Readonly<Record<BlockKind, readonly UnblockCheck[]>> = {
   "skip": ["transientCauseGone", "waitedOnDone", "issueChanged"],
   "verify-no-pr": ["mergedPrFound"],
-  "verify-held": ["specEdited"],
-  "verify-exhausted": ["specEdited", "baseAdvanced", "holdNoLongerCharged", "srePassedSince", "deployRepaired"],
-  "revision-exhausted": ["prHeadMoved"],
+  "verify-held": ["specEdited", "correctionMerged"],
+  "verify-exhausted": ["specEdited", "correctionMerged", "baseAdvanced", "holdNoLongerCharged", "srePassedSince", "deployRepaired"],
+  "revision-exhausted": ["prHeadMoved", "rulingPosted"],
   "revision-stalemate": ["prHeadMoved", "rulingPosted"],
 };
 
@@ -70,9 +72,10 @@ export const CHECK_WORDS: Readonly<Record<UnblockCheck, string>> = {
   mergedPrFound: "a merged PR now closes the issue",
   baseAdvanced: "new commits landed on the base branch since the hold — verifying again",
   specEdited: "the issue's spec was edited since the hold — verifying again against it, with a fresh attempt count",
+  correctionMerged: "an issue that corrects this one merged to the base branch since the hold — verifying again with a fresh attempt count",
   prHeadMoved: "the PR received new commits since the Foreman stopped — resuming",
-  rulingPosted: "the EM posted a scope ruling since the stalemate — revising once more against it",
-  deployRepaired: "the merge now has a successful dev deployment, created after the hold — verifying again with a fresh attempt count",
+  rulingPosted: "the EM posted a scope ruling since the hold — revising once more against it",
+  deployRepaired: "the merge has a dev deploy that succeeded or restarted after the hold — the SRE verifies again with a fresh attempt count",
   srePassedSince: "the SRE posted a passing dev verification for the merge since the hold — verifying it",
   holdNoLongerCharged: "the hold's reason means the checker could not run, which no longer spends an attempt — verifying again with a fresh attempt count",
 };

@@ -7,6 +7,7 @@ import { ghResource, recordGhCall, type GhResource } from "../gh-usage.js";
 import { isUpstreamBlocked, setUpstreamProbe, signalUpstreamLimit, UpstreamBackoffError, type UpstreamProbeResult } from "../upstream-backoff.js";
 import { formatGhError, invalidateSnapshotIfMutating } from "./cache.js";
 import { backoffDelay, backoffSettings } from "../backoff.js";
+import { setBudgetReader, setAccountQuotaReader, type BudgetReading } from "../gh-budget.js";
 
 
 
@@ -123,6 +124,8 @@ export async function runGhAsync(args: string[], cwd: string, token: string): Pr
 export async function ghAsync(args: string[], cwd: string): Promise<string> {
   const foremanToken = process.env.FOREMAN_GITHUB_TOKEN;
   if (!foremanToken) throw new Error("FOREMAN_GITHUB_TOKEN not set — cannot operate as Foreman");
+  // A call the back-off refuses writes nothing, so it must not throw away what the caches hold.
+  if (isUpstreamBlocked("github")) throw new UpstreamBackoffError("GitHub back-off active");
   invalidateSnapshotIfMutating(args);
   return runGhAsync(args, cwd, foremanToken);
 }
@@ -139,6 +142,8 @@ export async function ghAsync(args: string[], cwd: string): Promise<string> {
 export async function ghAsTechLeadAsync(args: string[], cwd: string): Promise<string> {
   const token = process.env.TECHLEAD_GITHUB_KEY;
   if (!token) throw new Error("TECHLEAD_GITHUB_KEY not set — cannot approve or merge a sync PR");
+  // A call the back-off refuses writes nothing, so it must not throw away what the caches hold.
+  if (isUpstreamBlocked("github")) throw new UpstreamBackoffError("GitHub back-off active");
   invalidateSnapshotIfMutating(args);
   return runGhAsync(args, cwd, token);
 }
@@ -155,6 +160,7 @@ const PROBE_GRAPHQL = ["api", "graphql", "-f", "query={rateLimit{remaining reset
  * NOT via `runGhAsync` (which refuses while blocked) and not counted as usage.
  *  - graphql: `gh api graphql` rateLimit. Clears only on remaining > 0; on 0
  *    its resetAt bounds the next window. A refused probe lands in catch.
+ *  - search: `gh api rate_limit` resources.search (its own 30-a-minute bucket).
  *  - core (or unknown): `gh api rate_limit` resources.core, as before.
  * No stored token (ambient gh auth): probe with the ambient auth.
  * A probe that itself fails never clears; it extends on the computed window.
@@ -172,9 +178,11 @@ export async function probeGitHub(trip: { token?: string; resource?: GhResource 
       const parsed = typeof rl?.resetAt === "string" ? Date.parse(rl.resetAt) : NaN;
       return { clear: false, resetAtMs: Number.isFinite(parsed) ? parsed : undefined };
     }
-    const core = JSON.parse(await run(["api", "rate_limit"]))?.resources?.core as RateResource | undefined;
-    if (typeof core?.remaining === "number" && core.remaining > 0) return { clear: true };
-    return { clear: false, resetAtMs: typeof core?.reset === "number" ? core.reset * 1000 : undefined };
+    // search and core are separate REST buckets; probe the one that tripped (a search trip probed as core cleared blind).
+    const bucket = trip.resource === "search" ? "search" : "core";
+    const rest = JSON.parse(await run(["api", "rate_limit"]))?.resources?.[bucket] as RateResource | undefined;
+    if (typeof rest?.remaining === "number" && rest.remaining > 0) return { clear: true };
+    return { clear: false, resetAtMs: typeof rest?.reset === "number" ? rest.reset * 1000 : undefined };
   } catch (err) {
     console.warn(`[upstream] GitHub rate_limit probe failed: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
     return { clear: false };
@@ -184,3 +192,72 @@ export async function probeGitHub(trip: { token?: string; resource?: GhResource 
 // Every gh call that can trip the GitHub back-off runs through this module, so it
 // is loaded whenever a GitHub window can end.
 setUpstreamProbe("github", probeGitHub);
+
+/** `gh api rate_limit` resources for `token` (ambient auth when absent). The endpoint does not count against the limit. */
+async function readRateLimit(token: string | undefined): Promise<Record<string, { remaining?: unknown; limit?: unknown; used?: unknown; reset?: unknown } | undefined>> {
+  const env = token ? { ...process.env, GH_TOKEN: token } : { ...process.env };
+  const { stdout } = await execFileAsync("gh", ["api", "rate_limit"], { encoding: "utf-8", timeout: 30_000, env });
+  return JSON.parse(stdout)?.resources ?? {};
+}
+
+/**
+ * The Foreman token's remaining GraphQL and core quota, from GitHub's `rate_limit` endpoint, which does not count
+ * against the limit (https://docs.github.com/en/rest/rate-limit/rate-limit). Spawned directly, like the probe:
+ * it must work while the back-off refuses `runGhAsync`, and it is not usage.
+ */
+export async function readBudget(): Promise<BudgetReading> {
+  const res = await readRateLimit(process.env.FOREMAN_GITHUB_TOKEN);
+  const pick = (b: { remaining?: unknown; limit?: unknown; reset?: unknown } | undefined) =>
+    typeof b?.remaining === "number" && typeof b.limit === "number"
+      ? { remaining: b.remaining, limit: b.limit, ...(typeof b.reset === "number" ? { reset: b.reset } : {}) }
+      : undefined;
+  return { graphql: pick(res.graphql), core: pick(res.core) };
+}
+setBudgetReader(readBudget);
+
+/**
+ * Every GitHub account the Foreman and the sessions it spawns act as, by the env var holding its token. The hourly
+ * usage line counts only this process's spawns; the EM, Tech Lead and SRE spend their own accounts' quota out of
+ * sight, so each is read from its own `rate_limit` (2026-11-29: the EM's account hit its limit unseen).
+ */
+export const GH_ACCOUNT_TOKEN_ENVS: Record<string, string> = {
+  foreman: "FOREMAN_GITHUB_TOKEN", em: "EM_GITHUB_TOKEN", techlead: "TECHLEAD_GITHUB_KEY", sre: "SRE_GITHUB_KEY",
+};
+
+/** One account's core, graphql and search quota (reset as an ISO time), or the first line of why it could not be read. Never throws, never names the token. */
+export async function readAccountQuota(token: string): Promise<Record<string, unknown>> {
+  try {
+    const res = await readRateLimit(token);
+    const pick = (b: { used?: unknown; remaining?: unknown; reset?: unknown } | undefined) => ({
+      used: typeof b?.used === "number" ? b.used : null,
+      remaining: typeof b?.remaining === "number" ? b.remaining : null,
+      reset: typeof b?.reset === "number" ? new Date(b.reset * 1000).toISOString() : null,
+    });
+    return { core: pick(res.core), graphql: pick(res.graphql), search: pick(res.search) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.split("\n")[0] : String(err);
+    return { error: (token ? msg.split(token).join("<token>") : msg).slice(0, 200) };
+  }
+}
+
+/** The hourly line's `accountQuota`: every account whose token env var is set, read in parallel, as one JSON string. */
+export async function readAccountQuotas(): Promise<{ accountQuota: string }> {
+  const entries = await Promise.all(Object.entries(GH_ACCOUNT_TOKEN_ENVS)
+    .filter(([, env]) => process.env[env])
+    .map(async ([name, env]) => [name, await readAccountQuota(process.env[env]!)] as const));
+  return { accountQuota: JSON.stringify(Object.fromEntries(entries)) };
+}
+
+/** When the EM account's quota resets (epoch ms), or null when it cannot be read. */
+export async function readEmQuotaReset(): Promise<number | null> {
+  const token = process.env.EM_GITHUB_TOKEN;
+  if (!token) return null;
+  try {
+    const res = await readRateLimit(token);
+    const resets = [res.core, res.graphql, res.search]
+      .filter((b) => typeof b?.remaining === "number" && b.remaining <= 0 && typeof b.reset === "number")
+      .map((b) => (b!.reset as number) * 1000);
+    return resets.length ? Math.max(...resets) : null;
+  } catch { return null; }
+}
+setAccountQuotaReader(readAccountQuotas);

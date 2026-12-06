@@ -13,10 +13,11 @@ import type { Logger } from "./logger.js";
 import { DEFAULT_GITHUB_CONVENTIONS } from "./github/conventions.js";
 import { viewIssue } from "./github/release.js";
 import { isForemanOwnedHead } from "./foreman-branch.js";
+import { isApprovedUnbuilt } from "./lifecycle.js";
 import { laterStageLabels } from "./github/lifecycle-scan.js";
 import { blockerRef, blockersOf, unmetBlockers } from "./github/blockers.js";
 import { acceptanceVerdict } from "./github/acceptance-gate.js";
-import { announceHold, parseReadiness, type HoldKind, readIssueBody, unmetReadiness } from "./github/readiness.js";
+import { announceHold, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
 import { CardReads, issueStates } from "./github/cards.js";
 import { GitHubRecordStore } from "./github/record-store.js";
 import { ghAsync } from "./github/gh.js";
@@ -46,9 +47,24 @@ export function issueStage(
   triggerLabel: string,
   blockedLabel: string = SOURCE_BLOCKED_LABEL,
   signoffHeld = false,
+  prodHeld = false,
+): StageOrDone | null {
+  const stage = labelStage(labels, inRelease, lifecycle, triggerLabel, blockedLabel, signoffHeld);
+  // A repo held out of production: what waits on the EM's grant is parked, the same stage and the same rule as a stopped release.
+  return prodHeld && (stage === "pendingVerification" || stage === "awaitingRelease") ? "releaseParked" : stage;
+}
+
+function labelStage(
+  labels: readonly string[],
+  inRelease: boolean,
+  lifecycle: LifecycleLabels,
+  triggerLabel: string,
+  blockedLabel: string,
+  signoffHeld: boolean,
 ): StageOrDone | null {
   const has = (l: string) => labels.includes(l);
-  if (has(blockedLabel)) return "blocked";
+  // A stop on a release the Foreman owns: parked, not Blocked. A deployed card (`prod verification held`) is a hold, not a park.
+  if (has(blockedLabel)) return has(lifecycle.releasePending) && !has(lifecycle.prodVerifyHeld) ? "releaseParked" : "blocked";
   if (has(lifecycle.readyToClose)) return "done";
   if (has(lifecycle.prodVerifyHeld)) return "prodVerifyHeld";
   if (has(lifecycle.releasePending)) return signoffHeld ? "awaitingSignoff" : "releasing";
@@ -94,6 +110,7 @@ const LABEL_WRITE: Readonly<Record<Move, LabelWrite>> = Object.freeze({
   prodVerified: async (c, cfg, n, log) => await c.closeReleased(cfg, n, log),
   prodHeld: async (c, cfg, n, log) => await c.prodHeld(cfg, n, log),
   prodReverified: async (c, cfg, n, log) => await c.closeReleased(cfg, n, log),
+  prodExpired: async (c, cfg, n, log) => await c.closeReleased(cfg, n, log),
   soakHeld: async (c, cfg, n, log) => await c.prodHeld(cfg, n, log),
 });
 
@@ -162,7 +179,11 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
 
   /** `identity` is the Foreman login, shared with the code host; a test gets its own. */
   constructor(private readonly identity: ForemanIdentity = new ForemanIdentity()) {
-    this.records = new GitHubRecordStore({ run: ghAsync, login: (cwd) => identity.loginAsync(cwd) });
+    this.records = new GitHubRecordStore({
+      run: ghAsync,
+      login: (cwd) => identity.loginAsync(cwd),
+      warn: (msg) => process.stderr.write(`[${new Date().toISOString()}] WARN  ${msg}\n`),
+    });
   }
 
   loadRecord(key: RecordKey, repoConfig: RepoConfig): Promise<RecordLoad> {
@@ -187,24 +208,35 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   }
 
   /**
+   * The issues an open release PR (head the source branch, base the production branch) lists: the `- #N` lines Promote
+   * writes (`releaseIssues`, foreman#86), never a `#N` elsewhere in a body: a Dependabot PR into main quoting an upstream
+   * changelog (`ip-address#217`) once put an unapproved issue In Review. The one read behind `inRelease`, shared by `cards` and `snapshot`: before, only `cards` read it, so the same
+   * pass placed an issue named by a release PR at `awaitingRelease` (cards) and `pendingVerification` (snapshot), and a
+   * recorder fed both flipped it every pass (shipping_app#856, ~2000 rows). A failed read names none.
+   */
+  private async releaseIssues(repoConfig: RepoConfig, logger: Logger): Promise<Set<number>> {
+    try {
+      return new Set((await getOpenPrs(repoConfig.githubRepo, repoConfig.repoPath))
+        .filter((p) => p.baseRefName === repoConfig.productionBranch && p.headRefName === repoConfig.baseBranch)
+        .flatMap((p) => releaseIssues(String(p.body ?? ""))));
+    } catch (err) {
+      logger.debug(`cards: ${repoConfig.githubRepo} release PRs not read: ${err instanceof Error ? err.message : String(err)}`);
+      return new Set();
+    }
+  }
+
+  /**
    * Every card the repo has, for an observer that owns them all: each open
    * issue with its stage (null: not approved) and title, `inRelease` read from
-   * the open PRs into the production branch that name it (#N in the body, the
-   * rule the receiver's sync used), a held issue's reason, and the issues
+   * the open release PRs (source branch into the production branch) that list it
+   * (`- #N` lines, `releaseIssues`), a held issue's reason, and the issues
    * closed since the last read (github/cards.ts).
    */
   async cards(repoConfig: RepoConfig, logger: Logger): Promise<SnapshotCard[]> {
     const repo = repoConfig.githubRepo;
     const url = (n: number) => `https://github.com/${repo}/issues/${n}`;
     const blockedLabel = repoConfig.github.blockedLabel;
-    let release = new Set<number>();
-    try {
-      release = new Set((await getOpenPrs(repo, repoConfig.repoPath))
-        .filter((p) => p.baseRefName === repoConfig.productionBranch)
-        .flatMap((p) => [...String(p.body ?? "").matchAll(/#(\d+)\b/g)].map((m) => Number(m[1]))));
-    } catch (err) {
-      logger.debug(`cards: ${repo} release PRs not read: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    const release = await this.releaseIssues(repoConfig, logger);
     const open = await getOpenIssues(repo, repoConfig.repoPath, logger);
     const labelsOf = (i: { labels: { name: string }[] }) => i.labels.map((l) => l.name);
     const signoff = await this.signoffHeld(repoConfig, open.some((i) => labelsOf(i).includes(repoConfig.lifecycleLabels.releasePending)), logger);
@@ -212,7 +244,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       open.filter((i) => labelsOf(i).includes(blockedLabel)).map((i) => i.number), logger);
     const out: SnapshotCard[] = open.map((i) => {
       const hold = holds.get(i.number);
-      const stage = issueStage(labelsOf(i), release.has(i.number), repoConfig.lifecycleLabels, repoConfig.triggerLabel, blockedLabel, signoff !== null);
+      const stage = issueStage(labelsOf(i), release.has(i.number), repoConfig.lifecycleLabels, repoConfig.triggerLabel, blockedLabel, signoff !== null, repoConfig.github.prodHold !== null);
       return {
         item: { issueNumber: i.number, repo },
         title: i.title,
@@ -264,9 +296,10 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   async snapshot(repoConfig: RepoConfig, logger: Logger): Promise<SnapshotItem[]> {
     const out: SnapshotItem[] = [];
     const issues = await openIssueLabels(repoConfig, logger);
+    const release = await this.releaseIssues(repoConfig, logger);
     const signoff = await this.signoffHeld(repoConfig, issues.some((i) => i.labels.includes(repoConfig.lifecycleLabels.releasePending)), logger);
     for (const { number, labels } of issues) {
-      const stage = issueStage(labels, false, repoConfig.lifecycleLabels, repoConfig.triggerLabel, repoConfig.github.blockedLabel, signoff !== null);
+      const stage = issueStage(labels, release.has(number), repoConfig.lifecycleLabels, repoConfig.triggerLabel, repoConfig.github.blockedLabel, signoff !== null, repoConfig.github.prodHold !== null);
       if (stage === null) continue;
       out.push({ item: { issueNumber: number, repo: repoConfig.githubRepo }, stage, detail: labels.join(", ") || "none", ...(stage === "awaitingSignoff" && signoff ? { signoff } : {}) });
     }
@@ -692,19 +725,48 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
     const issues = (await getOpenIssues(config.githubRepo, config.repoPath, logger))
       .filter((i) => hasLabel(i, config.triggerLabel));
 
-    const lifecycleLabelValues = Object.values(config.lifecycleLabels);
-
     const actionable: number[] = [];
     const held: WaitingItem[] = [];
     for (const issue of issues) {
       const labels = issue.labels.map((l) => l.name);
-      if (labels.includes(config.github.blockedLabel)) continue;
-      if (lifecycleLabelValues.some((l) => labels.includes(l))) continue;
+      if (!isApprovedUnbuilt(config, labels)) continue;
       if (await this.waitsOnBlocker(config, issue.number, logger, held)) continue;
       actionable.push(issue.number);
     }
     this.acceptanceHeld.set(config.githubRepo, held);
     return actionable;
+  }
+
+  /** The stage-stall path's read of the picker's hold (adapters.ts `pickupHold`): the same checks, nothing announced. */
+  async pickupHold(config: RepoConfig, num: number): Promise<string | null> {
+    const { hold, unreadable } = await this.holdOf(config, num);
+    return unreadable ? null : hold;
+  }
+
+  /**
+   * The one hold `waitsOnBlocker` and `pickupHold` share, read-only: an unmet blocker first, then Pre-Flight
+   * readiness, then acceptance. `unreadable`: the hold is a failed read, not a judged precondition.
+   */
+  private async holdOf(config: RepoConfig, num: number): Promise<{ hold: string | null; announce: { kind: HoldKind; reasons: string[] } | null; unreadable: boolean }> {
+    try {
+      const unmet = unmetBlockers(await blockersOf(config.githubRepo, num, config.repoPath), config.lifecycleLabels);
+      if (unmet.length) return { hold: `blocked by ${unmet.map((b) => blockerRef(b, config.githubRepo)).join(", ")} until it merges`, announce: null, unreadable: false };
+    } catch (err) {
+      return { hold: `its blockers could not be read (${err instanceof Error ? err.message : String(err)})`, announce: null, unreadable: true };
+    }
+    try {
+      const body = await readIssueBody(config, num);
+      const readiness = await readinessCheck(parseReadiness(body), async (args) => await ghAsync(args, config.repoPath));
+      const readinessUnmet = readiness.unmet;
+      // A readiness hold that is only failed reads is not a judged precondition: the picker still holds the card, but
+      // the stage stall stays visible (Tech Lead review of PR 445, R1/R2).
+      if (readinessUnmet.length) return { hold: `Pre-Flight readiness not met: ${readinessUnmet.join("; ")}`, announce: { kind: "readiness", reasons: readinessUnmet }, unreadable: readiness.unreadable };
+      const verdict = acceptanceVerdict(body);
+      if (!verdict.ok) return { hold: `no acceptance script: ${verdict.reason}`, announce: { kind: "acceptance", reasons: [verdict.reason ?? "no acceptance"] }, unreadable: false };
+      return { hold: null, announce: null, unreadable: false };
+    } catch (err) {
+      return { hold: `its Pre-Flight could not be read (${err instanceof Error ? err.message : String(err)})`, announce: null, unreadable: true };
+    }
   }
 
   /**
@@ -714,32 +776,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
    */
   private async waitsOnBlocker(config: RepoConfig, num: number, logger: Logger, held: WaitingItem[] = []): Promise<boolean> {
     const key = `${config.githubRepo}#${num}`;
-    let hold: string | null;
-    let announce: { kind: HoldKind; reasons: string[] } | null = null;
-    try {
-      const unmet = unmetBlockers(await blockersOf(config.githubRepo, num, config.repoPath), config.lifecycleLabels);
-      hold = unmet.length ? `blocked by ${unmet.map((b) => blockerRef(b, config.githubRepo)).join(", ")} until it merges` : null;
-    } catch (err) {
-      hold = `its blockers could not be read (${err instanceof Error ? err.message : String(err)})`;
-    }
-    if (hold === null) {
-      try {
-        const body = await readIssueBody(config, num);
-        const readinessUnmet = await unmetReadiness(parseReadiness(body), async (args) => await ghAsync(args, config.repoPath));
-        if (readinessUnmet.length) {
-          hold = `Pre-Flight readiness not met: ${readinessUnmet.join("; ")}`;
-          announce = { kind: "readiness", reasons: readinessUnmet };
-        } else {
-          const verdict = acceptanceVerdict(body);
-          if (!verdict.ok) {
-            hold = `no acceptance script: ${verdict.reason}`;
-            announce = { kind: "acceptance", reasons: [verdict.reason ?? "no acceptance"] };
-          }
-        }
-      } catch (err) {
-        hold = `its Pre-Flight could not be read (${err instanceof Error ? err.message : String(err)})`;
-      }
-    }
+    const { hold, announce } = await this.holdOf(config, num);
     if (hold === null) {
       this.blockerHoldAnnounced.delete(key);
       this.holdCommented.delete(`${key}|readiness`);

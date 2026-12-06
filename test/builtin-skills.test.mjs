@@ -36,7 +36,7 @@ before(() => {
   // The fakes are CommonJS: pin it, so a stray "type": "module" package.json above the temp dir cannot make them ESM.
   writeFileSync(join(bin, "package.json"), '{"type":"commonjs"}');
   writeFileSync(join(bin, "claude"),
-    `#!/usr/bin/env node\nrequire("fs").writeFileSync(${JSON.stringify(capture)}, process.argv[3]);\n` +
+    `#!/usr/bin/env node\nrequire("fs").writeFileSync(${JSON.stringify(capture)}, require("fs").readFileSync(0, "utf8"));\n` +
     `process.stdout.write("done\\n");\n`);
   writeFileSync(join(bin, "gh"), "#!/bin/sh\ncase \"$*\" in *branches/*) printf 0000000000000000000000000000000000000000;; *) echo '[]';; esac\n");
   chmodSync(join(bin, "claude"), 0o755);
@@ -59,7 +59,7 @@ after(() => {
 
 const repo = (extra) => {
   const p = join(tmp, `cfg-${Math.random().toString(36).slice(2)}.json`);
-  writeFileSync(p, JSON.stringify({
+  writeFileSync(p, JSON.stringify({ confineSessions: false,
     repos: [{ name: "t", repoPath: repoDir, githubRepo: "example/t", featureBranch: "work", baseBranch: "trunk", ...extra }],
   }));
   return loadConfig(p).repos[0];
@@ -150,5 +150,33 @@ test("the shipped skills name no label and no operator", () => {
     assert.ok(!/--label [^"$]|--label "[^$]/.test(text), `${f} passes a literal label to --label`);
     assert.ok(!/mcp__/.test(text), `${f} names an MCP tool, which only one operator's session has`);
     assert.match(text, /FOREMAN_(TRIGGER_LABEL|LIFECYCLE_LABELS)/, `${f} must read labels from the environment`);
+  }
+});
+
+// Regression (EM#1718 wave 3b, TL#489): a console-sized review bar makes the builder prompt exceed
+// Linux's 128 KB per-argument limit (MAX_ARG_STRLEN); passed in argv the spawn failed with E2BIG.
+// The prompt now goes in on stdin, so the session must receive it whole, bar included.
+test("a 150 KB review bar reaches the builder complete, in both builder phases", async () => {
+  const { setReviewBarReader } = await import(join(root, "dist/review-bar.js"));
+  const hash = "bigbar-" + "ab".repeat(30);
+  const body = Array.from({ length: 3000 }, (_, i) => `rule ${i}: ` + "x".repeat(40)).join("\n");
+  const text = `${body}\nEND-OF-BIG-BAR`;
+  assert.ok(text.length >= 150 * 1024, `fixture is only ${text.length} bytes`);
+  setReviewBarReader(async () => ({ text, hash, commit: "c".repeat(40) }));
+  try {
+    for (const [phase, run] of [
+      ["implement", () => implementApprovedIssues(trust, repo({ skillPath: "builtin:" }), logger)],
+      ["revise", () => revisePRFeedback(trust, repo({ revisionSkillPath: "builtin:" }), logger, undefined, 7, [3])],
+    ]) {
+      const { prompt } = await promptOf(run);
+      assert.ok(prompt, `${phase}: claude was not launched`);
+      assert.ok(prompt.length > 150 * 1024, `${phase}: prompt is only ${prompt.length} bytes`);
+      assert.ok(prompt.includes(hash), `${phase}: bar hash missing`);
+      assert.ok(prompt.includes(text), `${phase}: the bar was truncated`);
+      assert.ok(prompt.includes("--- End review bar ---"), `${phase}: end marker missing`);
+      assert.match(prompt, /FOREMAN_RESULT|FOREMAN_REVISION/, `${phase}: the trailing contract is missing`);
+    }
+  } finally {
+    setReviewBarReader(async () => ({ text: "TEST REVIEW BAR", hash: "test-hash", commit: "0".repeat(40) }));
   }
 });

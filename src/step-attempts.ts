@@ -22,6 +22,16 @@ import type { UnstickKind } from "./unstick.js";
 /** Review runs admitted on one PR head before the PR is held for the EM: the first review, a re-review after a no-commit reply, and one more. */
 export const MAX_REVIEW_ATTEMPTS_PER_HEAD = 3;
 
+/**
+ * The attempt ledger a review run is counted on. A forced re-judge (`--rejudge`, a PR returned to review with no
+ * new commit) has its own: before it existed, every such return was a Tech Lead no-op ("already blocked by our
+ * REQUEST_CHANGES") that spent the "review" count without a judgment, so a PR capped that way could never reach
+ * its first forced re-judge without another ruling or push. Both ledgers are bounded per head.
+ */
+export function reviewAttemptStep(rejudge: boolean): "review" | "review-rejudge" {
+  return rejudge ? "review-rejudge" : "review";
+}
+
 export interface RepeatingStep {
   readonly repeats: true;
   /** What the step acts on: the key whose change is the only thing that lets it run again. */
