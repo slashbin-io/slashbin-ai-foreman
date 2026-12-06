@@ -567,7 +567,8 @@ export class Placement {
    * person's words, or no agent with that login); omitted = the Foreman, as every write is.
    */
   async patch(id: string, body: Record<string, unknown>, commentAuthor?: string | null): Promise<boolean> {
-    const r = await this.env.safeCall("update task", () => this.env.client.updateIssue(id, body, { commentAuthor }), id);
+    const r = await this.index.write(id, () => this.env.safeCall("update task", () => this.env.client.updateIssue(id, body, { commentAuthor }), id));
+    if (!r) return false;
     if (r.ok && this.issueLabelId && Array.isArray(body.labelIds) && body.labelIds.includes(this.issueLabelId)) this.issueLabelled.add(id);
     return r.ok;
   }

@@ -2110,3 +2110,91 @@ test("a prodExpired transition notes the unresolved close, never 'verified in pr
   assert.match(notes, /verification unresolved/);
   assert.doesNotMatch(notes, /verified in production; closed/);
 });
+
+test("ownsCards: a second card retired while a move of it is in flight stays retired (SLA-6373)", async (t) => {
+  // SLA-6373, 2026-11-30: the original card was done while its issue sat open at `prod verification held`, so a
+  // snapshot created a second card; another writer reopened the original; housekeeping retired the second card
+  // (cancelled 23:36:53.612) while a stage move of it was between its guard and its PATCH, which landed after
+  // (cancelled -> in_review, assigned to the Foreman). Housekeeping only stops overlapping itself, not moves.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-30T23:00:00Z") });
+  const fake = fakePaperclip([]);
+  let mirror;
+  let race = null;
+  const fetch = fake.fetch;
+  fake.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (race && (init.method ?? "GET") === "GET" && u.pathname === "/api/issues/row-1") {
+      const go = race;
+      race = null;
+      await go();
+    }
+    return fetch(url, init);
+  };
+  ({ mirror } = mirrorOn(fake, { ...OWNED, repos: ["example/r"] }));
+  const snapAt = (stage) => mirror.onEvent({ kind: "snapshot", states: allOpen, repo: "example/r", items: stage ? [{ item, stage, detail: stage, foremanHeld: false }] : [], cards: [card(7, { stage })] }, logger());
+  await snapAt(null);
+  assert.equal(fake.rows.length, 1);
+  const created = fake.rows[0];
+  created.createdAt = "2026-11-30T23:00:00Z";
+  t.mock.timers.tick(60_000);
+  // Mid-move: another writer reopens the older card, and a housekeeping pass retires this one.
+  race = async () => {
+    fake.rows.push({ id: "older", identifier: "SLA-1", title: "r#7 issue 7", status: "backlog", description: `source: example/r#7\nGitHub: open · approved\n\n${URL7}`, createdAt: "2026-11-29T18:50:00Z" });
+    await mirror.housekeep();
+  };
+  await snapAt("inReview");
+  assert.equal(race, null, "the race ran");
+  assert.match(created.title, /^\[duplicate of SLA-1\] /);
+  assert.equal(created.status, "cancelled");
+  assert.equal(created.assigneeAgentId, null);
+  // Nothing moves it again on later passes.
+  t.mock.timers.tick(60 * 60_000);
+  await snapAt("inReview");
+  await mirror.housekeep();
+  assert.equal(created.status, "cancelled");
+  assert.equal(fake.rows.find((r) => r.id === "older").status, "in_review", "the card that stays is the one placed");
+});
+
+test("ownsCards: a move's PATCH already sent when a retire starts never lands after the cancel (SLA-6373)", async (t) => {
+  // The move's PATCH is on the wire when housekeeping retires the card; the retire must wait it out, so its cancel
+  // is the last write. Without that wait the cancel lands first and the move puts the card back in review.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-30T23:00:00Z") });
+  const fake = fakePaperclip([]);
+  let mirror;
+  let race = null;
+  let hk = null;
+  const fetch = fake.fetch;
+  fake.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (race && init.method === "PATCH" && u.pathname === "/api/issues/row-1" && JSON.parse(init.body).status === "in_review") {
+      race();
+      race = null;
+      // Hold the sent PATCH until the retire has cancelled the card, or long enough that it would have.
+      for (let i = 0; i < 200 && fake.rows[0].status !== "cancelled"; i++) await new Promise((r) => setImmediate(r));
+    }
+    return fetch(url, init);
+  };
+  ({ mirror } = mirrorOn(fake, { ...OWNED, repos: ["example/r"] }));
+  const snapAt = (stage) => mirror.onEvent({ kind: "snapshot", states: allOpen, repo: "example/r", items: stage ? [{ item, stage, detail: stage, foremanHeld: false }] : [], cards: [card(7, { stage })] }, logger());
+  await snapAt(null);
+  const created = fake.rows[0];
+  created.createdAt = "2026-11-30T23:00:00Z";
+  t.mock.timers.tick(60_000);
+  race = () => {
+    fake.rows.push({ id: "older", identifier: "SLA-1", title: "r#7 issue 7", status: "backlog", description: `source: example/r#7\nGitHub: open · approved\n\n${URL7}`, createdAt: "2026-11-29T18:50:00Z" });
+    hk = mirror.housekeep();
+  };
+  await snapAt("inReview");
+  assert.ok(hk, "the retire started while the PATCH was in flight");
+  await hk;
+  assert.match(created.title, /^\[duplicate of SLA-1\] /);
+  assert.equal(created.status, "cancelled");
+  assert.equal(created.assigneeAgentId, null);
+  assert.equal(created.assigneeUserId ?? null, null);
+  t.mock.timers.tick(60 * 60_000);
+  await snapAt("inReview");
+  await mirror.housekeep();
+  assert.equal(created.status, "cancelled");
+  assert.equal(created.assigneeAgentId, null);
+  assert.equal(fake.rows.find((r) => r.id === "older").status, "in_review", "the card that stays is the one placed");
+});
