@@ -28,12 +28,11 @@
 import { z } from "zod";
 import { git as runGit, gitBytes as runGitBytes } from "./git-exec.js";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { Logger } from "./logger.js";
-import { slugify } from "./foreman-branch.js";
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BUILTIN_SKILLS_DIR = join(PACKAGE_ROOT, "skills");
@@ -233,20 +232,6 @@ async function readGit(cfg: SkillSyncConfig, fetch: boolean): Promise<Golden> {
   return { label: cfg.label ?? basename(cwd), version, hash: goldenHash(skills), skills, origin };
 }
 
-/**
- * The golden as it was at `version`, or null when that cannot be read. A git source reads its checkout at that commit.
- * A builtin source's version is the Foreman build's own commit, so it reads this package's `skills/` from the
- * package's own git at that commit; a non-git install, a hash-fallback version or a commit the install lacks is null.
- * A refresh uses it to prove an old delivery is still byte for byte what the Foreman wrote.
- */
-export async function readGoldenAt(cfg: SkillSyncConfig, version: string): Promise<Golden | null> {
-  if (!/^[0-9a-f]{7,40}$/.test(version)) return null;
-  try {
-    if (cfg.source === "git") return await readGit({ ...cfg, ref: version }, false);
-    return await readGit({ ...cfg, source: "git", repoPath: PACKAGE_ROOT, dirs: ["skills"], ref: version }, false);
-  } catch { return null; }
-}
-
 /** Read the golden now. `fetch: false` reads the ref as last fetched (the doctor's read-only mode). */
 export async function readGolden(cfg: SkillSyncConfig, opts: { fetch?: boolean } = {}): Promise<Golden> {
   return cfg.source === "git" ? readGit(cfg, opts.fetch ?? true) : readBuiltin(cfg);
@@ -292,22 +277,6 @@ export async function repoSkillsAt(repoPath: string, ref: string, targetDir: str
   return out;
 }
 
-/**
- * The skills of `remove` still committed at `ref`: only golden skill names, never one this repo also selects, so a
- * person's own skill directory is never taken out.
- */
-async function removableAt(
-  cwd: string, ref: string, targetDir: string, golden: Golden, names: readonly string[], remove: readonly string[] | undefined,
-): Promise<string[]> {
-  const target = targetDir.replace(/\/+$/, "");
-  const out: string[] = [];
-  for (const skill of remove ?? []) {
-    if (names.includes(skill) || !golden.skills.has(skill)) continue;
-    if ((await lsTree(cwd, ref, `${target}/${skill}`)).length > 0) out.push(skill);
-  }
-  return out;
-}
-
 /** A repo's drift at `ref` (default: the feature branch as last fetched — what the session's Phase 0 pulls). */
 export async function driftAt(repoPath: string, ref: string, cfg: SkillSyncConfig, golden: Golden, names: readonly string[]): Promise<SkillDrift[]> {
   return compareSkills(golden, names, await repoSkillsAt(repoPath, ref, cfg.targetDir, names));
@@ -324,8 +293,6 @@ export interface SkillSyncRepo {
   /** The branch the sync commit is made on (the repo's baseBranch); sessions cut their issue branch from it. */
   baseBranch: string;
   skillSyncSkills?: readonly string[];
-  /** Golden skills a human-lane delivery takes out of this repo: no builder here reads them any more. */
-  skillSyncRemove?: readonly string[];
 }
 
 // --- The sync ---
@@ -335,19 +302,6 @@ export type SyncOutcome =
   | { status: "skipped"; reason: string }
   | { status: "failed"; error: string }
   | { status: "synced"; sha: string; skills: string[]; subject: string };
-
-export type DeliverOutcome =
-  | { status: "current" }
-  | { status: "exists"; branch: string }
-  | { status: "skipped"; reason: string }
-  | { status: "failed"; error: string }
-  | { status: "delivered"; branch: string; sha: string; skills: string[]; subject: string }
-  | { status: "refreshed"; branch: string; sha: string; skills: string[]; subject: string };
-
-/** The one line every Foreman delivery commit carries in its body; with the subject and the author it marks a commit as the Foreman's. */
-export const DELIVERY_MARKER = "Copied byte for byte by the Foreman's skill sync (src/skill-sync.ts) onto this issue's branch,";
-/** Body line recording the tree a delivery commit was built with: `Foreman-Tree: <oid>`. */
-const TREE_TRAILER = "Foreman-Tree:";
 
 /**
  * The exact ref a session's issue branch starts from: the skill-sync commit THIS session's sync just made, else
@@ -565,212 +519,6 @@ export class SkillSync {
         } catch (e) { logger.warn(`Skill sync could not restore ${rel}: ${firstLine(e)}`); }
       }
       return { status: "failed", error };
-    }
-  }
-  /**
-   * Human lane: deliver the golden skills to a repo the Foreman does not implement in, for one
-   * `approved-for-human` issue. The person works the issue directly (the unified implement skill's
-   * direct mode, branch `feature/<N>-<slug>`); this puts the current skills on that very branch
-   * before they start, and never builds, opens a PR or labels anything.
-   *
-   * It touches NO working tree, index, local branch or checkout: the commit is built with git
-   * plumbing in a throwaway index on top of `origin/<base>` and pushed as a new branch. The clone
-   * may be the person's own, so nothing here may move under them. It force-updates exactly one
-   * kind of branch (see `refreshUntouched`: only Foreman delivery commits, no PR) and never anything else. It
-   * does nothing when `origin/<base>` already carries the current skills, and leaves an existing
-   * `feature/<N>-*` branch alone unless that one case holds (the person started it: the direct-mode
-   * skill resumes that branch, and a second push would diverge it).
-   *
-   * Never throws: anything it cannot do is `skipped` or `failed`, and the issue is untouched.
-   */
-  async deliverSkillsForIssue(
-    cfg: SkillSyncConfig,
-    repo: SkillSyncRepo,
-    issue: { number: number; title: string },
-    logger: Logger,
-    /** Every PR (any state) whose head is this branch. Without it an existing branch is never refreshed. Throws on a failed read. */
-    prsForBranch?: (branch: string) => Promise<{ number: number; state: string }[]>,
-  ): Promise<DeliverOutcome> {
-    const golden = await this.currentGolden(cfg, logger);
-    if (!golden) return { status: "skipped", reason: "golden source unreadable" };
-    const names = skillsFor(cfg, golden, repo.skillSyncSkills);
-    if (names.length === 0) return { status: "current" };
-    const cwd = repo.repoPath;
-    const fb = repo.baseBranch;
-    const target = cfg.targetDir.replace(/\/+$/, "");
-    let scratch: string | null = null;
-    try {
-      await git(["fetch", "--quiet", "origin", fb], cwd);
-      const baseSha = await git(["rev-parse", `origin/${fb}`], cwd);
-      const have = await repoSkillsAt(cwd, baseSha, target, names);
-      const stale = compareSkills(golden, names, have).filter((d) => d.state !== "current").map((d) => d.skill);
-      const removed = await removableAt(cwd, baseSha, target, golden, names, repo.skillSyncRemove);
-      if (stale.length === 0 && removed.length === 0) return { status: "current" };
-
-      const existing = await git(["ls-remote", "--heads", "origin", `feature/${issue.number}-*`], cwd);
-      if (existing) {
-        const rows = existing.split("\n").map((l) => l.split("\t"));
-        const branch = rows[0][1]?.replace(/^refs\/heads\//, "") ?? `feature/${issue.number}-*`;
-        if (rows.length === 1 && prsForBranch) {
-          const refreshed = await this.refreshUntouched({ cfg, cwd, golden, names, target, baseSha, stale, removed, have, issue, branch, oldSha: rows[0][0], prsForBranch, remove: repo.skillSyncRemove, logger });
-          if (refreshed) return refreshed;
-        }
-        return { status: "exists", branch };
-      }
-
-      const built = await this.buildDeliveryCommit(cwd, golden, target, baseSha, stale, have, issue.number, removed);
-      scratch = built.scratch;
-      const { sha, subject } = built;
-      const branch = `feature/${issue.number}-${slugify(issue.title) || "issue"}`;
-      // No force: a branch that appeared since the check above makes this fail, which is the right answer.
-      await git(["push", "--quiet", "origin", `${sha}:refs/heads/${branch}`], cwd);
-      logger.info(`Skill delivery: ${subject} — pushed ${sha.slice(0, 9)} to ${branch} (no PR; the person's direct-mode session resumes it)`);
-      return { status: "delivered", branch, sha, skills: stale, subject };
-    } catch (err) {
-      const error = firstLine(err);
-      logger.warn(`Skill delivery to ${repo.name} #${issue.number} failed: ${error}`);
-      return { status: "failed", error };
-    } finally {
-      if (scratch) { try { rmSync(scratch, { recursive: true, force: true }); } catch { /* a temp dir */ } }
-    }
-  }
-
-  /** One `chore(skills): sync` commit on `baseSha`, built with plumbing in a throwaway index. The caller removes `scratch`. */
-  private async buildDeliveryCommit(
-    cwd: string, golden: Golden, target: string, baseSha: string, stale: string[],
-    have: Map<string, Map<string, Buffer>>, issueNumber: number, removed: readonly string[] = [],
-  ): Promise<{ sha: string; subject: string; scratch: string }> {
-    const scratch = mkdtempSync(join(tmpdir(), "foreman-skill-deliver-"));
-    try {
-      const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
-      const gi = (args: string[], input?: Buffer): Promise<string> => runGit(args, cwd, { env, input, timeoutMs: 60_000 });
-      await gi(["read-tree", baseSha]);
-      for (const skill of stale) {
-        const want = golden.skills.get(skill)!;
-        const base = `${target}/${skill}`;
-        for (const p of have.get(skill)?.keys() ?? []) if (!want.has(p)) await gi(["update-index", "--force-remove", "--", `${base}/${p}`]);
-        for (const [p, bytes] of want) {
-          const oid = await gi(["hash-object", "-w", "--stdin"], bytes);
-          await gi(["update-index", "--add", "--cacheinfo", `100644,${oid},${base}/${p}`]);
-        }
-      }
-      for (const skill of removed) {
-        for (const e of await lsTree(cwd, baseSha, `${target}/${skill}`)) await gi(["update-index", "--force-remove", "--", e.path]);
-      }
-      const tree = await gi(["write-tree"]);
-      // A removal is named with a leading "-", so the subject still reads `sync <skills> from <golden>`.
-      const subject = `chore(skills): sync ${[...stale, ...removed.map((r) => `-${r}`)].join(", ")} from ${golden.label}@${golden.version} (#${issueNumber})`;
-      const body =
-        [...stale.map((s) => `${target}/${s} <- ${golden.label}:${golden.origin.get(s)} @ ${golden.version}`),
-          ...removed.map((r) => `${target}/${r} removed: no builder of this repo reads it`)].join("\n") +
-        `\n\n${DELIVERY_MARKER}\n` +
-        "so the direct-mode session starts on the current skills. Do not hand-edit this copy:\n" +
-        "change the golden source, and the next issue here brings it over.\n\n" +
-        // The tree this commit was built with. A refresh trusts a delivery commit only while its tree is still this
-        // one: any amend (a file anywhere, even under the skills directory) changes the tree.
-        `${TREE_TRAILER} ${tree}`;
-      const sha = await git(["commit-tree", tree, "-p", baseSha, "-m", subject, "-m", body], cwd);
-      return { sha, subject, scratch };
-    } catch (err) {
-      try { rmSync(scratch, { recursive: true, force: true }); } catch { /* a temp dir */ }
-      throw err;
-    }
-  }
-
-  /**
-   * An existing `feature/<N>-*` branch the Foreman delivered and nobody touched, carrying skills that differ from the
-   * golden, is rebuilt as one fresh sync commit on `origin/<base>` and force-updated. Safe because only the Foreman has
-   * written it: every commit beyond the base is a Foreman delivery commit (subject, body marker, and the author the
-   * Foreman commits as), none is a merge, each commit's tree is still the tree the Foreman recorded in it (an amend
-   * that kept the metadata but changed any file is a person's work; a delivery from before the tree was recorded may
-   * change only golden skill files), and no PR from it exists in any state. The push is a lease on the sha just
-   * read, so a commit that lands in between wins and the push fails. Returns null to leave the branch alone.
-   */
-  private async refreshUntouched(a: {
-    cfg: SkillSyncConfig; cwd: string; golden: Golden; names: string[]; target: string; baseSha: string; stale: string[];
-    removed: string[]; remove?: readonly string[];
-    have: Map<string, Map<string, Buffer>>; issue: { number: number; title: string }; branch: string; oldSha: string;
-    prsForBranch: (branch: string) => Promise<{ number: number; state: string }[]>; logger: Logger;
-  }): Promise<DeliverOutcome | null> {
-    const { cwd, issue, branch, oldSha, logger } = a;
-    let scratch: string | null = null;
-    try {
-      await git(["fetch", "--quiet", "origin", `refs/heads/${branch}`], cwd);
-      const tip = await git(["rev-parse", "FETCH_HEAD"], cwd);
-      if (tip !== oldSha) return null; // moved since ls-remote: someone is writing to it
-      const log = await git(["log", "--format=%H%x1f%P%x1f%an <%ae>%x1f%s%x1f%T%x1f%b%x1e", `${a.baseSha}..${tip}`], cwd);
-      const commits = log.split("\x1e").map((c) => c.trim()).filter(Boolean).map((c) => c.split("\x1f"));
-      if (commits.length === 0) return null;
-      const me = (await git(["var", "GIT_AUTHOR_IDENT"], cwd)).replace(/ \d+ [+-]\d{4}$/, "");
-      const subjectRe = new RegExp(`^chore\\(skills\\): sync .+ \\(#${issue.number}\\)$`);
-      // A skill now listed for removal was selected when an earlier delivery wrote it: it is still the Foreman's.
-      const dropped = (a.remove ?? []).filter((n) => !a.names.includes(n));
-      const selectedDirs = [...a.names, ...dropped].map((n) => `${a.target}/${n}/`);
-      const versionRe = new RegExp(`^chore\\(skills\\): sync .+ from .+@([0-9a-f]{7,40}) \\(#${issue.number}\\)$`);
-      for (const [sha, parents, author, subject, tree, body] of commits) {
-        if (parents.trim().split(/\s+/).length !== 1) return null; // a merge: the person brought the base in
-        if (author !== me || !subjectRe.test(subject) || !body.includes(DELIVERY_MARKER)) return null; // not the Foreman's
-        // Metadata alone can be kept while the content changes (a human's `commit --amend --no-edit`, adding a file
-        // anywhere, a new skill under the skills directory included). A commit that recorded its tree is untouched
-        // only while its tree is still that one.
-        const recorded = body.split("\n").map((l) => l.trim()).find((l) => l.startsWith(`${TREE_TRAILER} `));
-        if (recorded !== undefined) {
-          if (recorded !== `${TREE_TRAILER} ${tree}`) return null;
-          continue;
-        }
-        // A delivery built before the tree was recorded is checked against the golden it names in its subject
-        // (`from <label>@<version>`), read at that version: every file it ADDED or CHANGED must be byte for byte that
-        // golden's file of a skill this repo selects, and every file it DELETED must be inside a selected skill's
-        // directory (a delivery removes files the golden had dropped). Today's golden is not the yardstick: files it
-        // has since removed or renamed were legitimately delivered then. A person's added skill, a golden skill
-        // outside the selection, an added file or an edited byte fails, and the branch is left alone. An unreadable
-        // version (a commit the golden checkout lacks; for the builtin source, an install that is not a git checkout or
-        // lacks that commit) leaves it alone too.
-        const version = versionRe.exec(subject)?.[1];
-        const then = version ? await readGoldenAt(a.cfg, version) : null;
-        if (!then) return null;
-        const changes = (await git(["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", sha], cwd))
-          .split("\n").filter(Boolean).map((l) => l.split("\t"));
-        if (changes.length === 0) return null;
-        for (const [, path] of changes) {
-          const dir = selectedDirs.find((d) => path.startsWith(d));
-          if (!dir || !then.skills.has(dir.slice(a.target.length + 1, -1))) return null; // the Foreman wrote only golden skills
-        }
-        // A delivery leaves every selected golden skill exactly as that golden had it: a stale one is replaced whole,
-        // a current one already was. So each such skill's tree in the commit must be the golden's, file set and bytes.
-        // A file a person put back (restoring what the delivery deleted, even when that undoes the skill's whole diff),
-        // or an edited byte, breaks that and the branch is left alone.
-        // A dropped skill is checked when the diff touches it or the subject names it as synced: a person who restores
-        // what the delivery deleted can erase the skill's whole diff, but not the subject that says it was delivered.
-        const synced = new Set((/^chore\(skills\): sync (.+) from /.exec(subject)?.[1] ?? "").split(",").map((n) => n.trim()));
-        const touched = (n: string) => synced.has(n) || changes.some(([, path]) => path.startsWith(`${a.target}/${n}/`));
-        for (const name of [...a.names, ...dropped.filter(touched)]) {
-          const files = then.skills.get(name);
-          if (!files) continue; // not in the golden then: the diff check above proved the delivery left it alone
-          const entries = await lsTree(cwd, sha, `${a.target}/${name}`);
-          if (entries.length !== files.size) return null;
-          for (const e of entries) {
-            const want = files.get(e.path.slice(a.target.length + name.length + 2));
-            if (!want || !want.equals(await gitBuf(["cat-file", "blob", e.oid], cwd))) return null;
-          }
-        }
-      }
-      const carried = compareSkills(a.golden, a.names, await repoSkillsAt(cwd, tip, a.target, a.names)).filter((d) => d.state !== "current");
-      const lingering = await removableAt(cwd, tip, a.target, a.golden, a.names, a.remove);
-      if (carried.length === 0 && lingering.length === 0) return null; // the branch already carries the golden
-      const prs = await a.prsForBranch(branch);
-      if (prs.length > 0) return null;
-      const built = await this.buildDeliveryCommit(cwd, a.golden, a.target, a.baseSha, a.stale, a.have, issue.number, a.removed);
-      scratch = built.scratch;
-      await git(["push", "--quiet", `--force-with-lease=refs/heads/${branch}:${oldSha}`, "origin", `${built.sha}:refs/heads/${branch}`], cwd);
-      logger.info(`Skill delivery: ${built.subject} — refreshed ${branch} ${oldSha.slice(0, 9)} -> ${built.sha.slice(0, 9)} (only Foreman delivery commits, no PR)`);
-      return { status: "refreshed", branch, sha: built.sha, skills: a.stale, subject: built.subject };
-    } catch (err) {
-      // Not provably the Foreman's alone: leave it exactly as it was.
-      logger.warn(`Skill delivery to ${issue.number}: could not refresh ${branch}, left alone: ${firstLine(err)}`);
-      return null;
-    } finally {
-      if (scratch) { try { rmSync(scratch, { recursive: true, force: true }); } catch { /* a temp dir */ } }
     }
   }
 }

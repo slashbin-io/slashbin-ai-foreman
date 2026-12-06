@@ -149,7 +149,6 @@ test("default stages form nine lanes: build = revise→implement, release = prom
     ["branch-sync", ["branch-sync"]],
     ["dependabot", ["dependabot"]],
     ["unstick", ["unstick"]],
-    ["skill-deliver", ["skill-deliver"]],
   ]);
 });
 

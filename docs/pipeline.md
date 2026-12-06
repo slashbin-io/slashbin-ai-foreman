@@ -15,11 +15,11 @@ move between states, is in [lifecycle.md](lifecycle.md) *(generated)*.
 
 ## The stages
 
-The Foreman runs these stages on every configured repo. Omitted, `stages` is the eleven
+The Foreman runs these stages on every configured repo. Omitted, `stages` is the ten
 built-ins in this order (`src/stages.ts`):
 
 ```
-Reconcile → Review → Verify → Promote → Release → Revise → Implement → Branch Sync → Dependabot → Unstick → Skill Deliver
+Reconcile → Review → Verify → Promote → Release → Revise → Implement → Branch Sync → Dependabot → Unstick
 ```
 
 1. **Reconcile** — finds commits on a Foreman branch that no PR carries (orphaned
@@ -174,12 +174,6 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
     production verification that belongs to an epic tells the EM to close the epic if it was the
     last open child. `dependency-batch-loop`: see Dependabot above. `unlinked-fix`: an issue that mentions a held verification but is not linked to it (see Implement). `epic-decompose`: an approved `epicRepo` epic with no child (docs/em-coordination.md §3). `corrective-chain`: a held verification with a third corrective issue; the Foreman builds no more correctives for it until the EM rules. `check-defect` (dark behind `FOREMAN_CHECK_DEFECT`): one verifier check deferred two different PRs; the EM files the defect and links the affected issues. `landed-changes-requested` (a notice, dark behind `FOREMAN_LANDED_REVIEW`): commits reached the base branch without an approved PR and the Tech Lead's range review asked for changes. `stalled` (dark behind `FOREMAN_STALL_CLOCK`, `src/stall-clock.ts`): a stall open past 90 minutes. Detail: [em-coordination.md](em-coordination.md). The kinds with no issue use
     issue 0 and live in the repo's own record.
-11. **Skill Deliver** *(only on `syncOnly` human-lane repos)* — no Claude session, no PR, no label,
-    no comment. For each open `approved-for-human` issue it puts a skill-sync commit on
-    `feature/<N>-<slug>`, cut from fresh `origin/<base>`, for the person's direct-mode skill to
-    resume. Nothing happens when `origin/<base>` already carries the current skills.
-    See [skill-sync.md](skill-sync.md#human-lane-sync-only-repos).
-
 Other behaviour of the loop:
 
 - **Poll interval is configurable** — default 5 minutes (`pollIntervalMs`); a lane can poll on its own interval (`laneIntervalsMs`).
@@ -226,11 +220,10 @@ built-ins in the order above (verify only with `srePath`; release only with both
 { "stages": [
   { "type": "reconcile" }, { "type": "review" }, { "type": "verify" }, { "type": "promote" },
   { "type": "release" }, { "type": "revise" }, { "type": "implement" }, { "type": "branch-sync" },
-  { "type": "dependabot" }, { "type": "unstick" }, { "type": "skill-deliver" }
+  { "type": "dependabot" }, { "type": "unstick" }
 ] }
 ```
 
-`skill-deliver` runs only on `syncOnly` (human-lane) repos, which run nothing else ([skill-sync.md](skill-sync.md#human-lane-sync-only-repos)).
 Leave a built-in out and it never runs. Order matters only inside a lane: revise
 runs before implement in the build lane, promote before release in the release lane
 (so release acts on the PR promote just opened or updated), and a custom stage runs

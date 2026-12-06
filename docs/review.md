@@ -77,17 +77,6 @@ newest `**EM scope ruling`. A review of one PR head is admitted at most 3 times
 forced re-judge (a PR returned to review with no new commit) has its own count of 3. After that the PR is
 held for the EM (`needs-ruling`) until a push or a scope ruling resumes it.
 
-## Review-only repos (intake)
-
-A repo configured `syncOnly` whose registry process mode is `review-only` is never built or merged by the Foreman, yet each
-open PR head needs the Tech Lead's `techlead/review` commit status. On such a repo the review lane runs
-intake instead of the review above (`src/review-intake.ts`): for each open head with no status, a `pending`
-one older than `reviewMaxDurationMs`, or a `failure` that is not a REQUEST_CHANGES verdict, it offers the head to
-the Tech Lead (`review-pr --sha <head> --no-merge`), one head per pass and at most 3 offers per head. The Tech
-Lead writes every status; the Foreman writes none, and moves no branch: the open-PR sweep that updates a
-BEHIND head (below) does not run on such a repo. It warns once per repo when no ruleset requires the
-status as a merge gate. A registry that cannot answer skips the repo.
-
 ## The open-PR sweep
 
 Before each review pass the Foreman reads every open PR's merge state against the base
@@ -96,7 +85,6 @@ branch-updated, because strict branch protection never clears that by waiting; a
 repeated for 5 cycles is a warning. Foreman-owned means `isForemanOwnedHead` (`src/foreman-branch.ts`): the
 head starts with `branchPrefix` or is exactly the legacy `featureBranch`. A person's PR is never updated and
 never counted toward the warning; the dedicated sync head and the production head are the promote stage's.
-A `syncOnly` repo is not swept.
 
 ## The review bar
 

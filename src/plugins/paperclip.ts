@@ -7,7 +7,6 @@ import { createCardBlockStore } from "../card-blocks.js";
 import { createRepoIdentity } from "../paperclip/repo-identity.js";
 import type { IssueRecordStore } from "../issue-records.js";
 import type { LegacyImport } from "../legacy-records.js";
-import { setProcessModeSource } from "./registry.js";
 import type { ForemanPlugin, PluginContext, PluginCatalogEntry } from "./contract.js";
 
 /**
@@ -26,17 +25,6 @@ export function mirrorSecrets(sessionEnv: readonly string[], apiKey: string | un
   }
   return out.sort((a, b) => b.value.length - a.value.length);
 }
-
-const identities = new Map<string, ReturnType<typeof createRepoIdentity>>();
-// The registry is read for the review intake whether or not the board mirror is on, so the reader is installed at load.
-setProcessModeSource(async (config, githubRepo) => {
-  const { registryUrl, registryApiKey } = config.paperclip ?? {};
-  if (!registryUrl) throw new Error("no registry configured (paperclip.registryUrl)");
-  const key = `${registryUrl}\n${registryApiKey ?? ""}`;
-  let id = identities.get(key);
-  if (!id) identities.set(key, (id = createRepoIdentity({ url: registryUrl, apiKey: registryApiKey })));
-  return (await id.policyOf(githubRepo)).processMode;
-});
 
 /**
  * Paperclip (EM#417): an observer of the Foreman's steps, never a work source.
@@ -93,7 +81,7 @@ export class PaperclipPlugin implements ForemanPlugin {
 
   private begin(config: AgentConfig, ctx: PluginContext): void {
     const { logger } = ctx;
-    this.repos = (config.allRepos ?? config.repos).filter((r) => !r.syncOnly);
+    this.repos = (config.allRepos ?? config.repos);
     this.mirror = new PaperclipMirror(
       new PaperclipClient({
         url: config.paperclip.url,
@@ -123,7 +111,7 @@ export class PaperclipPlugin implements ForemanPlugin {
   /** A reload whose file changed hands the mirror the new mapping, then publishes it. */
   reconfigure(fresh: AgentConfig, ctx: PluginContext): void {
     if (!this.mirror) return;
-    this.repos = (fresh.allRepos ?? fresh.repos).filter((r) => !r.syncOnly);
+    this.repos = (fresh.allRepos ?? fresh.repos);
     const text = ctx.configText();
     if (text === null || text === this.mirroredText) return;
     if (this.mirror.reconfigure(fresh.paperclip)) {

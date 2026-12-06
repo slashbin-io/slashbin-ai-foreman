@@ -23,8 +23,7 @@ own branch (`foreman/<issue>-<slug>`, cut from the base branch) instead of a sha
 `features` branch. Deployment-specific defaults (who an unstick give-up mentions, the QA
 repo, the review MCP tools, the Paperclip credit header) are no longer built in: they
 go in `.ai-agent.json`. New in this release: the plugin architecture (`workSource`,
-`codeHost`), the metrics log, the QA stage, the `skill-deliver` stage for sync-only
-repos, a sign-off commit status on release PRs, and new back-off groups.
+`codeHost`), the metrics log, the QA stage, a sign-off commit status on release PRs, and new back-off groups.
 
 ## Required actions before restart
 
@@ -75,7 +74,14 @@ repos, a sign-off commit status on release PRs, and new back-off groups.
 7. **Config keys.** Nothing needs renaming. `reviewSkillPath` was already ignored and is
    gone from the schema; unknown keys are dropped silently, so an old file still loads.
    Remove it for tidiness. `docs/config-guide.md` lists everything else.
-8. **Restart through the drain.** `scripts/restart-drained.sh` (systemd user unit) lets
+8. **Remove any `syncOnly` repo entries.** A repo on the registry's `human` delivery lane is
+   human-managed end to end and is not a Foreman repo, so the Foreman has no role there.
+   Config load now fails on a repo entry that still has a `syncOnly` key, naming the repo:
+   delete the whole entry from `repos`. The `skill-deliver` stage and the `skillSyncRemove`
+   key are gone too: remove `{ "type": "skill-deliver" }` from an explicit `stages` list (it
+   is refused as an unknown stage) and `skill-deliver` from `laneIntervalsMs`. Per-issue
+   skill sync for repos the Foreman does build is unchanged.
+9. **Restart through the drain.** `scripts/restart-drained.sh` (systemd user unit) lets
    in-flight work finish, up to 60 minutes by default, and exits 0 only after the new
    process logs `Daemon starting` ([running.md](running.md)).
 
@@ -99,7 +105,7 @@ and moves it onto GitHub (`src/legacy-records.ts`):
   An incomplete import is retried after 5 minutes.
 - **The file is deleted when nothing is left.** A file that cannot be parsed is left
   alone, with a warning.
-- Repos with `syncOnly: true` skip the import. It is idempotent: a second run finds
+- The import is idempotent: a second run finds
   nothing.
 
 What appears on GitHub: one comment per issue or PR, written by the Foreman's login,
@@ -116,7 +122,6 @@ records (bookkeeping, do not close or edit)", created on first save. Leave both 
 | Work source / code host | `workSource`, `codeHost` | `github`; any other value stops the daemon (exit 78) |
 | Branch prefix | `branchPrefix` (`AI_AGENT_BRANCH_PREFIX`), also per repo | `foreman/` |
 | QA stage | `qaPath` (`AI_AGENT_QA_PATH`), `qaRepos`, `qaGate`, `qaBeforeMerge`, `qaSecretsRunner`, `qaBearerKey` | unset, `[]`, `false`, `false`, unset, `EM_SLASHBIN_MCP_ROUTER_BEARER` |
-| Sync-only repos | `repos[].syncOnly` | off. Such a repo runs only the new `skill-deliver` stage |
 | Sign-off status | `github.signoffStatusContext` | `foreman/em-sign-off`, a commit status on release PR heads, failing while an issue lacks EM sign-off. Add it to the production branch's required checks to hold a human merge too |
 | Pre-approved dependencies | `repos[].dependencyPreApproved`, label `deliver-to-prod` | off |
 | Epic reads | `epicRefLabel` | unset |
@@ -125,8 +130,7 @@ records (bookkeeping, do not close or edit)", created on first save. Leave both 
 | Back-off groups | `backoff.handoff` (10 min to 24 h, 3 recalls), `backoff.paperclip`, `backoff.registry` (0.5 s to 5 s, 3 attempts) | as shown |
 | Drain and unit | `AI_AGENT_SHUTDOWN_DRAIN_MS`, `FOREMAN_SYSTEMD_UNIT`, `FOREMAN_STATE_DIR` | longest run budget, `slashbin-foreman.service`, working directory |
 
-The default `stages` list is now eleven built-ins; the new one, `skill-deliver`, runs only
-for `syncOnly` repos. A disabled or invalid `paperclip` block no longer stops startup.
+A disabled or invalid `paperclip` block no longer stops startup.
 
 ## Removed features
 

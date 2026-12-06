@@ -248,7 +248,7 @@ src/
 ├── lanes.ts           # Stages grouped into lanes; checkout, lane and session locks
 ├── orchestrator.ts    # Lane pass per (repo, lane), failure cooldowns, shutdown drain
 ├── phases/            # One file per stage (reconcile, review, verify, promote, release, revise,
-│                      #   implement, unstick, skill-deliver, custom); *-workflow.ts build the prompt
+│                      #   implement, unstick, custom); *-workflow.ts build the prompt
 │                      #   and run the session; common.ts holds what they share
 ├── dependency-batch/  # The dependency sweep's collaborators (batch, ledger, policy, landing)
 ├── foreman-branch.ts  # Per-issue branch naming and the one ownership test
@@ -263,7 +263,6 @@ src/
 ├── stage-stalls.ts    # Stage stalls: a card waiting in a stage nobody else covers gets an owner
 ├── unstick.ts         # The unstick kinds, lifecycles and the alert shape
 ├── unblock.ts         # The blocked queue's way out: checks that a block's cause is gone
-├── review-intake.ts   # Review-only repos: offer each open head to the Tech Lead
 ├── review-bar.ts      # The Tech Lead's published review bar, put in builder prompts (fail closed)
 ├── review-checkout.ts # The review's managed checkout of a repo
 ├── contract/          # The versioned result and usage contracts agents are held to
