@@ -78,7 +78,7 @@ held for the EM (`needs-ruling`) until a push or a scope ruling resumes it.
 
 ## Review-only repos (intake)
 
-A repo whose registry process mode is `review-only` is never built or merged by the Foreman, yet each
+A repo configured `syncOnly` whose registry process mode is `review-only` is never built or merged by the Foreman, yet each
 open PR head needs the Tech Lead's `techlead/review` commit status. On such a repo the review lane runs
 intake instead of the review above (`src/review-intake.ts`): for each open head with no status, a `pending`
 one older than `reviewMaxDurationMs`, or a `failure` that is not a REQUEST_CHANGES verdict, it offers the head to
