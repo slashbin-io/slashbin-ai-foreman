@@ -26,6 +26,13 @@ import { getContextVerdict } from "./github/ci-gate.js";
 import { unsignedIssues } from "./github/release-signoff.js";
 import { releaseIssues } from "./release-tracker.js";
 import { ForemanIdentity } from "./github/skip-hold.js";
+import { HUMAN_HOLD_LABEL as HUMAN_LANE_LABEL } from "./paperclip/board.js";
+
+/** True when `labels` carry both the trigger label and the human-lane label (case-insensitive): two claimants, so no builder. */
+function carriesBothBuilderLabels(labels: readonly string[], triggerLabel: string): boolean {
+  const lower = labels.map((l) => l.toLowerCase());
+  return lower.includes(triggerLabel.toLowerCase()) && lower.includes(HUMAN_LANE_LABEL.toLowerCase());
+}
 
 /** The default label that blocks an issue (the Foreman never picks one up); `github.blockedLabel` renames it. */
 export const SOURCE_BLOCKED_LABEL = DEFAULT_GITHUB_CONVENTIONS.blockedLabel;
@@ -74,6 +81,8 @@ function labelStage(
   if (has(lifecycle.prMerged)) return "merged";
   if (has(lifecycle.prPendingActions)) return "changesRequested";
   if (has(lifecycle.prUnderReview)) return "inReview";
+  // Both builder labels: the registry resolver refuses it (`both-labels`), so the Foreman never builds it. Held, not a build stage.
+  if (carriesBothBuilderLabels(labels, triggerLabel)) return "blocked";
   if (has(triggerLabel)) return "approved";
   return null;
 }
@@ -723,12 +732,23 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   /** Trigger-labelled, not `blocked`, no lifecycle label. Throws on gh failure. */
   private async eligible(config: RepoConfig, logger: Logger): Promise<number[]> {
     const issues = (await getOpenIssues(config.githubRepo, config.repoPath, logger))
-      .filter((i) => hasLabel(i, config.triggerLabel));
+      .filter((i) => hasLabel(i, config.triggerLabel) || carriesBothBuilderLabels(i.labels.map((l) => l.name), config.triggerLabel));
 
     const actionable: number[] = [];
     const held: WaitingItem[] = [];
     for (const issue of issues) {
       const labels = issue.labels.map((l) => l.name);
+      if (carriesBothBuilderLabels(labels, config.triggerLabel)) {
+        // Held, not skipped, unless a block or lifecycle label already owns the issue (case-insensitive trigger match).
+        const inFlight = labels.includes(config.github.blockedLabel) || Object.values(config.lifecycleLabels).some((l) => labels.includes(l));
+        if (!inFlight) {
+          held.push({
+            item: { issueNumber: issue.number, repo: config.githubRepo },
+            reason: `carries both \`${config.triggerLabel}\` and \`${HUMAN_LANE_LABEL}\`; remove one. Owner: the operator.`,
+          });
+        }
+        continue;
+      }
       if (!isApprovedUnbuilt(config, labels)) continue;
       if (await this.waitsOnBlocker(config, issue.number, logger, held)) continue;
       actionable.push(issue.number);

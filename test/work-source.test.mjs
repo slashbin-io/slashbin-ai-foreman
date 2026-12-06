@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { loadConfig } from "../dist/config.js";
 import { runRepoPass } from "../dist/orchestrator.js";
 import { configureIssueCache, discoveryBatch } from "../dist/github.js";
-import { GitHubIssueConnector } from "../dist/github-work-source.js";
+import { GitHubIssueConnector, issueStage } from "../dist/github-work-source.js";
 import { setStateDir as setStatePath } from "../dist/state-dir.js";
 import { addObserver, drainObservers } from "../dist/work-source.js";
 import { createLogger } from "../dist/logger.js";
@@ -48,7 +48,7 @@ before(async () => {
   F = { claudeLog: join(tmp, "claude.log") };
   writeFileSync(join(bin, "gh"), `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if (args[0] === "issue" && args[1] === "list") process.stdout.write(${JSON.stringify(JSON.stringify(BOARD))});
+if (args[0] === "issue" && args[1] === "list") process.stdout.write(process.env.FAKE_BOARD || ${JSON.stringify(JSON.stringify(BOARD))});
 // foreman#208: the Foreman lists the open PRs and checks head ownership (the legacy shared head \`features\` is still its own).
 else if (args[0] === "pr" && args[1] === "list" && process.env.FAKE_FEATURE_PR) process.stdout.write(JSON.stringify(JSON.parse(process.env.FAKE_FEATURE_PR).map((p) => ({ ...p, headRefName: "features", baseRefName: "develop" }))));
 else if (args[0] === "pr" && args[1] === "view" && process.env.FAKE_FEATURE_PR) process.stdout.write(JSON.stringify({ ...JSON.parse(process.env.FAKE_FEATURE_PR)[0], headRefName: "features" }));
@@ -175,3 +175,59 @@ test("inline mode builds the same one-issue batch", async () => {
   const prompt = await implementPrompt({});
   assert.ok(prompt.startsWith("Implement ONLY these issues: #5."), prompt.slice(0, 200));
 });
+
+// IssueBuildPick (foreman#486): the Foreman builds an issue only when it carries `approved` and not
+// `approved-for-human`; the registry resolver refuses both-labels, so the Foreman holds it, with the reason.
+async function pickOn(board) {
+  process.env.FAKE_BOARD = JSON.stringify(board);
+  try {
+    const config = load({});
+    const c = new GitHubIssueConnector();
+    const offered = (await c.selectWork(config.repos[0], config, logger)).map((w) => w.issueNumber);
+    return { offered, held: c.heldWork(config.repos[0]), cards: await c.cards(config.repos[0], logger), repoConfig: config.repos[0] };
+  } finally {
+    delete process.env.FAKE_BOARD;
+  }
+}
+const issue = (number, ...names) => ({ number, title: `i${number}`, labels: names.map((name) => ({ name })) });
+
+test("IssueBuildPick: approved alone is offered", async () => {
+  const r = await pickOn([issue(2, "approved"), issue(1, "approved")]);
+  assert.deepEqual(r.offered, [2, 1]);
+  assert.deepEqual(r.held, []);
+});
+
+test("IssueBuildPick: approved with approved-for-human is not offered and is held with both labels in the reason", async () => {
+  const r = await pickOn([issue(3, "approved"), issue(2, "approved", "approved-for-human"), issue(1, "approved")]);
+  assert.deepEqual(r.offered, [3, 1], "the other issues are still offered, in gh order");
+  assert.deepEqual(r.held.map((h) => h.item.issueNumber), [2]);
+  assert.match(r.held[0].reason, /`approved`/);
+  assert.match(r.held[0].reason, /`approved-for-human`/);
+  assert.match(r.held[0].reason, /Owner: the operator/);
+});
+
+test("IssueBuildPick: approved-for-human alone is not offered", async () => {
+  const r = await pickOn([issue(2, "approved-for-human"), issue(1, "approved")]);
+  assert.deepEqual(r.offered, [1]);
+  assert.deepEqual(r.held, []);
+});
+
+test("IssueBuildPick: issueStage is not approved for a both-labels issue", async () => {
+  assert.notEqual(issueStage(["approved", "approved-for-human"], false, loadConfig_L(), "approved"), "approved");
+  assert.equal(issueStage(["approved"], false, loadConfig_L(), "approved"), "approved");
+  const r = await pickOn([issue(2, "approved", "approved-for-human"), issue(1, "approved")]);
+  const stage = (n) => r.cards.find((c) => c.item.issueNumber === n).stage;
+  assert.notEqual(stage(2), "approved");
+  assert.equal(stage(1), "approved");
+});
+
+test("IssueBuildPick: label compare is case-insensitive", async () => {
+  const r = await pickOn([issue(2, "Approved", "Approved-For-Human"), issue(1, "approved")]);
+  assert.deepEqual(r.offered, [1]);
+  assert.deepEqual(r.held.map((h) => h.item.issueNumber), [2]);
+  assert.notEqual(r.cards.find((c) => c.item.issueNumber === 2).stage, "approved");
+});
+
+function loadConfig_L() {
+  return load({}).repos[0].lifecycleLabels;
+}
