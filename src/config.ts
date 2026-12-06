@@ -97,13 +97,17 @@ const repoEntrySchema = z.object({
   // The skills this repo's copy follows when skillSync is on, in place of
   // skillSync.skills. [] opts the repo out of skill sync.
   skillSyncSkills: z.array(z.string()).optional(),
-  // Golden skills a human-lane delivery removes from this repo (the Foreman-only skills, once no
-  // Foreman builder serves it). A skill this repo also selects is never removed.
-  skillSyncRemove: z.array(z.string()).optional(),
-  // A human-lane repo (registry lane `human`): the Foreman does not implement, review, revise,
-  // release or label anything there. It only delivers the golden skills, per `approved-for-human`
-  // issue, as a `feature/<N>-<slug>` branch the person's direct-mode session resumes. Needs skillSync.
-  syncOnly: z.boolean().optional(),
+  // RETIRED and refused: a human-lane repo (registry lane `human`) is not a Foreman repo. The key is
+  // read only so a leftover entry fails config load (see the refinement below) instead of being dropped.
+  syncOnly: z.unknown().optional(),
+}).superRefine((entry, ctx) => {
+  if (entry.syncOnly !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["syncOnly"],
+      message: `repo "${entry.name}": \`syncOnly\` is no longer supported. Human-lane repos are not Foreman repos: remove this entry from the config.`,
+    });
+  }
 });
 
 export const configSchema = z.object({
@@ -157,7 +161,7 @@ export const configSchema = z.object({
   pollIntervalMs: z.coerce.number().int().positive().default(300_000),
   // A poll interval of its own for named lanes, in milliseconds, keyed by lane name
   // (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`,
-  // `unstick`, `skill-deliver`, or a custom stage's id). A lane not listed polls on
+  // `unstick`, or a custom stage's id). A lane not listed polls on
   // `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work
   // changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle;
   // the lanes that start sessions keep the short interval. Additive + OSS-safe.
@@ -179,7 +183,7 @@ export const configSchema = z.object({
     // Lanes that skip a pass for a quiet repo until its forced check. Only lanes whose
     // work is a function of GitHub's state belong here: `branch-sync` and `dependabot`
     // by default. A lane that acts on the clock (verify and release back-offs, unstick)
-    // or on local files (skill-deliver) should not be listed.
+    // should not be listed.
     lanes: z.array(z.string().min(1)).default(["branch-sync", "dependabot"]),
   }).prefault({}),
   // RETIRED, ignored. It capped how many repos ran their serial pass at once;
@@ -456,7 +460,7 @@ export const configSchema = z.object({
   // (src/lanes.ts): revise+implement form the `build` lane, promote+release the
   // `release` lane, every other built-in a lane of its own, and each (repo, lane)
   // pair polls on its own loop. Order matters only inside a lane. Omitted, it is
-  // the eleven built-ins in order; `release` runs only when both srePath and
+  // the ten built-ins in order; `release` runs only when both srePath and
   // techLeadPath are set and is skipped with a startup warning otherwise. Listing
   // `release` explicitly without both is refused at startup. A custom stage is
   // `{ id, skillPath }`: one Claude session on that skill, in the lane of the
@@ -609,10 +613,6 @@ export interface RepoConfig {
   otel: OtelConfig;
   /** This repo's own skill-sync list; undefined follows skillSync.skills, [] opts out. */
   skillSyncSkills?: readonly string[];
-  /** Golden skills a human-lane delivery removes from this repo. */
-  skillSyncRemove?: readonly string[];
-  /** Sync-only (human lane): only the `skill-deliver` stage runs here; see the repo schema. */
-  syncOnly?: boolean;
   /** The fleet-wide lifecycle labels — the global value, never a per-repo one. */
   lifecycleLabels: LifecycleLabels;
   /** The fleet-wide GitHub conventions (`github` block) — the global value. */
@@ -709,7 +709,7 @@ export interface AgentConfig {
   reviewLabelReconcile: boolean;
   lifecycleLabels: LifecycleLabels;
   github: GithubConventions;
-  /** The stages each repo pass runs, in order. Defaults to the eleven built-ins. */
+  /** The stages each repo pass runs, in order. Defaults to the ten built-ins. */
   stages: readonly StageEntry[];
   /** The work-source plugin's id (default `github`). Optional so a hand-built test config means the default. */
   workSource?: string;
@@ -1019,8 +1019,6 @@ export function loadConfig(configPath?: string): AgentConfig {
         reviewerLogin: entry.reviewerLogin ?? parsed.reviewerLogin,
         dependencyPreApproved: entry.dependencyPreApproved ?? false,
         ...(entry.skillSyncSkills ? { skillSyncSkills: Object.freeze([...entry.skillSyncSkills]) } : {}),
-        ...(entry.skillSyncRemove ? { skillSyncRemove: Object.freeze([...entry.skillSyncRemove]) } : {}),
-        ...(entry.syncOnly ? { syncOnly: true } : {}),
         ...globals,
       };
     });

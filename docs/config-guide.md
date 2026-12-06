@@ -62,7 +62,7 @@ For a single repo, set fields at the root level:
 | `workSource`, `codeHost` | — | `github` | Which plugin supplies work and hosts code. Any other value stops the daemon at start (exit 78) |
 | `runner` | — | see [configuration.md](configuration.md) | The agent CLI's name and how it signals a refusal (`refusalPatterns`, `refusalExitCodes`, `resetPattern`): a refusal pauses that runner daemon-wide instead of burning a retry |
 | `metrics` | — | `enabled: false`, `retentionDays: 90`, `path` unset | Lifecycle log in a local SQLite file. See [metrics.md](metrics.md) |
-| `stages`, `laneIntervalsMs` | — | the eleven built-ins in order / `{}` | Which stages run, grouped into lanes ([pipeline.md](pipeline.md)); a poll interval of its own per lane name, in ms. Top-level only |
+| `stages`, `laneIntervalsMs` | — | the ten built-ins in order / `{}` | Which stages run, grouped into lanes ([pipeline.md](pipeline.md)); a poll interval of its own per lane name, in ms. Top-level only |
 | `buildBatchSize`, `buildWaitsForDevVerify`, `toolingHoldLimitMs` | `AI_AGENT_BUILD_BATCH_SIZE`, `AI_AGENT_BUILD_WAITS_FOR_DEV_VERIFY`, `AI_AGENT_TOOLING_HOLD_LIMIT_MS` | `1` / `true` / `7200000` (2 h) | How many approved issues one build claims; whether a repo's next build waits for its last merge to pass dev verification; how long a tooling hold may keep the repo waiting |
 | `maxConcurrentSessions`, `trustManagedRepos`, `confineSessions` | `AI_AGENT_MAX_CONCURRENT_SESSIONS`, `AI_AGENT_TRUST_MANAGED_REPOS`, `AI_AGENT_CONFINE_SESSIONS` | `0` (no ceiling) / `true` / `true` | Fleet-wide ceiling on session stages; mark managed checkouts trusted in Claude Code's config; run every builder session in a bubblewrap fence ([security.md](security.md)) |
 | `otel` | — | `enabled: false`, `serviceName: "foreman"` | One trace per agent session over OTLP/HTTP. See [otel.md](otel.md) |
@@ -115,8 +115,8 @@ Use the `repos` array to manage multiple repos in a single daemon. Each repo ent
 override any of: `triggerLabel`, `baseBranch`, `featureBranch`, `productionBranch`,
 `branchPrefix`, `skillPath`, `revisionSkillPath`, `skillOverlayPath`,
 `revisionSkillOverlayPath`, `prompt`, `model`, `maxTurns`, `maxDurationMs`, `reviewEnabled`, `reviewerLogin`. A repo entry
-also takes keys that have no top-level value: `dependencyPreApproved`,
-`skillSyncSkills`, `skillSyncRemove` and `syncOnly` (every per-repo key:
+also takes keys that have no top-level value: `dependencyPreApproved`
+and `skillSyncSkills` (every per-repo key:
 [configuration.md](configuration.md#per-repo-entries-repos)). The
 reference marks which fields fall back to a top-level value; other fields apply
 only to the entry that sets them.

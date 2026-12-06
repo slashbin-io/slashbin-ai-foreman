@@ -132,7 +132,7 @@ How often a poll cycle starts.
 
 Type: object · Default: `{}`
 
-A poll interval of its own for named lanes, in milliseconds, keyed by lane name (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`, `unstick`, `skill-deliver`, or a custom stage's id). A lane not listed polls on `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle; the lanes that start sessions keep the short interval. Additive + OSS-safe.
+A poll interval of its own for named lanes, in milliseconds, keyed by lane name (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`, `unstick`, or a custom stage's id). A lane not listed polls on `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle; the lanes that start sessions keep the short interval. Additive + OSS-safe.
 
 ### `plugins`
 
@@ -422,9 +422,9 @@ The names of the labels that carry a PR through its lifecycle (the block below).
 
 ### `stages`
 
-Type: object[] · Default: the built-ins in order: `reconcile` → `review` → `verify` → `promote` → `release` → `revise` → `implement` → `branch-sync` → `dependabot` → `unstick` → `skill-deliver`
+Type: object[] · Default: the built-ins in order: `reconcile` → `review` → `verify` → `promote` → `release` → `revise` → `implement` → `branch-sync` → `dependabot` → `unstick`
 
-The stages the Foreman runs (see src/stages.ts), grouped into lanes (src/lanes.ts): revise+implement form the `build` lane, promote+release the `release` lane, every other built-in a lane of its own, and each (repo, lane) pair polls on its own loop. Order matters only inside a lane. Omitted, it is the eleven built-ins in order; `release` runs only when both srePath and techLeadPath are set and is skipped with a startup warning otherwise. Listing `release` explicitly without both is refused at startup. A custom stage is `{ id, skillPath }`: one Claude session on that skill, in the lane of the built-in listed after it (its own lane when last); a blocked verdict holds the rest of that lane only. Global, never per repo — the stages hand work to each other by label, one pipeline for the fleet.
+The stages the Foreman runs (see src/stages.ts), grouped into lanes (src/lanes.ts): revise+implement form the `build` lane, promote+release the `release` lane, every other built-in a lane of its own, and each (repo, lane) pair polls on its own loop. Order matters only inside a lane. Omitted, it is the ten built-ins in order; `release` runs only when both srePath and techLeadPath are set and is skipped with a startup warning otherwise. Listing `release` explicitly without both is refused at startup. A custom stage is `{ id, skillPath }`: one Claude session on that skill, in the lane of the built-in listed after it (its own lane when last); a blocked verdict holds the rest of that lane only. Global, never per repo — the stages hand work to each other by label, one pipeline for the fleet.
 
 ### `github`
 
@@ -487,8 +487,7 @@ Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes
 - `name`: The repo's short name: in logs, state, notifications and `--repo <name>`.
 - `dependencyPreApproved`: Owner standing authorization: file this repo's dependency batch issue already carrying the trigger label and the production grant label (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files the batch unapproved, and nothing builds until a person approves it.
 - `skillSyncSkills`: The skills this repo's copy follows when skillSync is on, in place of skillSync.skills. [] opts the repo out of skill sync.
-- `skillSyncRemove`: Golden skills a human-lane delivery removes from this repo (the Foreman-only skills, once no Foreman builder serves it). A skill this repo also selects is never removed.
-- `syncOnly`: A human-lane repo (registry lane `human`): the Foreman does not implement, review, revise, release or label anything there. It only delivers the golden skills, per `approved-for-human` issue, as a `feature/<N>-<slug>` branch the person's direct-mode session resumes. Needs skillSync.
+- `syncOnly`: RETIRED and refused: a human-lane repo (registry lane `human`) is not a Foreman repo. The key is read only so a leftover entry fails config load (see the refinement below) instead of being dropped.
 
 ```json
 {

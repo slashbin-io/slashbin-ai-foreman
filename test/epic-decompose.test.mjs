@@ -63,7 +63,7 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + "\\n");
 if (argv[0] === "decompose-candidates") console.log(fs.readFileSync(${JSON.stringify(join(em, "due.json"))}, "utf8"));
 else console.log("acted");`);
   const host = { name: "host", githubRepo: "o/host", repoPath: join(em, "no-such-clone"), lifecycleLabels: {}, epicRefLabel: LABEL, epicRepo: "o/epics" };
-  const config = { emRepoPath: em, sessionEnv: [], repos: [{ name: "sync", syncOnly: true }, host], epicRepo: "o/epics", backoff: { verifyRetry: { maxAttempts: 3 } } };
+  const config = { emRepoPath: em, sessionEnv: [], repos: [host], epicRepo: "o/epics", backoff: { verifyRetry: { maxAttempts: 3 } } };
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   const unsticks = () => calls().filter((a) => a[0] === "unstick");
 

@@ -166,7 +166,7 @@ export function resetDecomposeThrottle(): void { lastDecomposeCheck = 0; }
  * so the repo-level record of the first repo that runs stages holds them (one deterministic place, one asker).
  */
 export function decomposeHost(config: AgentConfig): RepoConfig | undefined {
-  return config.repos.find((r) => !r.syncOnly);
+  return config.repos[0];
 }
 
 /**
@@ -270,7 +270,7 @@ async function widenHandoffIndex(rt: ForemanRuntime, repoConfig: RepoConfig, kno
  * question, and a record read before that would put the question back and deliver it.
  */
 async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, open: ReadonlySet<number> | null, loaded: IssueRecords, repoRecord: RepoRecord | null, log: Logger): Promise<IssueRecords> {
-  if (!stallClockEnabled() || repoConfig.syncOnly || !open) return loaded;
+  if (!stallClockEnabled() || !open) return loaded;
   let stages: Map<number, StageOrDone>;
   const held = new Set<number>();
   try {

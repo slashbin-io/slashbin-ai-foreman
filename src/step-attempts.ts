@@ -119,10 +119,6 @@ export const STEP_INPUTS: Readonly<Record<StageType, StepInput>> = {
     cap: "state",
     hold: null,
   },
-  "skill-deliver": {
-    repeats: false,
-    why: "it delivers a golden skill hash; a repo already at that hash is current and nothing is delivered",
-  },
 };
 
 /** The attempt count for `input`: 0 when the input has changed since the attempt was recorded. */

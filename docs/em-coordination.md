@@ -78,11 +78,7 @@ so it is kept (a seat escalating during its own run stays Blocked), and a
 ruling block a Paperclip outage lost is re-delivered on the next pass. Never fix a card by hand
 that the next pass would place: fix the issue.
 
-**Human-lane repos (`syncOnly`, stage `skill-deliver`).** Not a lifecycle stage: no card, label or PR. For each open
-`approved-for-human` issue in a `syncOnly` repo the Foreman pushes the current golden skills as one commit on
-`feature/<N>-<slug>` cut from `origin/<base>` (never when the base is current; an existing `feature/<N>-*` is left alone unless every commit on it is the Foreman's own delivery commit and no PR exists, then it is rebuilt on the current base), so the
-person's direct-mode session resumes it. EM input: none. Adding a human-lane repo to the Foreman means a `syncOnly`
-entry in `.ai-agent.json`, never an implement/review lane (`docs/skill-sync.md`).
+**Human-lane repos.** The Foreman has no role there: a repo the registry puts on the `human` delivery lane is not a Foreman repo and has no entry in `.ai-agent.json` (a `syncOnly` entry fails config load). EM input: none.
 
 **An `approved-for-human` issue on a Foreman-built repo.** It is a person's, not the Foreman's. Its Paperclip card is held by the one configured `paperclip.humanUserId` (one person today), and the Foreman does not implement it. So one repo can carry both Foreman-built (`approved`) and human-built (`approved-for-human`) issues; the builder lane is per issue, not per repo. EM input: none.
 

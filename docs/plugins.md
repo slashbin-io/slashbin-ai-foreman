@@ -56,7 +56,7 @@ the behaviour is identical to before.
 ## Per-lane poll intervals
 
 `laneIntervalsMs` maps a lane name (`reconcile`, `review`, `verify`, `release`, `build`,
-`branch-sync`, `dependabot`, `unstick`, `skill-deliver`, or the id of the first of a run of trailing custom stages: a custom stage before a built-in joins that built-in's lane, `src/lanes.ts`) to its own sleep between passes. A lane not
+`branch-sync`, `dependabot`, `unstick`, or the id of the first of a run of trailing custom stages: a custom stage before a built-in joins that built-in's lane, `src/lanes.ts`) to its own sleep between passes. A lane not
 listed uses `pollIntervalMs`.
 
 ## Deploy step for a config
@@ -70,6 +70,6 @@ cp .ai-agent.json .ai-agent.json.bak-$(date +%Y%m%d-%H%M)
 then add:
 
 ```json
-"laneIntervalsMs": { "branch-sync": 300000, "dependabot": 300000, "unstick": 300000, "skill-deliver": 300000 },
+"laneIntervalsMs": { "branch-sync": 300000, "dependabot": 300000, "unstick": 300000 },
 "plugins": ["<path to the change-signal module>"]
 ```
