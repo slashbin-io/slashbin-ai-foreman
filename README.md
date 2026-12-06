@@ -63,7 +63,7 @@ release needs both. The [starter setup](#start-with-one-repo) begins with PRs.
 | Repo onboarding | Automatically create missing trigger, lifecycle, and blocked labels before a repo's first work, leaving existing labels unchanged. Pick up newly configured repos without a restart. | [Automatic label setup](docs/onboarding.md) |
 | Your own labels and GitHub names | Configure trigger, lifecycle, blocked, and priority labels, plus PR titles, tag names, and signatures. | [Labels](docs/config-guide.md#lifecycle-labels), [GitHub conventions](docs/configuration.md#github-conventions-github) |
 | Retry back-offs | Tune retry waits and attempt limits for declined work, failed verification, unavailable agents, and upstream limits. | [Retry policies](docs/running.md#back-offs) |
-| GitHub API budget | Share issue snapshots across discovery phases and log the estimated discovery request rate so you can size repo polling intervals. | [API budget](docs/running.md#github-api-budget) |
+| GitHub API budget | Discover through one bulk fleet query, stretch idle polling when quota runs low, and log hourly usage by endpoint and caller so you can size repo polling intervals. | [API budget](docs/running.md#github-api-budget) |
 | Full configuration reference | Look up every setting, its default, and its environment override in a reference generated from source. | [Configuration](docs/configuration.md) |
 | Guided setup | Ask Claude Code to gather your repo configuration, or run setup by hand to install, build, create missing labels, and check readiness. | [Setup](docs/setup.md) |
 | Doctor | Run a read-only readiness check that names what is ready and what to fix, including tools, credentials, checkouts, branches, skills, and labels. | [Readiness check](docs/setup.md#3-run-setup) |
@@ -275,9 +275,9 @@ role needs and what happens with it off. A stage whose role no plugin fills does
 no work source or code host, startup refuses. An operator's own values (logins, repo
 names, MCP tool lists) live only in its git-ignored `.ai-agent.json`; each key resolves as
 neutral default, then `.ai-agent.json`, then env
-([a deployment's own values](docs/config-guide.md#a-deployments-own-values)). Foreman keeps no local state file:
-what it must remember across restarts is stored as records in the work source (on GitHub, a
-marker comment per issue and PR), so a restart resumes where it left off
+([a deployment's own values](docs/config-guide.md#a-deployments-own-values)). What Foreman must remember across
+restarts is stored as records in the work source (on GitHub, a marker comment per issue and
+PR); its only local files are rebuildable caches, so a restart resumes where it left off
 ([where state lives](docs/architecture.md#where-state-lives)).
 
 ## Why we built it

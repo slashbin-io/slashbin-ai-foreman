@@ -30,7 +30,7 @@ or `failed` ends the span (status ERROR on `failed`); a `handoff` is a span even
 
 | Attribute | Meaning |
 |---|---|
-| `foreman.phase` | `implement`, `revise`, `review`, `verify`, `qa` |
+| `foreman.phase` | `implement`, `revise`, `review`, `verify`, `qa`, `qaReport`, `prodVerify`, `em` |
 | `foreman.status` | `finished`, `failed`, `handoff` |
 | `foreman.repo` | `owner/name` |
 | `foreman.pr` | Pull request number, when there is one |
@@ -42,7 +42,7 @@ or `failed` ends the span (status ERROR on `failed`); a `handoff` is a span even
 
 Lifecycle events outside a session (`claim`, `transition`, `blocked`, `unblocked`, `escalated`, `merged`,
 `promoted`, `release`) are each a separate zero-length trace named `foreman.item.<kind>`, with
-`foreman.repo` and `foreman.item` (issue number). No trace stays open across sessions.
+`foreman.repo` and `foreman.item` (issue number); a `release` is one trace per issue in the release PR, and also carries `foreman.release.state`. No trace stays open across sessions.
 
 ## What is never exported
 

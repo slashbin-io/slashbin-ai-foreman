@@ -117,11 +117,11 @@ marker comment per issue and per PR, and one on a closed Foreman-owned anchor is
 never read as absent, so the caller leaves the item alone (fail closed). There is no
 `.agent-state.json`; `src/legacy-records.ts` moves a leftover one in once and deletes it.
 
-- Issue record: `failed`, `skipped` (back-off for declined issues, cleared on success or after
-  `backoff.skip`), `held`, `verifyHeld` (re-verified per `backoff.verifyRetry`), `unstick`,
-  `prodVerified`, `promotionStallNoted`, `divergenceTold`.
-- PR record: release stage, tracked, no-commit streak, rejected head.
-- Repo record: `unstick` questions naming no issue, `divergenceRuled`, `cardBlocks`, `dependencyBatches` (the outcome of each dependency batch by PRs + head SHAs).
+- Issue record: `failed`, `skipped` (cleared on success or after `backoff.skip`), `held`,
+  `verifyHeld` (re-verified per `backoff.verifyRetry`), `releaseReadHeld`, `unstick`, `stalls`,
+  `prodVerified`, `noopClosed`, `promotionStallNoted`, `divergenceTold`.
+- PR record: release, tracked, `predeployStop`, no-commit streak, rejected head, `attempts`.
+- Repo record: `unstick` (no issue), `divergenceRuled`, `cardBlocks`, `dependencyBatches`, `checkDefects`, `epicStalls`, `handoffStalls`, `stageStalls`, `receipts`, `landedHead`.
 - Derived, never stored: `implemented` (labels and `selectWork`).
 
 Local files are caches or logs only: `.github-state.json` (rebuildable snapshot), the metrics

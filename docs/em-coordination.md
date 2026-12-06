@@ -170,7 +170,7 @@ blocker fixed, then nothing — the next poll picks it up.
 The `unstick` stage asks the EM plugin (`src/plugins/em.ts`, which runs `bin/em.mjs unstick`) about each stuck item, by kind (`UNSTICK_KINDS`,
 `src/unstick.ts`): `skip`, `divergence`, `verify-held`, `verify-exhausted`, `verify-no-pr`,
 `revision-exhausted`, `revision-stalemate`, `needs-ruling`, `dead-zone`, `deploy-failed`,
-`release-gate`, `rework-decision`, `unrelated-error`, `epic-ready-to-close`, `dependency-batch-loop`, `unlinked-fix`, `epic-decompose`, `corrective-chain`, `check-defect`, `landed-changes-requested`. Verify holds become candidates only after their attempts are spent,
+`release-gate`, `rework-decision`, `unrelated-error`, `epic-ready-to-close`, `dependency-batch-loop`, `unlinked-fix`, `epic-decompose`, `corrective-chain`, `check-defect`, `stalled`, `landed-changes-requested`. Verify holds become candidates only after their attempts are spent,
 except `rework-decision`: the first visual QA FAIL, or the first charged verification failure that returned a
 verdict, is called in the same cycle, with the PR, the files it touched, the verdict and the evidence links in
 the reason. It is one call per failure (a retry that fails the same way keeps the first evidence); a charged
@@ -241,6 +241,8 @@ every kind in `nextStep`: a `failed` entry whose 3 attempts are spent is called 
 (`SPENT_QUESTION_REARM_MS`) one call each time, the wait doubling (1 h, 2 h, 4 h, up to 24 h; `SPENT_QUESTION_REARM`), never a fresh burst of 3; the first burst running out gives one give-up notice. Delivered entries (`invoked`, `escalated`,
 `declined`) are never re-armed this way.
 
+**One pass is bounded.** An unstick pass starts no new EM session after 30 minutes (`UNSTICK_PASS_BUDGET_MS`, `src/phases/unstick.ts`); the questions not asked wait for the next pass, which asks the least recently asked first, fresh ones before retries.
+
 **Kind contract.** At startup the Foreman runs `bin/em.mjs kinds --json` and compares it with
 `UNSTICK_KINDS`; a kind the EM does not publish is logged as an error. If the EM rejects a kind
 (`unknown kind '<kind>'; nothing written`, exit 3), the entry is recorded `failed`, not `declined`,
@@ -251,7 +253,7 @@ After 3 failed calls (`UNSTICK_MAX_ATTEMPTS`) the Foreman posts a give-up commen
 logged). **That comment means the EM failed its stage** — a give-up is never the first the owner hears
 of a stuck card.
 
-**An `invoked` answer on an issue is a handoff, not a resolution** (a repo-level alert, issue 0, has no issue to watch: once the EM took it, it is delivered and never recalled; for the two notice kinds, `unrelated-error` and `epic-ready-to-close`, that delivery also leaves a receipt on the repo record (`receipts`, key to time) and deletes the entry, and `raiseAll` skips a receipted key. Each kind's lifecycle, `notice`, `handoff` or `blocker`, is declared in `UNSTICK_LIFECYCLES` in `src/unstick.ts`). If the question still stands, the Foreman
+**An `invoked` answer on an issue is a handoff, not a resolution** (a repo-level alert, issue 0, has no issue to watch: once the EM took it, it is delivered and never recalled; for the three notice kinds, `unrelated-error`, `epic-ready-to-close` and `landed-changes-requested`, that delivery also leaves a receipt on the repo record (`receipts`, key to time) and deletes the entry, and `raiseAll` skips a receipted key. Each kind's lifecycle, `notice`, `handoff` or `blocker`, is declared in `UNSTICK_LIFECYCLES` in `src/unstick.ts`). If the question still stands, the Foreman
 calls `unstick` again after `backoff.handoff` (10 min, 30 min, 90 min), then posts a second kind of
 give-up — "the EM took this hold but nothing moved" — @ the same owner, about 7 h after the first
 call. So on a re-call, check whether the seat you handed to is still alive before handing again: a
@@ -260,7 +262,7 @@ seat that ran out of tokens leaves a blocked card and nothing else (SLA-3693, 20
 **A refusal is not a failure.** When `em.mjs unstick`'s output ends in the runner's limit message
 (out of tokens, rate-limited; the patterns are the Foreman's `runner` config), the outcome is
 `refused`: no attempt is spent, the pass stops calling, and the call is made again once the stated
-reset (or the upstream back-off window) has passed.
+reset (or the upstream back-off window) has passed. A run that fails on GitHub's API rate limit for the EM's account (not exit 0, 2 or 3) is `refused` the same way, the pause lasting to the account's reset or 15 minutes when it cannot be read (`src/plugins/em.ts`).
 
 ## 4. Release: how work reaches production
 

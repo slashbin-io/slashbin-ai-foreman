@@ -24,9 +24,9 @@ from self-approving its own work.
 | Env Var | Description |
 |---|---|
 | `FOREMAN_GITHUB_TOKEN` | The Foreman's own account: opens PRs, moves labels. Required: unset or rejected (401), the daemon refuses to start (no fallback to gh's login) |
-| `TECHLEAD_GITHUB_KEY` | The reviewer's account: reviews and merges PRs, and merges sync PRs. Required when review is on |
+| `TECHLEAD_GITHUB_KEY` | The reviewer's account: reviews and merges PRs, and merges sync PRs. Required when `techLeadPath` is set and review is on (`reviewEnabled`); without it a review, approval or landed review refuses (`src/plugins/tech-lead.ts`) |
 | `SRE_GITHUB_KEY` | The verifier's account. Required when `srePath` is set |
-| `EM_GITHUB_TOKEN` | The Engineering Manager's account, for the `unstick` session only. Required when `emRepoPath` is set (checked at startup) |
+| `EM_GITHUB_TOKEN` | The Engineering Manager's account, for the `unstick` session only. Required when the `unstick` stage is ready (checked at startup with `FOREMAN_GITHUB_TOKEN`: unset or rejected, the daemon refuses to start; `src/credentials.ts`) |
 
 Where to put them: [setup.md](setup.md#1-before-setup). Never paste a token into a
 chat or into the config file.
@@ -37,20 +37,20 @@ Sessions run with `--dangerously-skip-permissions`. Each receives one GitHub tok
 `GH_TOKEN` — the Foreman token for implement, revise and custom stages, the Tech Lead
 its own `TECHLEAD_GITHUB_KEY` — plus `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
 `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`, `TERM`, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK` when
-set, `FOREMAN_TRIGGER_LABEL`, `FOREMAN_LIFECYCLE_LABELS`, `FOREMAN_BLOCKED_LABEL`,
-`FOREMAN_PRIORITY_LABELS`, an implement session's branch variables
+set (a fenced session gets none of `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TMPDIR`: each names a host path the fence hides), `FOREMAN_TRIGGER_LABEL`, `FOREMAN_LIFECYCLE_LABELS`, `FOREMAN_BLOCKED_LABEL`,
+`FOREMAN_SHIPPED_DARK_LABEL`, `FOREMAN_PRIORITY_LABELS`, an implement session's branch variables
 (`FOREMAN_BRANCHES` and related), a custom stage's `FOREMAN_STAGE_*`, and the names in the top-level `sessionEnv` list. `sessionEnv` may
-not name a GitHub token. Values of `FOREMAN_GITHUB_TOKEN`, `EM_GITHUB_TOKEN`,
-`TECHLEAD_GITHUB_KEY`, `SRE_GITHUB_KEY` and `sessionEnv` names (8+ characters) are replaced by
+not name `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, or the Foreman's, EM's, Tech Lead's or SRE's own token, nor, with `confineSessions` on, `HOME`, `CLAUDE_CONFIG_DIR` or `SSH_AUTH_SOCK` (`src/config.ts`). Values of `FOREMAN_GITHUB_TOKEN`, `EM_GITHUB_TOKEN`,
+`TECHLEAD_GITHUB_KEY`, `SRE_GITHUB_KEY`, the company-record shipper signing keys and `sessionEnv` names (8+ characters) are replaced by
 `[REDACTED:<NAME>]` in the Foreman's own transcripts under `logs/`, its log lines and
 the errors it returns. The Claude CLI's own session log under `~/.claude/projects/` is
 not touched — that is where the 2026-10-01 leak landed, and the allowlist is what keeps
-a token out of it. This narrows what a session holds in its environment; it does not
+a token out of it. This narrows what a session holds in its environment. Unfenced, it does not
 stop a session reading what `HOME` grants (`~/.ssh`, the Doppler CLI login,
-`~/.claude`).
+`~/.claude`); `confineSessions` (on by default) starts builder sessions in a bubblewrap fence with a scratch home instead ([configuration.md](configuration.md#confinesessions)).
 
 The Tech Lead hand-off gets the same essentials and `sessionEnv` names,
-`TECHLEAD_GITHUB_KEY`, its own `TECH_LEAD_*` settings and the four label vars — never
+`TECHLEAD_GITHUB_KEY`, its own `TECH_LEAD_*` settings, the company-record shipper names for its detached drain, the handoff-contract reader path (from `emRepoPath`) and the label vars — never
 `FOREMAN_GITHUB_TOKEN` or `GH_TOKEN`.
 
 Code: `src/session/env.ts`, `src/redact.ts`.
