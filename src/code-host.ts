@@ -7,6 +7,7 @@ import type { LifecycleLabels, RepoConfig } from "./config.js";
 import type { GithubConventions } from "./config-schema/github.js";
 import type { Relation } from "./adapters.js";
 import type { Logger } from "./logger.js";
+import type { OwnershipConfig } from "./foreman-branch.js";
 
 /** The Tech Lead's composed review bar for one repo, with its content hash and the commit it was read at. */
 export interface ReviewBar { text: string; hash: string; commit: string }
@@ -476,7 +477,8 @@ export interface CodeHost {
   /** The first-line subjects of the commits in `base..head`, oldest first. Throws on a failed read. */
   commitSubjects(repo: string, base: string, head: string, cwd: string): Promise<string[]>;
   productionDriftFiles(drift: BranchDrift): number;
-  sweepOpenPrStates(repo: string, baseBranch: string, productionBranch: string, cwd: string, logger?: Logger): Promise<number[]>;
+  /** Updates only non-draft BEHIND Foreman-owned feature heads (`ownership`); never a person's branch. */
+  sweepOpenPrStates(repo: string, baseBranch: string, productionBranch: string, cwd: string, logger: Logger | undefined, ownership: OwnershipConfig): Promise<number[]>;
   tryMergeSyncPR(repo: string, prNumber: number, cwd: string, logger?: Logger, productionBranch?: string): Promise<boolean>;
 
   // Open issues and PRs, labels, errors.

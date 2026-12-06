@@ -53,7 +53,7 @@ const reset = (state = "CLEAN") => {
   configureSweepGate(async () => baseMoved);
   setup();
 };
-const sweep = (repo = "a/x") => sweepOpenPrStates(repo, "develop", "main", tmpdir(), logger);
+const sweep = (repo = "a/x") => sweepOpenPrStates(repo, "develop", "main", tmpdir(), logger, { featureBranch: "features", branchPrefix: "f" });
 
 test("a quiet repo's sweep is read once, then replayed", async () => {
   reset();

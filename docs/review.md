@@ -8,6 +8,7 @@
 - [The CI gate](#the-ci-gate)
 - [Empty diffs and review attempts](#empty-diffs-and-review-attempts)
 - [Review-only repos (intake)](#review-only-repos-intake)
+- [The open-PR sweep](#the-open-pr-sweep)
 - [The review bar](#the-review-bar)
 - [QA before the merge](#qa-before-the-merge)
 - [Outcome-label reconciliation](#outcome-label-reconciliation)
@@ -83,8 +84,19 @@ open PR head needs the Tech Lead's `techlead/review` commit status. On such a re
 intake instead of the review above (`src/review-intake.ts`): for each open head with no status, a `pending`
 one older than `reviewMaxDurationMs`, or a `failure` that is not a REQUEST_CHANGES verdict, it offers the head to
 the Tech Lead (`review-pr --sha <head> --no-merge`), one head per pass and at most 3 offers per head. The Tech
-Lead writes every status; the Foreman writes none. It warns once per repo when no ruleset requires the
+Lead writes every status; the Foreman writes none, and moves no branch: the open-PR sweep that updates a
+BEHIND head (below) does not run on such a repo. It warns once per repo when no ruleset requires the
 status as a merge gate. A registry that cannot answer skips the repo.
+
+## The open-PR sweep
+
+Before each review pass the Foreman reads every open PR's merge state against the base
+(`sweepOpenPrStates`, `src/github/branch.ts`). A non-draft, Foreman-owned feature PR that is `BEHIND` is
+branch-updated, because strict branch protection never clears that by waiting; any other refused state
+repeated for 5 cycles is a warning. Foreman-owned means `isForemanOwnedHead` (`src/foreman-branch.ts`): the
+head starts with `branchPrefix` or is exactly the legacy `featureBranch`. A person's PR is never updated and
+never counted toward the warning; the dedicated sync head and the production head are the promote stage's.
+A `syncOnly` repo is not swept.
 
 ## The review bar
 

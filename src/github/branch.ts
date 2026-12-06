@@ -3,7 +3,7 @@
 import type { Logger } from "../logger.js";
 import { dropSweepSnapshot, sweepPrsFromSnapshot } from "./sweep-snapshot.js";
 import { findOpenPrs, formatGhError, knownNoOpenPrs, openPrsVersion, reads } from "./cache.js";
-import { syncBranchName } from "../foreman-branch.js";
+import { isForemanOwnedHead, syncBranchName, type OwnershipConfig } from "../foreman-branch.js";
 import { ghAsync, ghAsTechLeadAsync, ghHttpStatus, isBackoffRefusal } from "./gh.js";
 import { DEFAULT_GITHUB_CONVENTIONS, fillTitle, signed, type GithubConventions } from "./conventions.js";
 import { OpenPromotionPR } from "./promotion.js";
@@ -398,8 +398,12 @@ export function configureSweepGate(due: ((repo: string, branches: readonly strin
  * protection waiting never clears it; the updated head's checks run and the next review/merge follows.
  * Any other structural state (DIRTY, BLOCKED, ...) leaves the branch alone and counts toward the stall
  * warning. Sync PRs are out of scope: `tryMergeSyncPR` owns them. Returns the PRs it updated.
+ *
+ * Only Foreman-owned heads (`isForemanOwnedHead`: the configured prefix, or the exact legacy featureBranch) are
+ * swept. A person's PR is never branch-updated (that is a write to their branch) and gets no refusal bookkeeping:
+ * the stall warning is a call to act on the Foreman's own PR, and nothing the Foreman does can move a person's.
  */
-export async function sweepOpenPrStates(repo: string, baseBranch: string, productionBranch: string, cwd: string, logger?: Logger): Promise<number[]> {
+export async function sweepOpenPrStates(repo: string, baseBranch: string, productionBranch: string, cwd: string, logger: Logger | undefined, ownership: OwnershipConfig): Promise<number[]> {
   // The fleet state already reads every repo's open PRs in bulk: a repo it says has none has nothing to sweep, and
   // asking GitHub for an empty list was 2,087 GraphQL calls an hour (2026-11-28). A repo with PRs still reads live.
   if (await knownNoOpenPrs(repo).catch(() => false)) {
@@ -410,8 +414,8 @@ export async function sweepOpenPrStates(repo: string, baseBranch: string, produc
   // function of the PR set (head commit, last update), the base branch's head, and checks; it is replayed while the
   // fleet state's PR versions are unchanged and the base did not move (the same gate the drift read uses), for at
   // most SWEEP_REUSE_MS, and never once a write was made to the repo (`invalidateSnapshotIfMutating`). A replay
-  // still counts each PR's refusal cycle, so the stall warning keeps its cadence. A result holding a BEHIND PR is
-  // never replayed: its update must be retried live.
+  // still counts each PR's refusal cycle, so the stall warning keeps its cadence. A result holding a BEHIND PR the
+  // sweep would update is never replayed: its update must be retried live.
   const cacheKey = `${repo}\u0000${baseBranch}`;
   const version = await openPrsVersion(repo).catch(() => null);
   const last = reads.sweeps.get(cacheKey);
@@ -433,9 +437,11 @@ export async function sweepOpenPrStates(repo: string, baseBranch: string, produc
   const updated: number[] = [];
   const seen = new Set<string>();
   const open = prs ?? [];
-  for (const pr of open) {
+  // The PRs this sweep may act on: Foreman-owned feature heads. A sync or production head is `tryMergeSyncPR`'s.
+  const swept = open.filter((pr) => isForemanOwnedHead(ownership, pr.headRefName) && !syncHeads.has(pr.headRefName));
+  for (const pr of swept) {
     seen.add(`${repo}#${pr.number}`);
-    if (pr.isDraft || syncHeads.has(pr.headRefName)) continue;
+    if (pr.isDraft) continue;
     const state = pr.mergeStateStatus;
     if (state === "BEHIND") {
       try {
@@ -452,10 +458,10 @@ export async function sweepOpenPrStates(repo: string, baseBranch: string, produc
       noteMergeRefusal(repo, pr.number, state, `merge state ${state}`, logger);
     }
   }
-  // A PR no longer open (merged or closed) forgets its history.
+  // A PR no longer open (merged or closed), or no longer swept, forgets its history.
   for (const key of [...refusals.keys()]) if (key.startsWith(`${repo}#`) && !seen.has(key)) refusals.delete(key);
   // The update-branch writes above cleared this repo's sweeps; a result is stored only when it wrote nothing and nothing is BEHIND.
-  if (!replayed && version !== null && updated.length === 0 && !open.some((p) => p.mergeStateStatus === "BEHIND")) {
+  if (!replayed && version !== null && updated.length === 0 && !swept.some((p) => !p.isDraft && p.mergeStateStatus === "BEHIND")) {
     reads.sweeps.set(cacheKey, { key: version, at: Date.now(), prs: open });
   }
   return updated;
