@@ -11,6 +11,14 @@
 // release-level stall is held on its first issue's record), has an owner: no stage stall opens beside it, so one
 // wait is never raised twice.
 //
+// A live release-level stall (`release-sign-off`, `release-blocked-label`) owns the whole release, not only the cards it
+// names: those are the ones holding it, and every other card in the release (`releasing`, `awaitingSignoff`) waits on
+// the same thing. The repo has one Foreman-owned release PR, so such a card opens no stage stall of its own while that
+// stall stands. Before, each signed card held its own stall, and the sign-off status flipping on every new release head
+// (pending -> `releasing`, failing -> `awaitingSignoff`) resolved it and opened the next episode: a new reason each
+// time, so the EM seat ran a fresh session every ~2 hours per card to say the release was still held (2026-12-07:
+// a docs repo's #1127 reached episode 7, #1134 episode 6, behind release PR #1130).
+//
 // An approved card is queued, not stalled, while another card of the same repo holds the build: it is being built,
 // its PR is open under review, or it waits on its revision (`BUILD_STAGES`). The Foreman builds a repo one feature
 // PR at a time, so the queue behind it is the stage's meaning ("queued behind an open feature PR"), not a fault.
@@ -78,6 +86,12 @@ export const BUILD_STAGES: ReadonlySet<StageOrDone> = new Set<StageOrDone>(["imp
 
 export const STAGE_STALL_CAUSES: ReadonlySet<StallCause> = new Set(Object.values(STAGE_STALL_RULES).map((r) => r!.cause));
 
+/** The release-level stall causes (phases/release.ts `trackHold`): while one stands, the release has an owner. */
+export const RELEASE_STALL_CAUSES: ReadonlySet<StallCause> = new Set<StallCause>(["release-sign-off", "release-blocked-label"]);
+
+/** The stages of a card inside the Foreman-owned release PR, which a standing release-level stall covers. */
+export const RELEASE_STAGES: ReadonlySet<StageOrDone> = new Set<StageOrDone>(["releasing", "awaitingSignoff"]);
+
 export interface StageStallPlan {
   /** Cards at a ruled stage with no unresolved stall of that stage's cause: report one. */
   report: Array<{ issue: number; rule: StageStallRule }>;
@@ -117,11 +131,13 @@ export function planStageStalls(
     const m = /^(.+)#(\d+)$/.exec(a);
     if (m && m[1].toLowerCase() === repo.toLowerCase()) named.add(Number(m[2]));
   }
+  const releaseOwned = [...open.values()].some((stalls) => other(stalls).some((st) => RELEASE_STALL_CAUSES.has(st.cause)));
   const building = buildOccupied || [...stages.values()].some((s) => BUILD_STAGES.has(s));
   for (const [issue, cardStalls] of open) {
     const stage = stages.get(issue);
     const queued = stage === "approved" && (building || held.has(issue));
-    const rule = stage && !queued ? STAGE_STALL_RULES[stage] : undefined;
+    const covered = releaseOwned && stage !== undefined && RELEASE_STAGES.has(stage);
+    const rule = stage && !queued && !covered ? STAGE_STALL_RULES[stage] : undefined;
     for (const cause of STAGE_STALL_CAUSES) {
       if (rule?.cause === cause && (live(cardStalls, cause) || (other(cardStalls).length === 0 && !named.has(issue)))) {
         index.add(issue);

@@ -344,8 +344,30 @@ test("a card another stall already owns opens no stage stall, on its own record 
   const release = { "release-sign-off": { state: "escalated", cause: "release-sign-off", affected: ["o/host#1", "o/host#2"] } };
   const plan = planStageStalls(new Map([[1, "awaitingSignoff"], [2, "awaitingSignoff"], [3, "releasing"], [4, "pendingVerification"]]),
     new Map([[1, release], [2, undefined], [3, undefined], [4, undefined]]), new Map(), [], "o/host");
-  assert.deepEqual(plan.report.map((r) => [r.issue, r.rule.cause, r.rule.resolver]), [[3, "stage-releasing", "EM"], [4, "stage-pending-verification", "EM"]]);
-  assert.deepEqual(plan.index, [3, 4]);
+  // #3 is in the same release the release stall owns: no stall of its own. #4 is outside the release.
+  assert.deepEqual(plan.report.map((r) => [r.issue, r.rule.cause, r.rule.resolver]), [[4, "stage-pending-verification", "EM"]]);
+  assert.deepEqual(plan.index, [4]);
+});
+
+test("a signed card in a release a release-level stall holds opens no stage stall, and its live one resolves (no new episode per sign-off flip)", () => {
+  // 2026-12-07: a docs repo's #1127 was signed and sat in release PR #1130, which #1118's `release-sign-off` stall held.
+  // The sign-off status flipped between pending and failing on each new head, so the card moved releasing <-> awaitingSignoff,
+  // each move resolved one stage stall and opened the next episode, and the EM seat ran a new session every ~2 hours.
+  const release = { "release-sign-off": { state: "escalated", cause: "release-sign-off", affected: ["o/host#1118"] } };
+  const flipped = { "stage-awaiting-signoff": { state: "escalated", cause: "stage-awaiting-signoff", affected: ["o/host#1127"], episode: 7 } };
+  for (const stage of ["awaitingSignoff", "releasing"]) {
+    const plan = planStageStalls(new Map([[1118, "pendingVerification"], [1127, stage], [1134, stage]]),
+      new Map([[1118, release], [1127, flipped], [1134, undefined]]), new Map(), [], "o/host");
+    assert.deepEqual(plan.report.filter((r) => r.issue !== 1118), [], `${stage}: a covered card reports nothing`);
+    assert.deepEqual(plan.resolve, [{ issue: 1127, cause: "stage-awaiting-signoff" }], `${stage}: the standing stage stall resolves`);
+  }
+  // Without the release stall the same card is the EM's wait again.
+  const alone = planStageStalls(new Map([[1127, "awaitingSignoff"]]), new Map([[1127, undefined]]), new Map(), [], "o/host");
+  assert.deepEqual(alone.report.map((r) => r.rule.cause), ["stage-awaiting-signoff"]);
+  // A resolved release stall covers nothing.
+  const over = { "release-sign-off": { ...release["release-sign-off"], state: "resolved" } };
+  const after = planStageStalls(new Map([[1118, "done"], [1127, "releasing"]]), new Map([[1118, over], [1127, undefined]]), new Map(), [], "o/host");
+  assert.deepEqual(after.report.map((r) => [r.issue, r.rule.cause]), [[1127, "stage-releasing"]]);
 });
 
 /** Ages issue 7's `cause` stall past the escalation bound, as if it opened 200 minutes ago. */
