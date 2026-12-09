@@ -335,6 +335,19 @@ test("Claude: a refused probe re-blocks for at most the cap; a successful probe 
   assert.equal(r.notes.at(-1), "Foreman Claude back-off cleared — resuming");
 });
 
+test("Claude: a base window longer than the cap, with a stated reset, still goes half-open at the cap", () => {
+  const r = runCase(`
+    B.reportRunResult("Claude", true, "spend limit", Date.now() + 6 * 3600_000);
+    const t0 = Date.now();
+    await sleep(300);
+    const early = B.tryAcquire("Claude");
+    await until(() => B.tryAcquire("Claude"), 8000);
+    console.log(JSON.stringify({ early, waited: Date.now() - t0 }));
+  `, { baseMs: 3600, capMs: 3600, statedResetCapMs: 600 });   // 60 min base, 30 min cap, scaled 1:1000
+  assert.equal(r.early, false);
+  assert.ok(r.waited >= 550 && r.waited < 2500, `half-open after ${r.waited} ms, expected about the 600 ms cap`);
+});
+
 // --- Claude classification --------------------------------------------------
 
 const VERBATIM = JSON.stringify({
