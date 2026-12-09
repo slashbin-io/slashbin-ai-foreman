@@ -525,7 +525,7 @@ which only means it retries sooner.
 | `repoFailure` | 5 min, 10 min, 20 min, 40 min, 1 h | `maxFailures` 2 |
 | `releaseRetry` | 5 min, 10 min, 20 min, 40 min, 1.3 h, 2 h | none |
 | `prodVerifyRetry` | 10 min, 20 min, 40 min, 1.3 h, 2.7 h, 5.3 h, 6 h | none |
-| `upstream` | 2 min, 4 min, 8 min, 16 min, 32 min, 1 h | none |
+| `upstream` | 2 min, 4 min, 8 min, 16 min, 32 min, 1 h | `statedResetCapMs` 1800000 |
 | `search` | 1 min, 2 min, 4 min, 5 min | none |
 | `handoff` | 10 min, 30 min, 1.5 h, 4.5 h, 13.5 h, 24 h | `maxRecalls` 3 |
 | `gh` | 1 s, 3 s | `maxAttempts` 3 |
@@ -648,13 +648,14 @@ Default: `0` · Env: `AI_AGENT_BACKOFF_HOLD_MAX_AGE_MS`
 
 ### `backoff.upstream`
 
-GitHub's rate limit or the runner's limit (see `runner`) refused work. The whole daemon pauses that upstream; a reset time it reports wins over the window. Default 2 min rising to 1 h. The old top-level `upstreamBackoffBaseMs` / `upstreamBackoffCapMs` still set `baseMs` / `capMs`.
+GitHub's rate limit or the runner's limit (see `runner`) refused work. The whole daemon pauses that upstream; a reset time it reports wins over the window. Default 2 min rising to 1 h. The old top-level `upstreamBackoffBaseMs` / `upstreamBackoffCapMs` still set `baseMs` / `capMs`. `statedResetCapMs` is the longest a RUNNER (not GitHub) back-off waits on a reset time the runner stated before it goes half-open and lets one launch probe; a probe refused again re-blocks for at most this long. Default 30 min. 2026-12-09: a stated 9 pm reset outlived a lifted spend limit and idled every build lane for hours.
 
 | Field | Default | Env |
 |---|---|---|
 | `baseMs` | `120000` (2 min) | `AI_AGENT_BACKOFF_UPSTREAM_BASE_MS` |
 | `capMs` | `3600000` (1 h) | `AI_AGENT_BACKOFF_UPSTREAM_CAP_MS` |
 | `factor` | `2` | `AI_AGENT_BACKOFF_UPSTREAM_FACTOR` |
+| `statedResetCapMs` | `1800000` (30 min) | `AI_AGENT_BACKOFF_UPSTREAM_STATED_RESET_CAP_MS` |
 
 ### `backoff.policyBlock`
 
