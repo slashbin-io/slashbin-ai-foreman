@@ -199,7 +199,9 @@ function enter(u: Upstream, reason: string, resetAtMs?: number): void {
   s.probeOut = false;
   s.blockedAt = now;
   s.resetAtMs = resetAtMs !== undefined && resetAtMs > now ? resetAtMs : undefined;
-  const windowMs = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
+  let windowMs = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
+  // A runner's stated reset is a claim: even the first wait is capped (2026-12-09).
+  if (u !== "github" && s.resetAtMs !== undefined) windowMs = Math.min(windowMs, statedResetCap());
   schedule(u, windowMs);
   notify(`Foreman backing off ${nameOf(u)} for ${formatDuration(windowMs)} — ${reason}`, "warn");
   // Not awaited: the state machine is synchronous and must not wait on an
