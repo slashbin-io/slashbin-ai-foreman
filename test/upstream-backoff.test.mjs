@@ -47,7 +47,7 @@ chmodSync(join(binDir, "gh"), 0o755);
 test.after(() => rmSync(tmp, { recursive: true, force: true }));
 
 /** Run `body` in a fresh child with the module configured; returns its last JSON line. */
-function runCase(body, { baseMs = 200, capMs = 1600 } = {}) {
+function runCase(body, { baseMs = 200, capMs = 1600, statedResetCapMs = 600_000 } = {}) {
   const dir = mkdtempSync(join(tmp, "case-"));
   const F = { log: join(dir, "gh.log"), rate: join(dir, "rate.json"), err: join(dir, "err.txt") };
   writeFileSync(F.log, "");
@@ -74,7 +74,7 @@ function runCase(body, { baseMs = 200, capMs = 1600 } = {}) {
     const call = async () => { try { await G.ghAsync(["issue", "list", "--repo", "example/test"], ${JSON.stringify(dir)}); return "ok"; }
       catch (e) { return e instanceof B.UpstreamBackoffError ? "backoff" : "error"; } };
     const BO = await import(${JSON.stringify(url("backoff.js"))});
-    BO.configureBackoff({ ...BO.DEFAULT_BACKOFF, upstream: { baseMs: ${baseMs}, capMs: ${capMs}, factor: 2 } });
+    BO.configureBackoff({ ...BO.DEFAULT_BACKOFF, upstream: { baseMs: ${baseMs}, capMs: ${capMs}, factor: 2, statedResetCapMs: ${statedResetCapMs} } });
     B.configureUpstreamBackoff({ notify: (t, l) => notes.push({ t, l }) });
   `;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", `${prelude}\n${body}`], {
@@ -300,6 +300,39 @@ test("Claude: a later reset stated while blocked extends to it at window end", (
   assert.equal(r.afterReset, true);
   assert.equal(r.notes.length, 2);
   assert.match(r.notes[1], /^Foreman still limited by Claude — backing off until \d\d:\d\d$/);
+});
+
+test("Claude: a stated reset 6 hours out goes half-open at the cap, not at the reset (2026-12-09)", () => {
+  const r = runCase(`
+    B.reportRunResult("Claude", true, "spend limit", Date.now() + 6 * 3600_000);
+    const t0 = Date.now();
+    await sleep(150);
+    const early = B.tryAcquire("Claude");               // inside the cap, still blocked
+    await until(() => B.tryAcquire("Claude"), 5000);    // the half-open probe, long before 6 hours
+    const waited = Date.now() - t0;
+    console.log(JSON.stringify({ early, waited, notes: notes.map((n) => n.t) }));
+  `, { baseMs: 100, capMs: 100, statedResetCapMs: 600 });
+  assert.equal(r.early, false);
+  assert.ok(r.waited >= 550 && r.waited < 3000, `probed after ${r.waited} ms, expected about the 600 ms cap`);
+  assert.equal(r.notes.length, 2, "one enter note and one reschedule note, nothing per probe");
+});
+
+test("Claude: a refused probe re-blocks for at most the cap; a successful probe clears", () => {
+  const r = runCase(`
+    B.reportRunResult("Claude", true, "spend limit", Date.now() + 6 * 3600_000);
+    await until(() => B.tryAcquire("Claude"), 5000);                    // probe 1
+    const t1 = Date.now();
+    B.reportRunResult("Claude", true, "spend limit", Date.now() + 6 * 3600_000);   // refused again
+    const blocked = B.isUpstreamBlocked("Claude");
+    await until(() => B.tryAcquire("Claude"), 5000);                    // probe 2, at the cap again
+    const reblock = Date.now() - t1;
+    B.reportRunResult("Claude", false);                                 // it works now
+    console.log(JSON.stringify({ blocked, reblock, after: B.tryAcquire("Claude"), notes: notes.map((n) => n.t) }));
+  `, { baseMs: 100, capMs: 100, statedResetCapMs: 600 });
+  assert.equal(r.blocked, true);
+  assert.ok(r.reblock >= 550 && r.reblock < 3000, `re-blocked ${r.reblock} ms, expected at most about the 600 ms cap`);
+  assert.equal(r.after, true, "cleared");
+  assert.equal(r.notes.at(-1), "Foreman Claude back-off cleared — resuming");
 });
 
 // --- Claude classification --------------------------------------------------

@@ -104,8 +104,11 @@ export const backoffConfigSchema = z.object({
   // GitHub's rate limit or the runner's limit (see `runner`) refused work. The
   // whole daemon pauses that upstream; a reset time it reports wins over the window.
   // Default 2 min rising to 1 h. The old top-level `upstreamBackoffBaseMs` /
-  // `upstreamBackoffCapMs` still set `baseMs` / `capMs`.
-  upstream: z.object(win(120_000, 3_600_000, 2)).prefault({}),
+  // `upstreamBackoffCapMs` still set `baseMs` / `capMs`. `statedResetCapMs` is the longest a RUNNER (not GitHub)
+  // back-off waits on a reset time the runner stated before it goes half-open and lets one launch probe; a probe
+  // refused again re-blocks for at most this long. Default 30 min. 2026-12-09: a stated 9 pm reset outlived a
+  // lifted spend limit and idled every build lane for hours.
+  upstream: z.object({ ...win(120_000, 3_600_000, 2), statedResetCapMs: ms.default(1_800_000) }).prefault({}),
   // Claude policy blocks (src/refusal.ts `policy_block`). One holds only the card that hit it
   // (labelled `blocked`, never retried by the Foreman). `threshold` blocks within `windowMs`, across
   // cards, escalate to the shared `upstream` back-off: a burst of blocks is what got a customer's model

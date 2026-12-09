@@ -36,6 +36,13 @@ import { backoffDelay, backoffSettings } from "./backoff.js";
  * to a retry counter, so nothing is lost. Persisting it would put the limit
  * tracker behind GitHub, itself an upstream that can be the one limited.
  *
+ * 2026-12-09: a launch was refused with a spend limit stating a 9 pm reset; the limit was lifted within the hour,
+ * but the back-off waited on the stated reset with no earlier probe and every build and revise lane sat idle
+ * for hours until a manual restart. A stated reset is only the runner's claim, and a refused launch spends no
+ * tokens and is never charged to a retry counter, so a runner back-off waits on a stated reset at most
+ * `backoff.upstream.statedResetCapMs` (30 min) from when it was entered or extended, then goes half-open and
+ * lets one launch probe. The probe still clears or extends as above; an extend honors the same cap.
+ *
  * One Discord message per transition per upstream (enter, extend, clear) —
  * never per repo or per refused call. Work observers (EM#417) get the two real
  * transitions only: pause on enter, resume on clear. An extend is the same
@@ -68,6 +75,8 @@ interface UpstreamState {
   lastWindowMs: number;
   /** A stated reset (a runner's "resets 12:10pm (...)") not yet reached. */
   resetAtMs?: number;
+  /** runners only: when this block was entered or last extended; the stated-reset cap counts from here. */
+  blockedAt: number;
   /** runners only: the single half-open launch has been handed out. */
   probeOut: boolean;
   /** github only: the token and bucket of the call that tripped this episode. */
@@ -105,7 +114,7 @@ function stateOf(u: Upstream): UpstreamState {
 function freshState(): UpstreamState {
   return {
     state: "clear", consecutive: 0, until: 0, lastClearedAt: 0, lastWindowMs: 0,
-    probeOut: false, timer: null, waiters: [],
+    probeOut: false, blockedAt: 0, timer: null, waiters: [],
   };
 }
 
@@ -141,6 +150,9 @@ function notify(text: string, level: Level): void {
 function windowFor(consecutive: number): number {
   return backoffDelay(consecutive, backoffSettings().upstream);
 }
+
+/** The longest a runner back-off waits on a stated reset before one launch probes (`backoff.upstream.statedResetCapMs`). */
+const statedResetCap = (): number => backoffSettings().upstream.statedResetCapMs;
 
 function formatDuration(ms: number): string {
   const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
@@ -185,6 +197,7 @@ function enter(u: Upstream, reason: string, resetAtMs?: number): void {
   s.consecutive = s.lastClearedAt > 0 && now - s.lastClearedAt < s.lastWindowMs ? s.consecutive + 1 : 1;
   s.state = "blocked";
   s.probeOut = false;
+  s.blockedAt = now;
   s.resetAtMs = resetAtMs !== undefined && resetAtMs > now ? resetAtMs : undefined;
   const windowMs = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
   schedule(u, windowMs);
@@ -201,10 +214,13 @@ function extend(u: Upstream, resetAtMs?: number): void {
   s.consecutive++;
   s.state = "blocked";
   s.probeOut = false;
+  s.blockedAt = now;
   const stated = resetAtMs !== undefined && resetAtMs > now ? resetAtMs : undefined;
   s.resetAtMs = u !== "github" ? stated : undefined;
   const base = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
-  const windowMs = Math.max(base, stated !== undefined ? stated - now : 0);
+  let windowMs = Math.max(base, stated !== undefined ? stated - now : 0);
+  // A runner's stated reset is a claim, not a probe: the re-block waits at most the cap on it.
+  if (u !== "github" && stated !== undefined) windowMs = Math.min(windowMs, statedResetCap());
   schedule(u, windowMs);
   notify(
     `Foreman still limited by ${nameOf(u)} — backing off ${formatDuration(windowMs)} (until ${formatClock(now + windowMs)})`,
@@ -249,11 +265,12 @@ function onWindowEnd(u: Upstream): void {
   }
   const s = stateOf(u);
   const now = Date.now();
-  if (s.resetAtMs !== undefined && s.resetAtMs > now) {
-    // The runner said when it resets; probing before then only spends a launch.
-    const windowMs = s.resetAtMs - now;
-    schedule(u, windowMs);
-    notify(`Foreman still limited by ${nameOf(u)} — backing off until ${formatClock(s.resetAtMs)}`, "warn");
+  // The runner said when it resets, but only that: probe at the reset or at the cap on waiting for it, whichever
+  // is first (2026-12-09). A refused probe spends no tokens.
+  const probeAt = s.resetAtMs !== undefined && s.resetAtMs > now ? Math.min(s.resetAtMs, s.blockedAt + statedResetCap()) : 0;
+  if (probeAt > now) {
+    schedule(u, probeAt - now);
+    notify(`Foreman still limited by ${nameOf(u)} — backing off until ${formatClock(probeAt)}`, "warn");
     return;
   }
   s.state = "half-open";
