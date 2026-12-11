@@ -26,6 +26,13 @@ export class PhaseMemory {
   /** `<pr>:<head>:<issue>` already blocked for waiting behind an orphan PR whose review asked for changes (foreman#135). */
   readonly orphanBlocked = new Set<string>();
   readonly queuedBehind = new Map<string, Map<number, string>>();
+  /**
+   * Per repo, what held its one build on the implement stage's last pass (an open feature PR, or a merge awaiting dev
+   * verification), absent when nothing did. Cleared at the start of every pass, so an early return reads as free. The
+   * stage-stall pass reads it: an approved card behind a dev verification is queued, not a Foreman fault (2026-11-29: a
+   * docs card was raised twice as one while another card's verification held its repo).
+   */
+  readonly buildHeldBy = new Map<string, string>();
   /** `phase:owner/repo#pr` already logged as paused by the blocked label, so a standing hold logs once. */
   readonly blockedPauseNoted = new Set<string>();
 
