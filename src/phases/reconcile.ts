@@ -492,7 +492,7 @@ export async function runReconcileStage(
     );
   }
 
-  // Last: commits that reached the base branch without an approved PR (#393). Dark behind FOREMAN_LANDED_REVIEW;
+  // Last: commits that reached the base branch without an approved PR (#393). On unless FOREMAN_LANDED_REVIEW turns it off;
   // never throws, and a null baseHead (the fetch failed) skips it.
   await reviewLandedRange(rt, repoConfig, config, baseHead, reconLogger, events);
 

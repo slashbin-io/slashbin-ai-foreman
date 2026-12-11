@@ -60,6 +60,8 @@ import type { IssueSnapshot, ReleasePrView } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
 import type { WorkItem } from "../adapters.js";
 import { recordRun, type SessionEnd } from "../session-run.js";
+import type { FixForward } from "../code-host.js";
+import { landedReviewEnabled } from "./landed-range.js";
 
 /** The SRE's soak window: it runs once this long after the merge. */
 export const SOAK_DELAY_MS = 30 * 60_000;
@@ -1524,13 +1526,121 @@ const RELEASE_STALLS = {
   "release-blocked-label": { nextAction: "revert", resumptionCondition: "the blocked label is removed from every affected issue" },
 } as const satisfies Partial<Record<StallCause, { nextAction: string; resumptionCondition: string }>>;
 
+/** A fix-forward hold whose fix cards all merged but that the Foreman cannot re-judge itself (EM#4646). */
+const FIX_FORWARD_RE_REVIEW = {
+  nextAction: "re-review",
+  resumptionCondition: "the Tech Lead's landed review of the release range approves (tech-lead review-landed) and the blocked label is lifted",
+} as const;
+
+/**
+ * The `blocked` hold on a release (EM#4646): read whether it is being fixed forward and act on what that is.
+ * - No fix cards linked (`none`): unchanged, the EM is told to revert once the stall clock's bound passes.
+ * - Fix cards still open (`waiting`): nobody is asked; the standing stall resolves and the release waits on the cards.
+ * - Every fix card merged (`fixed`): when the hold is the Foreman's own Tech Lead refusal, the Foreman asks the Tech
+ *   Lead to re-judge the release range (production head..release head) with `review-landed`, once per release head.
+ *   APPROVE or COVERED lifts the Foreman's `blocked`, so the next pass asks for the promotion approval again; a refusal,
+ *   a person's `blocked` or another kind of stop goes to the EM as `re-review`.
+ * A failed blocked-by read keeps whatever action the standing stall already carries (revert when there is none), so
+ * one bad read never flips a fix-forward instruction back to revert.
+ */
+async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, pr: number, stopped: number[], known: ReadonlyMap<number, IssueRecord>, logger: Logger): Promise<void> {
+  const track = (action?: { nextAction: string; resumptionCondition: string }, held: readonly number[] = stopped) =>
+    trackHold(rt, repoConfig, "release-blocked-label", held, pr, known, logger, action);
+  let ff: FixForward;
+  try {
+    ff = await codeHost().fixForwardOf(repoConfig, stopped);
+  } catch (err) {
+    logger.warn(`Release PR #${pr}: could not read the blocked-by links of ${refsOf(stopped)}; the standing action is kept: ${errText(err)}`);
+    return track(standingAction(known, "release-blocked-label"));
+  }
+  if (ff.kind === "none") return track();
+  if (ff.kind === "waiting") {
+    logger.info(`Release PR #${pr}: ${refsOf(stopped)} held while fixed forward; waiting on ${ff.on.join(", ")}`);
+    return track(undefined, []);
+  }
+  const why = await ownRefusal(rt, repoConfig, pr, stopped, logger);
+  if (why) {
+    logger.info(`Release PR #${pr}: fix cards ${ff.via.join(", ")} merged; ${why}, so the EM re-judges it`);
+    return track(FIX_FORWARD_RE_REVIEW);
+  }
+  let to: string;
+  let from: string;
+  try {
+    to = (await codeHost().viewReleasePr(repoConfig, pr)).headSha;
+    from = await codeHost().productionHead(repoConfig);
+  } catch (err) {
+    logger.warn(`Release PR #${pr}: could not read the release range for its re-review; asked again next pass: ${errText(err)}`);
+    return track(FIX_FORWARD_RE_REVIEW);
+  }
+  const key = `${repoConfig.githubRepo}#${pr}@${to}`;
+  if (rt.memory.fixForwardJudged.has(key)) return track(FIX_FORWARD_RE_REVIEW);
+  if (isShutdownRequested()) return track(FIX_FORWARD_RE_REVIEW);
+  logger.info(`Release PR #${pr}: fix cards ${ff.via.join(", ")} merged; asking the Tech Lead to re-judge ${short(from)}..${short(to)}`);
+  const review = await asRun(repoConfig, (signal) =>
+    roleFor("reviewer", config)?.reviewLanded(repoConfig, config, from, to, logger, signal) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));
+  if (review.kind === "retry") {
+    logger.warn(`Release PR #${pr}: the re-review of ${short(from)}..${short(to)} gave no verdict (${review.reason}); asked again next pass`);
+    return track(FIX_FORWARD_RE_REVIEW);
+  }
+  rt.memory.fixForwardJudged.add(key);
+  if (review.verdict === "REQUEST_CHANGES") {
+    logger.warn(`Release PR #${pr}: the Tech Lead's re-review of ${short(from)}..${short(to)} asked for changes after ${ff.via.join(", ")} merged; held for the EM`);
+    return track(FIX_FORWARD_RE_REVIEW);
+  }
+  for (const n of stopped) {
+    try {
+      await codeHost().removeBlockedLabel(repoConfig, n);
+      await codeHost().commentOnIssue(repoConfig, n, `**Release hold lifted.** Fix cards ${ff.via.join(", ")} merged and the Tech Lead's landed review of ` +
+        `\`${short(from)}..${short(to)}\` came back ${review.verdict}; release PR #${pr} asks for its promotion approval again.`);
+    } catch (err) {
+      logger.warn(`Release PR #${pr}: could not lift ${repoConfig.github.blockedLabel} from #${n} after its re-review: ${errText(err)}`);
+      rt.memory.fixForwardJudged.delete(key);
+      return track(FIX_FORWARD_RE_REVIEW);
+    }
+  }
+  logger.info(`Release PR #${pr}: re-review ${review.verdict}; lifted ${repoConfig.github.blockedLabel} from ${refsOf(stopped)}`);
+  return track(undefined, []);
+}
+
+/** Why the Foreman may not re-judge this hold itself (a person's `blocked`, or not the Tech Lead's refusal), else null. */
+async function ownRefusal(rt: ForemanRuntime, repoConfig: RepoConfig, pr: number, stopped: number[], logger: Logger): Promise<string | null> {
+  if (!landedReviewEnabled()) return "landed review is off (FOREMAN_LANDED_REVIEW)";
+  for (const n of stopped) {
+    const key = `${repoConfig.githubRepo}#${pr}#${n}`;
+    if (rt.memory.personBlocked.has(key)) return `#${n} is blocked by a person`;
+    try {
+      if (await codeHost().blockedByPerson(repoConfig, n)) {
+        rt.memory.personBlocked.add(key);
+        return `#${n} is blocked by a person`;
+      }
+      const stop = await codeHost().findReleaseStop(repoConfig, n);
+      if (stop?.hold !== "tech-lead-refusal") return `#${n}'s stop is ${stop?.hold ?? "unrecorded"}, not the Tech Lead's refusal`;
+    } catch (err) {
+      logger.warn(`Release PR #${pr}: could not read who stopped #${n}: ${errText(err)}`);
+      return `who stopped #${n} could not be read`;
+    }
+  }
+  return null;
+}
+
+/** The action the unresolved `cause` stall among `known` already carries, else that cause's default. */
+function standingAction(known: ReadonlyMap<number, IssueRecord>, cause: keyof typeof RELEASE_STALLS): { nextAction: string; resumptionCondition: string } {
+  for (const r of known.values()) {
+    const s = unresolvedStalls(r.stalls).find((x) => x.cause === cause);
+    if (s) return { nextAction: s.nextAction, resumptionCondition: s.resumptionCondition };
+  }
+  return RELEASE_STALLS[cause];
+}
+
+const refsOf = (ns: readonly number[]): string => ns.map((n) => `#${n}`).join(", ");
+
 /**
  * Tell StallClock whether the release is held for `cause` right now: `held` non-empty reports it, empty resolves it.
  * StallClock owns the clock, so this only passes the facts and never decides about time; the release is one stall,
  * stored on the issue already carrying the standing one, else the first held issue. `known` is the records the pass
  * already read. A report that cannot be made is logged and changes nothing: the caller's hold stands either way.
  */
-async function trackHold(rt: ForemanRuntime, repoConfig: RepoConfig, cause: keyof typeof RELEASE_STALLS, held: readonly number[], pr: number, known: ReadonlyMap<number, IssueRecord>, logger: Logger): Promise<void> {
+async function trackHold(rt: ForemanRuntime, repoConfig: RepoConfig, cause: keyof typeof RELEASE_STALLS, held: readonly number[], pr: number, known: ReadonlyMap<number, IssueRecord>, logger: Logger, action: { nextAction: string; resumptionCondition: string } = RELEASE_STALLS[cause]): Promise<void> {
   if (!stallClockEnabled()) return;
   try {
     const at = new Date().toISOString();
@@ -1542,7 +1652,8 @@ async function trackHold(rt: ForemanRuntime, repoConfig: RepoConfig, cause: keyo
     const affected = [...held].sort((a, b) => a - b);
     await report(rt, repoConfig, {
       issue: standing[0] ?? affected[0]!, cause, eventAt: at, affected: affected.map((n) => `${repoConfig.githubRepo}#${n}`),
-      resolver: "EM", ...RELEASE_STALLS[cause], evidence: `https://github.com/${repoConfig.githubRepo}/pull/${pr}`,
+      resolver: "EM", ...action, evidence: `https://github.com/${repoConfig.githubRepo}/pull/${pr}`,
+      supersede: true, // a hold's instruction moves with what is known (revert, then re-review): the EM sees the current one
     });
   } catch (err) {
     logger.warn(`Release PR #${pr}: could not record the ${cause} hold with the stall clock: ${errText(err)}`);
@@ -1645,7 +1756,8 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   // A `predeploy-stop` the Foreman recorded is asked about again once its interval has passed (the SRE's pre-deploy
   // check only reads); every other `blocked` is a person's, or a stop that needs one, and holds the release.
   const recheck = stopped.length > 0 ? await predeployRecheck(rt, repoConfig, config, open.number, own.predeployStop, stopped, issues.map((i) => i.number), logger) : null;
-  if (stopped.length === 0 || !recheck) await trackHold(rt, repoConfig, "release-blocked-label", stopped, open.number, gate.loaded.records, logger);
+  if (stopped.length === 0) await trackHold(rt, repoConfig, "release-blocked-label", [], open.number, gate.loaded.records, logger);
+  else if (!recheck) await blockedHold(rt, repoConfig, config, open.number, stopped, gate.loaded.records, logger);
   if (stopped.length > 0 && !recheck) {
     await settleSignoff();
     logger.debug(`Release PR #${open.number}: ${stopped.map((n) => `#${n}`).join(", ")} blocked; not deploying`);

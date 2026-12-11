@@ -10,6 +10,7 @@ import * as deadBlocker from "../github/dead-blocker.js";
 import * as dependencies from "../github/dependencies.js";
 import * as discovery from "../github/discovery.js";
 import * as evidence from "../github/evidence.js";
+import * as fixForward from "../github/fix-forward.js";
 import * as lifecycleScan from "../github/lifecycle-scan.js";
 import * as prComments from "../github/pr-comments.js";
 import * as prBody from "../github/pr-body.js";
@@ -166,6 +167,7 @@ export function githubCodeHost(
     RELEASE_STOP_MARK: release.RELEASE_STOP_MARK,
     addBlockedLabel: release.addBlockedLabel,
     blockedByPerson: release.blockedByPerson,
+    fixForwardOf: fixForward.readFixForward,
     readPredeployDiagnosis: release.readPredeployDiagnosis,
     addReleasePrIssues: release.addReleasePrIssues,
     ensureReleaseTag: release.ensureReleaseTag,
