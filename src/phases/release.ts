@@ -48,7 +48,7 @@ import type { IssueRecord, PredeployStop, ProdRelease, ReleaseReadHold } from ".
 import { fieldTable } from "../issue-records.js";
 import { BackoffTracker, backoffDelay, formatWait } from "../backoff.js";
 import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
-import { epicChildClosedAlert, type UnstickKind } from "../unstick.js";
+import { epicChildClosedAlert, HandoffNotSaved, type UnstickKind } from "../unstick.js";
 import { verifyHoldPlan } from "./verify.js";
 import { followRelease } from "./promote.js";
 import { epicRefs, handoffSubject } from "../unstick.js";
@@ -1533,6 +1533,35 @@ const FIX_FORWARD_RE_REVIEW = {
 } as const;
 
 /**
+ * A refused fix-forward re-review is a decision the EM owns now, not a stall to time: raise it at once as
+ * `landed-changes-requested`, the kind the landed-range review already raises for the same verdict. The stall clock
+ * stays the backstop, but on its own it waited its full bound (90 minutes) before anyone was told, because the
+ * `waiting` phase had resolved the earlier stall and the refusal opened a fresh one (upload#25, 2026-12-11).
+ * One raise per range (dedupeKey); never throws: an unsaved raise is left to the stall clock.
+ */
+export function releaseRefusalReason(githubRepo: string, pr: number, held: readonly number[], from: string, to: string): string {
+  const cards = held.map((n) => `#${n}`).join(", ");
+  return `${githubRepo} release PR #${pr}: after the fix cards merged, the Tech Lead's landed review of ${from}..${to} ` +
+    `asked for changes (its verdict is the commit comment on the newest commit it reviewed). ${cards} stays blocked. ` +
+    `File a corrective for each finding that still holds and link each as "blocked by" on ${cards}: the Foreman builds them, ` +
+    `then re-reviews the release range and lifts the hold itself.`;
+}
+
+async function raiseReleaseRefusal(rt: ForemanRuntime, repoConfig: RepoConfig, pr: number, held: readonly number[], from: string, to: string, logger: Logger): Promise<void> {
+  try {
+    await rt.handoffs.raise(repoConfig, {
+      kind: "landed-changes-requested",
+      subject: held[0] ?? 0,
+      dedupeKey: `release#${pr}@${from}..${to}`,
+      reason: releaseRefusalReason(repoConfig.githubRepo, pr, held, from, to),
+    });
+  } catch (err) {
+    if (!(err instanceof HandoffNotSaved)) logger.warn(`Release PR #${pr}: the refusal hand-off failed: ${errText(err)}`);
+    else logger.warn(`Release PR #${pr}: the refusal hand-off was not saved; the stall clock raises it at its bound`);
+  }
+}
+
+/**
  * The `blocked` hold on a release (EM#4646): read whether it is being fixed forward and act on what that is.
  * - No fix cards linked (`none`): unchanged, the EM is told to revert once the stall clock's bound passes.
  * - Fix cards still open (`waiting`): nobody is asked; the standing stall resolves and the release waits on the cards.
@@ -1543,7 +1572,7 @@ const FIX_FORWARD_RE_REVIEW = {
  * A failed blocked-by read keeps whatever action the standing stall already carries (revert when there is none), so
  * one bad read never flips a fix-forward instruction back to revert.
  */
-async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, pr: number, stopped: number[], known: ReadonlyMap<number, IssueRecord>, logger: Logger): Promise<void> {
+export async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, pr: number, stopped: number[], known: ReadonlyMap<number, IssueRecord>, logger: Logger): Promise<void> {
   const track = (action?: { nextAction: string; resumptionCondition: string }, held: readonly number[] = stopped) =>
     trackHold(rt, repoConfig, "release-blocked-label", held, pr, known, logger, action);
   let ff: FixForward;
@@ -1585,6 +1614,7 @@ async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, config: A
   rt.memory.fixForwardJudged.add(key);
   if (review.verdict === "REQUEST_CHANGES") {
     logger.warn(`Release PR #${pr}: the Tech Lead's re-review of ${short(from)}..${short(to)} asked for changes after ${ff.via.join(", ")} merged; held for the EM`);
+    await raiseReleaseRefusal(rt, repoConfig, pr, stopped, from, to, logger);
     return track(FIX_FORWARD_RE_REVIEW);
   }
   for (const n of stopped) {
