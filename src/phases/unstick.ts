@@ -31,7 +31,7 @@ import type { UnstickOutcome, Unsticker } from "../plugins/contract.js";
 import { fieldTable, type IssueRecord, type IssueRecords, type RepoRecord } from "../issue-records.js";
 import { EM_UPSTREAM, isUpstreamBlocked, reportRunResult, tryAcquire } from "../upstream-backoff.js";
 import { backoffDelay } from "../backoff.js";
-import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
+import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, decomposeTag, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
 import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
 import { report as reportStall, resolve as resolveStall, sweep as sweepStalls, unresolvedStalls, stallClockEnabled } from "../stall-clock.js";
 import { isDeployFailureHold, devVerifyHolding } from "./verify.js";
@@ -227,6 +227,11 @@ export function heldEpics(record: RepoRecord | null): number[] {
 async function trackDueEpics(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, due: readonly DecomposeCandidate[], record: RepoRecord, log: Logger): Promise<void> {
   if (!stallClockEnabled() || !config.epicRepo) return;
   const home = epicHome(repoConfig, config)!;
+  // Only an epic whose current breakdown question was already asked is stalled. One not yet asked is queued behind
+  // the one-at-a-time breakdown call: its escalation went to a `stalled` session, which may not ship the acceptance
+  // scripts a child card needs and is killed at 20 minutes, so it could never file the child (EM#1414, 2026-11-29).
+  const asked = new Set(Object.values(record.unstick ?? {}).filter((e) => e.kind === "epic-decompose").map((e) => e.tag));
+  due = due.filter((d) => asked.has(decomposeTag(d)));
   const dueNow = new Set(due.map((d) => d.epic));
   const setIndex = (epics: Iterable<number>) => rt.records.updateRepoRecord(repoConfig, (d) => { d.epicStalls = [...new Set(epics)].sort((a, b) => a - b); });
   if (!(await setIndex([...(record.epicStalls ?? []), ...dueNow]))) { log.warn("Could not record the due epics' stall index; their stalls are not tracked this scan"); return; }
