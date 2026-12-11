@@ -1540,7 +1540,8 @@ const FIX_FORWARD_RE_REVIEW = {
  *   Lead to re-judge the release range (production head..release head) with `review-landed`, once per release head.
  *   APPROVE or COVERED lifts the Foreman's `blocked`, so the next pass asks for the promotion approval again; a refusal,
  *   a person's `blocked` or another kind of stop goes to the EM as `re-review`.
- * A failed read keeps the old behaviour: the hold stands and is reported as before.
+ * A failed blocked-by read keeps whatever action the standing stall already carries (revert when there is none), so
+ * one bad read never flips a fix-forward instruction back to revert.
  */
 async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, pr: number, stopped: number[], known: ReadonlyMap<number, IssueRecord>, logger: Logger): Promise<void> {
   const track = (action?: { nextAction: string; resumptionCondition: string }, held: readonly number[] = stopped) =>
@@ -1549,8 +1550,8 @@ async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, config: A
   try {
     ff = await codeHost().fixForwardOf(repoConfig, stopped);
   } catch (err) {
-    logger.warn(`Release PR #${pr}: could not read the blocked-by links of ${refsOf(stopped)}; the hold reads as before: ${errText(err)}`);
-    ff = { kind: "none" };
+    logger.warn(`Release PR #${pr}: could not read the blocked-by links of ${refsOf(stopped)}; the standing action is kept: ${errText(err)}`);
+    return track(standingAction(known, "release-blocked-label"));
   }
   if (ff.kind === "none") return track();
   if (ff.kind === "waiting") {
@@ -1622,6 +1623,15 @@ async function ownRefusal(rt: ForemanRuntime, repoConfig: RepoConfig, pr: number
   return null;
 }
 
+/** The action the unresolved `cause` stall among `known` already carries, else that cause's default. */
+function standingAction(known: ReadonlyMap<number, IssueRecord>, cause: keyof typeof RELEASE_STALLS): { nextAction: string; resumptionCondition: string } {
+  for (const r of known.values()) {
+    const s = unresolvedStalls(r.stalls).find((x) => x.cause === cause);
+    if (s) return { nextAction: s.nextAction, resumptionCondition: s.resumptionCondition };
+  }
+  return RELEASE_STALLS[cause];
+}
+
 const refsOf = (ns: readonly number[]): string => ns.map((n) => `#${n}`).join(", ");
 
 /**
@@ -1643,6 +1653,7 @@ async function trackHold(rt: ForemanRuntime, repoConfig: RepoConfig, cause: keyo
     await report(rt, repoConfig, {
       issue: standing[0] ?? affected[0]!, cause, eventAt: at, affected: affected.map((n) => `${repoConfig.githubRepo}#${n}`),
       resolver: "EM", ...action, evidence: `https://github.com/${repoConfig.githubRepo}/pull/${pr}`,
+      supersede: true, // a hold's instruction moves with what is known (revert, then re-review): the EM sees the current one
     });
   } catch (err) {
     logger.warn(`Release PR #${pr}: could not record the ${cause} hold with the stall clock: ${errText(err)}`);

@@ -59,6 +59,12 @@ export interface StallReport {
   nextAction: string;
   resumptionCondition: string;
   evidence?: string;
+  /**
+   * The action is the stall's current instruction, not a detail of its first report (EM#4646: a release hold read as
+   * revert, then as re-review). A changed `nextAction` or `resumptionCondition` then replaces the standing one.
+   * Unset: the first report's instruction stands (a verify retry's per-check wording never re-raises).
+   */
+  supersede?: boolean;
 }
 
 export interface StallReportResult {
@@ -105,8 +111,9 @@ function openRecord(repoConfig: RepoConfig, r: StallReport, affected: string[]):
 
 /**
  * Record a stall, or keep the one standing for (issue, cause). A standing unresolved key updates `affected`,
- * `evidence` and `lastNotifiedAt` only: the start is never re-stamped, so a retry, restart or relabel never resets
- * the clock. A resolved key is replaced by a new record. Rejects (throws), writing nothing, on an empty field, an
+ * `evidence` and `lastNotifiedAt`; the start is never re-stamped, so a retry, restart or relabel never resets the
+ * clock. With `supersede`, a changed `nextAction` or `resumptionCondition` replaces the standing one and reopens an
+ * escalated stall, dropping its hand-off so the next sweep raises the new instruction. A resolved key is replaced by a new record. Rejects (throws), writing nothing, on an empty field, an
  * issue below 1 or an `eventAt` that does not parse. Flag off: nothing is written and `created` is false.
  * Callers invoke it BEFORE charging an attempt; a stall charges none.
  */
@@ -123,7 +130,14 @@ export async function report(rt: ForemanRuntime, repoConfig: RepoConfig, r: Stal
     const standing = stalls[r.cause];
     if (standing && standing.state !== "resolved") {
       const evidence = r.evidence && !standing.evidence.includes(r.evidence) ? [...standing.evidence, r.evidence] : standing.evidence;
-      const next: StallRecord = { ...standing, affected, evidence, lastNotifiedAt: r.eventAt };
+      let next: StallRecord = { ...standing, affected, evidence, lastNotifiedAt: r.eventAt };
+      if (r.supersede && (standing.nextAction !== r.nextAction || standing.resumptionCondition !== r.resumptionCondition)) {
+        // The same stall now needs a different action (EM#4646: revert became re-review). Keep its start, so the clock
+        // never resets, but replace the instruction: back to open and the old hand-off dropped, so the next sweep
+        // raises the new one at once instead of leaving the obsolete action as the EM's only word.
+        next = { ...next, nextAction: r.nextAction, resumptionCondition: r.resumptionCondition, state: "open", escalatedAt: null, undeliveredSince: null };
+        dropEscalation(d, r.issue, r.cause);
+      }
       stalls[r.cause] = next;
       result = { record: next, created: false };
     } else {

@@ -99,6 +99,7 @@ if (a[0] === "api") {
   if ((m = /issues\\/(\\d+)\\/events/.exec(path)) && (flag("--jq") || "").includes("reopened")) { if (st.eventsFail) { process.stderr.write("GraphQL: could not resolve"); process.exit(1); } out(((st.reopened || {})[m[1]] || []).map((t) => JSON.stringify(t)).join("\\n")); }
   if ((m = /issues\\/(\\d+)\\/events/.exec(path))) out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n"));
   if ((m = /issues\\/(\\d+)\\/dependencies\\/blocking/.exec(path))) out(JSON.stringify((st.blocking || {})[m[1]] || []));
+  if (/dependencies\\/blocked_by/.test(path) && st.blockedByFail) fail("HTTP 502: Bad Gateway");
   if ((m = /issues\\/(\\d+)\\/dependencies\\/blocked_by/.exec(path))) out(JSON.stringify((st.blockedBy || {})[m[1]] || []));
   if (method === "POST" && /\\/statuses\\//.test(path)) { (st.statuses = st.statuses || []).push({ sha: path.split("/").pop(), ...fields() }); save(); out(""); }
   if (method === "POST" && (m = /issues\\/(\\d+)\\/comments$/.exec(path))) { comment(m[1], fields().body); save(); out(""); }
@@ -457,6 +458,39 @@ for (const flag of ["on", "off"]) {
     assert.equal(agentCalls().filter((c) => c[1] === "review-landed").length, 0);
     assert.ok(gh().issues[5].labels.includes("blocked"));
     if (on) assert.equal((await stallOf(5, "release-blocked-label")).nextAction, "re-review");
+  });
+
+  test(`flag ${flag}: a standing revert hold, re-read after its fixes merged and a refused re-review, becomes re-review from the same start`, async () => {
+    setFlag();
+    world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), landed: "REQUEST_CHANGES" });
+    setLabels(5, ["approved", "release pending", "blocked"]);
+    tlRefusal(5);
+    assert.equal(await run(), false);
+    const first = on ? await stallOf(5, "release-blocked-label") : undefined;
+    if (on) assert.equal(first.nextAction, "revert");
+    blockedBy({ 5: [fixCard(50, "closed")] });
+    assert.equal(await run(2), false);
+    assert.ok(gh().issues[5].labels.includes("blocked"), "the hold stands");
+    if (on) {
+      const s = await stallOf(5, "release-blocked-label");
+      assert.equal(s.nextAction, "re-review");
+      assert.match(s.resumptionCondition, /landed review/);
+      assert.equal(s.startedAt, first.startedAt);
+    }
+  });
+
+  test(`flag ${flag}: a failed blocked-by read keeps the standing action`, async () => {
+    setFlag();
+    world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), landed: "REQUEST_CHANGES" });
+    setLabels(5, ["approved", "release pending", "blocked"]);
+    blockedBy({ 5: [fixCard(50, "closed")] });
+    tlRefusal(5);
+    assert.equal(await run(), false);
+    if (on) assert.equal((await stallOf(5, "release-blocked-label")).nextAction, "re-review");
+    { const g = gh(); g.blockedByFail = true; writeFileSync(GH_STATE, JSON.stringify(g)); }
+    assert.equal(await run(2), false);
+    assert.ok(gh().issues[5].labels.includes("blocked"));
+    if (on) assert.equal((await stallOf(5, "release-blocked-label")).nextAction, "re-review", "a read failure never falls back to revert");
   });
 
   test(`flag ${flag}: a Foreman predeploy-stop holds the release; a passing re-check resolves its stall, a repeat STOP keeps it`, async () => {
