@@ -641,6 +641,8 @@ export interface CodeHost {
   readPredeployDiagnosis(config: RepoConfig, pr: number, evidenceUrl: string | undefined): Promise<string | null>;
   /** True unless issue `num`'s `blocked` label is provably the release stage's own (a person's block is never retried). Throws on a failed read. */
   blockedByPerson(config: RepoConfig, num: number): Promise<boolean>;
+  /** Whether a `blocked` release hold is fixed forward, from the held issues' "blocked by" links (EM#4646). Throws on a failed read. */
+  fixForwardOf(config: RepoConfig, held: readonly number[]): Promise<FixForward>;
   addReleasePrIssues(config: RepoConfig, pr: ReleasePrView, issues: {
     number: number;
     title: string;
@@ -714,3 +716,12 @@ export interface CodeHost {
   skipGate(entry: HeldEntry, repo: string, maxAttempts: number, reads: HoldReads, transientCleared: () => boolean | Promise<boolean>, onError?: (what: string, err: unknown) => void): Promise<SkipGate>;
   waitingOnLabel(ref: WaitingOn, repo: string): string;
 }
+
+/** What a `blocked` release hold is, from the held issues' "blocked by" links (EM#4646). */
+export type FixForward =
+  /** A held issue has no blocked-by link: not a fix-forward, the hold reads as before (revert, or a person). */
+  | { kind: "none" }
+  /** Every held issue has fix cards and at least one is not merged yet: the release waits on them, no one is asked. */
+  | { kind: "waiting"; on: string[] }
+  /** Every held issue has fix cards and all of them merged: what is left is re-judging the release. */
+  | { kind: "fixed"; via: string[] };

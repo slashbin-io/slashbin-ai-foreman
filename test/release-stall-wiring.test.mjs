@@ -99,6 +99,7 @@ if (a[0] === "api") {
   if ((m = /issues\\/(\\d+)\\/events/.exec(path)) && (flag("--jq") || "").includes("reopened")) { if (st.eventsFail) { process.stderr.write("GraphQL: could not resolve"); process.exit(1); } out(((st.reopened || {})[m[1]] || []).map((t) => JSON.stringify(t)).join("\\n")); }
   if ((m = /issues\\/(\\d+)\\/events/.exec(path))) out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n"));
   if ((m = /issues\\/(\\d+)\\/dependencies\\/blocking/.exec(path))) out(JSON.stringify((st.blocking || {})[m[1]] || []));
+  if ((m = /issues\\/(\\d+)\\/dependencies\\/blocked_by/.exec(path))) out(JSON.stringify((st.blockedBy || {})[m[1]] || []));
   if (method === "POST" && /\\/statuses\\//.test(path)) { (st.statuses = st.statuses || []).push({ sha: path.split("/").pop(), ...fields() }); save(); out(""); }
   if (method === "POST" && (m = /issues\\/(\\d+)\\/comments$/.exec(path))) { comment(m[1], fields().body); save(); out(""); }
   if ((m = /issues\\/(\\d+)\\/comments/.exec(path))) out((st.comments[m[1]] || []).map((c) => JSON.stringify(c)).join("\\n"));
@@ -144,7 +145,14 @@ const args = process.argv.slice(2);
 if (args.includes("--preview")) { process.stdout.write("preview disabled. Nothing ran.\\n"); process.exit(1); }
 fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify([${JSON.stringify(name)}, ...args]) + "\\n");
 const ctl = JSON.parse(fs.readFileSync(${JSON.stringify(CTL)}, "utf8"));
-const kind = args[0] === "verify" ? args[args.indexOf("--mode") + 1] : args[0] === "deploy" ? "deploy" : "approve";
+const kind = args[0] === "verify" ? args[args.indexOf("--mode") + 1] : args[0] === "deploy" ? "deploy" : args[0] === "review-landed" ? "landed" : "approve";
+if (kind === "landed") {
+  // The Tech Lead's landed review (EM#4646): CTL.landed is the verdict; the trailer names exactly the asked range.
+  const v = JSON.parse(fs.readFileSync(${JSON.stringify(CTL)}, "utf8")).landed;
+  if (!v) { process.stdout.write("no landed verdict configured\\n"); process.exit(2); }
+  process.stdout.write("TECHLEAD_LANDED from=" + args[args.indexOf("--from") + 1] + " to=" + args[args.indexOf("--to") + 1] + " verdict=" + v + " posted=true\\n");
+  process.exit(0);
+}
 const q = ctl[kind];
 const r = (Array.isArray(q) ? q.shift() : q) || { exit: 2, out: "no response configured for " + kind };
 fs.writeFileSync(${JSON.stringify(CTL)}, JSON.stringify(ctl));
@@ -384,6 +392,71 @@ for (const flag of ["on", "off"]) {
     const done = await stallOf(5, "release-blocked-label");
     if (on) assert.equal(done.state, "resolved");
     else assert.equal(done, undefined);
+  });
+
+  // Fix-forward holds (EM#4646).
+  const blockedBy = (map) => { const g = gh(); g.blockedBy = map; writeFileSync(GH_STATE, JSON.stringify(g)); };
+  const fixCard = (number, state, ...labels) => ({ number, state, labels: labels.map((name) => ({ name })) });
+  const tlRefusal = (n) => { const g = gh(); (g.comments[n] = g.comments[n] || []).push({ url: "u", body: "**Release stopped: needs a person.** Release PR #100: the Tech Lead refused to approve it at `aaaa`: 1 commit(s) reached develop without an approved PR.", at: new Date().toISOString(), by: "foreman-bot" }); g.events = { ...(g.events || {}), [n]: [{ label: "blocked", by: "foreman-bot" }] }; writeFileSync(GH_STATE, JSON.stringify(g)); };
+
+  test(`flag ${flag}: a blocked issue with no blocked-by link still reads as revert`, async () => {
+    setFlag();
+    world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass") });
+    setLabels(5, ["approved", "release pending", "blocked"]);
+    assert.equal(await run(), false);
+    if (on) assert.equal((await stallOf(5, "release-blocked-label")).nextAction, "revert");
+  });
+
+  test(`flag ${flag}: a hold fixed forward waits on its open fix cards, with no stall for the EM`, async () => {
+    setFlag();
+    world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass") });
+    setLabels(5, ["approved", "release pending", "blocked"]);
+    blockedBy({ 5: [fixCard(50, "open", "approved"), fixCard(51, "open", "pr merged")] });
+    assert.equal(await run(), false);
+    assert.equal(agentCalls().length, 0);
+    const s = await stallOf(5, "release-blocked-label");
+    assert.ok(s === undefined || s.state !== "open", "no open stall, so nothing is dispatched");
+    assert.ok(gh().issues[5].labels.includes("blocked"), "the hold stands");
+  });
+
+  test(`flag ${flag}: fix cards merged after the Tech Lead's refusal: the Foreman re-judges, and APPROVE lifts its own hold`, async () => {
+    setFlag();
+    world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), landed: "APPROVE" });
+    setLabels(5, ["approved", "release pending", "blocked"]);
+    blockedBy({ 5: [fixCard(50, "closed"), fixCard(51, "open", "pr merged")] });
+    tlRefusal(5);
+    assert.equal(await run(), false);
+    const landed = agentCalls().filter((c) => c[1] === "review-landed");
+    assert.equal(landed.length, 1);
+    assert.equal(landed[0][landed[0].indexOf("--from") + 1], MERGE);
+    assert.equal(landed[0][landed[0].indexOf("--to") + 1], HEAD);
+    assert.ok(!gh().issues[5].labels.includes("blocked"), "the Foreman's hold is lifted");
+    assert.ok(commentsOn(5).some((b) => b.startsWith("**Release hold lifted.**") && b.includes("#50, #51") && b.includes("APPROVE")));
+    const s = await stallOf(5, "release-blocked-label");
+    assert.ok(s === undefined || s.state !== "open");
+  });
+
+  test(`flag ${flag}: a refused re-review, or a person's block, goes to the EM as re-review, asked once per release head`, async () => {
+    setFlag();
+    world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), landed: "REQUEST_CHANGES" });
+    setLabels(5, ["approved", "release pending", "blocked"]);
+    blockedBy({ 5: [fixCard(50, "closed")] });
+    tlRefusal(5);
+    assert.equal(await run(), false);
+    await run(2);
+    assert.equal(agentCalls().filter((c) => c[1] === "review-landed").length, 1, "one verdict per release head");
+    assert.ok(gh().issues[5].labels.includes("blocked"));
+    if (on) assert.equal((await stallOf(5, "release-blocked-label")).nextAction, "re-review");
+    // A person's block: someone other than the stop's author labelled it. No review is asked.
+    world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), landed: "APPROVE" });
+    setLabels(5, ["approved", "release pending", "blocked"]);
+    blockedBy({ 5: [fixCard(50, "closed")] });
+    tlRefusal(5);
+    { const g = gh(); g.events[5].push({ label: "blocked", by: "a-person" }); writeFileSync(GH_STATE, JSON.stringify(g)); }
+    assert.equal(await run(), false);
+    assert.equal(agentCalls().filter((c) => c[1] === "review-landed").length, 0);
+    assert.ok(gh().issues[5].labels.includes("blocked"));
+    if (on) assert.equal((await stallOf(5, "release-blocked-label")).nextAction, "re-review");
   });
 
   test(`flag ${flag}: a Foreman predeploy-stop holds the release; a passing re-check resolves its stall, a repeat STOP keeps it`, async () => {

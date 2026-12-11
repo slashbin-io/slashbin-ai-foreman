@@ -204,13 +204,22 @@ has a third corrective: a same-repo issue #N is blocked by, filed after #N's PR 
 off (a `Dark flag`, so it stops holding the release) or redesigns the remaining work as one issue (#353:
 nine correctives in 24 hours held its release).
 `landed-changes-requested` fires when commits reach a lane repo's base branch without an approved PR and the Tech Lead's
-range review asks for changes (dark behind `FOREMAN_LANDED_REVIEW`, off unless set: off, it reads, calls and writes nothing;
-slashbin-ai-foreman#393). The reconcile stage, last, compares `origin/<baseBranch>` after its fetch with the repo record's
+range review asks for changes (on by default since EM#4646; `FOREMAN_LANDED_REVIEW=0` turns it off, and off it reads, calls
+and writes nothing; slashbin-ai-foreman#393). The reconcile stage, last, compares `origin/<baseBranch>` after its fetch with the repo record's
 `landedHead`. With none it records the head and asks nothing (no backfill). When they differ it runs the Tech Lead's
 `review-landed --repo --base --from <landedHead> --to <head>` once per range; the Tech Lead owns the provenance rule. COVERED or
 APPROVE records the head. REQUEST_CHANGES raises one notice (subject 0, `dedupeKey` `<from>..<to>`), then records the head, then
 posts one warn event. Any other outcome (exit 1/2/3, the 20-minute timeout, a trailer for another range) leaves the record and asks
-again next pass. The base branch is never blocked; the EM files the corrective. The EM accepts the kind before the flag is set.
+again next pass. The base branch is never blocked; the EM files the corrective.
+
+**A release held by `blocked` is read for fix-forward first (EM#4646).** The release stage reads each held issue's GitHub
+"blocked by" links (`src/phases/fix-forward.ts`). A held issue with none: the hold reads as before, and past the stall clock's
+bound the EM is told to `revert`. Fix cards linked and one still unmerged: nobody is asked; the stall resolves and the log
+names the cards it waits on. Every fix card merged, on the Foreman's own Tech Lead refusal (not a person's `blocked`): the
+Foreman runs `review-landed --from <production head> --to <release head>` once per release head; APPROVE or COVERED lifts
+its `blocked` with a comment, and the next pass asks for the promotion approval again. A refusal, a person's `blocked` or
+another stop is reported to the EM as `re-review`. **To fix forward, the EM links each fix card as "blocked by" on the held
+release card;** an unlinked fix card is invisible to this read.
 `check-defect` fires when one verifier check defers dev verification on two different PRs (dark behind `FOREMAN_CHECK_DEFECT`,
 off unless set: off, it writes and raises nothing; slashbin-ai-foreman#366). Failed verdicts never count: they are findings about the
 change. Its subject is the lowest affected issue, `dedupeKey` the check id (`<owner/repo>:<slug>`) plus the sorted affected list, so a newly
