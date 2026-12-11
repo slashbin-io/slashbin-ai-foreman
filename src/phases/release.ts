@@ -1534,7 +1534,7 @@ const FIX_FORWARD_RE_REVIEW = {
 
 /**
  * A refused fix-forward re-review is a decision the EM owns now, not a stall to time: raise it at once as
- * `landed-changes-requested`, the kind the landed-range review already raises for the same verdict. The stall clock
+ * `landed-changes-requested` (subject 0: a repo-level notice, terminal once the EM took it; the held cards are named in the reason), the kind the landed-range review already raises for the same verdict. The stall clock
  * stays the backstop, but on its own it waited its full bound (90 minutes) before anyone was told, because the
  * `waiting` phase had resolved the earlier stall and the refusal opened a fresh one (upload#25, 2026-12-11).
  * One raise per range (dedupeKey); never throws: an unsaved raise is left to the stall clock.
@@ -1551,7 +1551,7 @@ async function raiseReleaseRefusal(rt: ForemanRuntime, repoConfig: RepoConfig, p
   try {
     await rt.handoffs.raise(repoConfig, {
       kind: "landed-changes-requested",
-      subject: held[0] ?? 0,
+      subject: 0, // repo-level, like the landed-range raise: a notice with an issue subject is recalled while correctives build (unstick.ts isNotice/nextStep)
       dedupeKey: `release#${pr}@${from}..${to}`,
       reason: releaseRefusalReason(repoConfig.githubRepo, pr, held, from, to),
     });

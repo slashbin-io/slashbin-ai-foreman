@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { blockedHold, releaseRefusalReason } from "../dist/phases/release.js";
 import { registerPlugin, startPlugins, setCodeHost } from "../dist/plugins/registry.js";
-import { HandoffNotSaved } from "../dist/unstick.js";
+import { HandoffNotSaved, noticeTaken } from "../dist/unstick.js";
 import { loadConfig } from "../dist/config.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 
@@ -36,14 +36,14 @@ function runtime(raise) {
   return { rt, raised };
 }
 
-test("a refused re-review raises landed-changes-requested once, with the held card, range key and reason", async () => {
+test("a refused re-review raises landed-changes-requested once, with a repo-level subject, range key and reason", async () => {
   verdict = "REQUEST_CHANGES";
   const { rt, raised } = runtime();
   await blockedHold(rt, repoConfig, config, 25, [27, 28], new Map(), logger);
   assert.equal(raised.length, 1);
   assert.deepEqual(raised[0], {
     kind: "landed-changes-requested",
-    subject: 27,
+    subject: 0,
     dedupeKey: "release#25@aaaaaaaaaaaa..bbbbbbbbbbbb",
     reason: releaseRefusalReason("o/r", 25, [27, 28], "aaaaaaaaaaaa", "bbbbbbbbbbbb"),
   });
@@ -72,4 +72,11 @@ test("an approving re-review raises nothing", async () => {
 test("releaseRefusalReason names the repo, PR, range and every held card", () => {
   const r = releaseRefusalReason("o/r", 25, [27, 28], "aaa", "bbb");
   for (const s of ["o/r release PR #25", "aaa..bbb", "#27, #28 stays blocked", "blocked by"]) assert.ok(r.includes(s), s);
+});
+
+test("the raised notice is terminal once the EM took it (a repo-level subject, never recalled)", async () => {
+  verdict = "REQUEST_CHANGES";
+  const { rt, raised } = runtime();
+  await blockedHold(rt, repoConfig, config, 28, [27], new Map(), logger);
+  assert.equal(noticeTaken({ kind: raised[0].kind, issue: raised[0].subject, status: "invoked" }), true);
 });
