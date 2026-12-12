@@ -343,6 +343,39 @@ export async function alignLocalBase(repo: Pick<SkillSyncRepo, "repoPath" | "bas
 }
 
 /**
+ * Seat runtimes (EM, 2026-12-11): the SRE, Tech Lead and QA run from the checkout HEAD at srePath / techLeadPath /
+ * qaPath, and nothing advanced those checkouts, so a merged seat fix never reached the seat that needed it. Each
+ * path is aligned with its own base branch (its tracked upstream, else its current branch) through `alignLocalBase`,
+ * at most once per `SEAT_ALIGN_MS` per path however many lanes ask; concurrent asks share one run. A checkout that is
+ * dirty, ahead, detached or unreachable is warned about by path and reason, and the seat still runs. Never throws.
+ */
+export const SEAT_ALIGN_MS = 60_000;
+const seatAlign = new Map<string, { at: number; run: Promise<void> }>();
+
+export async function alignSeatRuntime(seat: string, path: string, logger: Logger): Promise<void> {
+  const prior = seatAlign.get(path);
+  if (prior && Date.now() - prior.at < SEAT_ALIGN_MS) return prior.run;
+  const run = (async () => {
+    try {
+      let branch = "";
+      try { branch = (await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], path)).replace(/^[^/]+\//, ""); } catch { /* no upstream: use the current branch */ }
+      if (!branch) { const head = await git(["rev-parse", "--abbrev-ref", "HEAD"], path); if (head !== "HEAD") branch = head; }
+      if (!branch) { logger.warn(`Seat runtime ${seat} at ${path} not aligned: detached HEAD with no upstream; the seat runs from this checkout as is`); return; }
+      const r = await alignLocalBase({ repoPath: path, baseBranch: branch }, logger);
+      if (r.status === "ahead" || r.status === "skipped") logger.warn(`Seat runtime ${seat} at ${path} not aligned with origin/${branch}: ${r.reason}; the seat runs from this checkout as is`);
+      else if (r.status === "fast-forwarded") logger.info(`Seat runtime ${seat} at ${path} fast-forwarded to origin/${branch}`);
+    } catch (err) {
+      logger.warn(`Seat runtime ${seat} at ${path} not aligned: ${firstLine(err)}; the seat runs from this checkout as is`);
+    }
+  })();
+  seatAlign.set(path, { at: Date.now(), run });
+  return run;
+}
+
+/** Test seam: forget the throttle. */
+export function resetSeatAlignThrottle(): void { seatAlign.clear(); }
+
+/**
  * The skill sync's memory for one daemon: the cached golden, the last
  * unreadable-golden error, and which drift each repo was last told about.
  */

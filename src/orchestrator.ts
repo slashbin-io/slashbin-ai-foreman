@@ -6,6 +6,7 @@ import { publishSnapshot, wantsSnapshot, workSourceFor } from "./work-source.js"
 import { type ImplementationResult } from "./session/protocol.js";
 import { dispatchStages, hasStage, isCustomStage, type StageEntry, type StageResult } from "./stages.js";
 import { getQueuedSessionCount, lanesFor, setSessionLimit, stageNeedsCheckout, stageSpawnsSession, withCheckoutLock, withLaneLock, withSessionSlot, type Lane } from "./lanes.js";
+import { alignSeatRuntime } from "./skill-sync.js";
 import { CycleEvent, activeRuns, isShutdownRequested, requestShutdown } from "./phases/common.js";
 
 // The flag lives in phases/common.ts so a phase that starts several sessions in one pass can read it
@@ -302,6 +303,12 @@ async function runStage(
     const r = await tryCustomStage(rt, repoConfig, stage, base, events);
     if (r.ran) processed++;
     return { result: r, processed };
+  }
+
+  // The seats run from their checkouts' HEAD: bring each current with its base branch before any stage can call one.
+  // Throttled per path (skill-sync.ts), so lanes running in parallel share one fetch.
+  for (const [seat, path] of [["sre", config.srePath], ["tech-lead", config.techLeadPath], ["qa", config.qaPath]] as const) {
+    if (path) await alignSeatRuntime(seat, path, base);
   }
 
   switch (stage.type) {
