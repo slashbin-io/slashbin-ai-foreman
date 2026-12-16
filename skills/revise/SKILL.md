@@ -69,6 +69,12 @@ whether you pushed.
    instead of patching around it. Fix only defects this PR introduced. A defect that was
    already in the base branch is not this PR's to fix: note it in the PR comment and leave
    it, because widening the diff to chase it is what keeps a revision from converging.
+   **One exception: an EM scope ruling.** When the newest PR comment starting
+   `**EM scope ruling` (or a `## Scope ruling` section in the linked issue body) assigns a
+   base-branch defect to this PR, it is this PR's to fix: land exactly what the ruling
+   names, in the files it names, and nothing wider. The ruling is the EM's decision on
+   scope; this step is only the default when there is none. Never answer a ruling with a
+   no-commit round that argues the defect predates the PR.
 7. **Build to the required outcome, not the suggested route.** If a finding states the
    result the next review checks, aim at that result. A suggested route the reviewer did
    not verify is a hint — if the code shows it would not produce the outcome, reach the
