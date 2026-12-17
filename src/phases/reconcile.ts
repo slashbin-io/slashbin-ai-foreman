@@ -124,6 +124,14 @@ export async function reconcileReviewOutcomeLabels(
 }
 
 /** Marks the no-release close comment, so a retried close never posts it twice. */
+/** How long a failed dead-zone recovery write waits before it is retried. */
+export const DEAD_ZONE_RETRY_MS = 600_000;
+
+/** Whether dead-zone recovery may write now: never tried, or its last try is DEAD_ZONE_RETRY_MS old. */
+export function deadZoneRecoveryDue(lastTried: number | undefined, now: number): boolean {
+  return lastTried === undefined || now - lastTried >= DEAD_ZONE_RETRY_MS;
+}
+
 export const HUMAN_MERGE_CLOSE_MARK = "<!-- foreman:human-merge-close -->";
 
 export interface HumanMergeDeps {
@@ -368,7 +376,7 @@ export async function runReconcileStage(
   try {
     const stuck = await codeHost().findStuckMergedIssues(repoConfig, reconLogger);
     const seen = rt.memory.deadZoneAlerted.get(repoConfig.name) ?? new Set<number>();
-    const tried = rt.memory.deadZoneRecoveryAttempted.get(repoConfig.name) ?? new Set<number>();
+    const tried = rt.memory.deadZoneRecoveryAttempted.get(repoConfig.name) ?? new Map<number, number>();
     const current = new Set(stuck.map((s) => s.issueNumber));
 
     // Issues whose reviewer DECLARED a hold are not dead — they are waiting on
@@ -404,8 +412,11 @@ export async function runReconcileStage(
         continue;
       }
       // --- Recovery first, alert only if it could not be repaired ----------
-      // Attempt once per (repo, issue). A second attempt only repeats whatever
-      // made the first indeterminate, at the cost of another deploy poll.
+      // Recovery is one label write (`recoverMerged`), so a failed attempt is
+      // retried once DEAD_ZONE_RETRY_MS has passed, never only once per daemon
+      // run: on 2026-12-17 two GitHub GraphQL 5xx errors one minute apart left
+      // one dev-verified card with neither `pr merged` nor `pr approved`, and the
+      // once-per-run guard parked a verified card until a restart.
       // With a verify stage, a deploy-only re-check must never write `pr approved`
       // (EM#441: four issues were approved on 2026-10-01 with no acceptance
       // evidence). Hand the issue to the verify stage instead; it runs the full
@@ -416,8 +427,9 @@ export async function runReconcileStage(
         current.delete(s.issueNumber);
         continue;
       }
-      if (roleFor("verifier", config) && !tried.has(s.issueNumber)) {
-        tried.add(s.issueNumber);
+      const lastTried = tried.get(s.issueNumber);
+      if (roleFor("verifier", config) && deadZoneRecoveryDue(lastTried, Date.now())) {
+        tried.set(s.issueNumber, Date.now());
         if (await advance(rt, itemOf(repoConfig, s.issueNumber), "recoverMerged", repoConfig, reconLogger)) {
           events.push({
             message: `${repoConfig.githubRepo} #${s.issueNumber} dead-zone: PR #${s.prNumber} merged with the issue left unadvanced → labeled "${labels.prMerged}" for dev verification`,
@@ -438,18 +450,18 @@ export async function runReconcileStage(
       // A person acts on it, so it goes on the card, never to Discord (owner, 2026-10-10).
       // Never a hand-written label: the EM writes only `ready for prod release`. With a
       // verify stage, recovery hands the issue to it (`recoverMerged`), so landing here
-      // means that label write failed; recovery is tried once per daemon run.
+      // means that label write failed; recovery retries it every DEAD_ZONE_RETRY_MS.
       await emit(rt, {
         kind: "blocked",
         item: itemOf(repoConfig, s.issueNumber),
-        reason: `PR #${s.prNumber} merged but the issue never advanced and recovery could not move it; restarting the Foreman retries recovery, which hands it to the SRE's dev verification`,
+        reason: `PR #${s.prNumber} merged but the issue never advanced and recovery could not move it; recovery retries every 10 minutes, handing it to the SRE's dev verification`,
         stuck: "dead-zone",
       }, repoConfig, reconLogger);
     }
     // Drop cleared issues so a real re-entry alerts again — and so a repaired
     // issue that genuinely re-enters the dead zone later can be retried.
     for (const n of [...seen]) if (!current.has(n)) seen.delete(n);
-    for (const n of [...tried]) if (!current.has(n)) tried.delete(n);
+    for (const n of [...tried.keys()]) if (!current.has(n)) tried.delete(n);
     rt.memory.deadZoneAlerted.set(repoConfig.name, seen);
     rt.memory.deadZoneRecoveryAttempted.set(repoConfig.name, tried);
 

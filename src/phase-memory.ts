@@ -78,7 +78,8 @@ export class PhaseMemory {
    * repo whose verification is INDETERMINATE (unmapped service, verifier crash)
    * does not re-spend a multi-minute deploy poll on every cycle, forever.
    */
-  readonly deadZoneRecoveryAttempted = new Map<string, Set<number>>();
+  /** Per repo: dead-zoned issue → when recovery last tried it (ms). */
+  readonly deadZoneRecoveryAttempted = new Map<string, Map<number, number>>();
   /** The held set last named, per repo. A restart costs one repeated note (EM#1244 f4). */
   readonly heldNoted = new Map<string, string>();
 
