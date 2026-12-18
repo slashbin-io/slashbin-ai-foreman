@@ -122,12 +122,19 @@ export async function findPvComment(config: RepoConfig, pr: number): Promise<{ u
   return last ? { url: last.url, body: last.body } : null;
 }
 
+/**
+ * A result cell that passes. SUCCESS is a deploy's own status word (Railway's), which the SRE
+ * writes on its deployment-identity row; reading it as NOT VERIFIED held a service card for
+ * hours after every check passed (EM unstick, 2026-12-18). Anchored: "SUCCESS" must lead the cell.
+ */
+const PV_PASS = /^(PASS|CLEAN|N\/?A|WATCH|SUCCESS)\b/i;
+
 function issueRowsOf(rows: Array<{ check: string; result: string }>): IssueAcceptance[] {
   const out: IssueAcceptance[] = [];
   for (const r of rows) {
     const m = /#(\d+)/.exec(r.check);
     if (!m || out.some((o) => o.issue === Number(m[1]))) continue;
-    const state = /\bFAIL\b/i.test(r.result) ? "FAIL" : /^(PASS|CLEAN|N\/?A|WATCH)\b/i.test(r.result) ? "PASS" : "NOT-VERIFIED";
+    const state = /\bFAIL\b/i.test(r.result) ? "FAIL" : PV_PASS.test(r.result) ? "PASS" : "NOT-VERIFIED";
     out.push({ issue: Number(m[1]), state });
   }
   return out;
@@ -139,7 +146,7 @@ function issueRowsOf(rows: Array<{ check: string; result: string }>): IssueAccep
  * not read: the soak is its own step. Any FAIL or Grafana REGRESSIONS is
  * `prod-verify-failed`; NOT YET ELIGIBLE with a readable UTC time is
  * `wait-until-<UTC>` (the SRE's own window slug), without one, and any NOT
- * VERIFIED, `acceptance-not-verified`. WATCH passes: the deploy is healthy and
+ * VERIFIED, `acceptance-not-verified`. SUCCESS and WATCH pass: the deploy is healthy and
  * the dev proof stands, and the live outcome is left to a post-launch watch
  * rather than holding the release (owner, 2026-10-12). Null when no row reads:
  * the caller then runs the verification rather than guess. Pure, exported for tests.
@@ -172,7 +179,7 @@ export function readPvResult(body: string): { pass: true } | { pass: false; hold
     return { pass: false, hold: m ? `wait-until-${m[1]}${m[2]}${m[3]}T${m[4]}${m[5]}Z` : "acceptance-not-verified" };
   }
   if (rows.some((r) => /NOT[ -]VERIFIED|PENDING/i.test(r.result))) return { pass: false, hold: "acceptance-not-verified" };
-  if (rows.every((r) => /^(PASS|CLEAN|N\/?A|WATCH)\b/i.test(r.result))) return { pass: true };
+  if (rows.every((r) => PV_PASS.test(r.result))) return { pass: true };
   return { pass: false, hold: "acceptance-not-verified" };
 }
 
