@@ -9,6 +9,8 @@
 // 5. after EM sign-off, the release PR's `foreman/em-sign-off` check is success.
 // Checks 3-5 are post-deploy; before the Foreman change deploys they FAIL by design.
 import { execFileSync } from 'node:child_process';
+// The Foreman's own parser (built by `npm run build`), so this check can never disagree with discovery.
+import { extractImplementedIssues } from '../../dist/github/discovery.js';
 const argv = process.argv.slice(2);
 const opt = (k, d) => (argv.includes(k) ? argv[argv.indexOf(k) + 1] : d);
 const REPO = opt('--repo'), ISSUE = Number(opt('--issue')), REL = Number(opt('--release-pr')), BASE = opt('--base', 'develop');
@@ -24,10 +26,7 @@ try {
   checks = gh('pr', 'view', String(REL), '-R', REPO, '--json', 'statusCheckRollup').statusCheckRollup ?? [];
 } catch (e) { console.log(`HARNESS BROKEN: GitHub read failed (${e.message})`); process.exit(2); }
 const labels = issue.labels.map((l) => l.name);
-// Same forms the Foreman's extractImplementedIssues accepts: optional colon, in the title, body or a commit message.
-const closes = new RegExp(`\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\\s+#${ISSUE}\\b`, 'i');
-const text = (p) => [p.title, p.body, ...(p.commits ?? []).flatMap((c) => [c.messageHeadline, c.messageBody])].filter(Boolean).join('\n');
-const idx = merged.findIndex((p) => closes.test(text(p)));
+const idx = merged.findIndex((p) => p.number !== ISSUE && extractImplementedIssues({ title: p.title || '', body: p.body || '', commits: p.commits ?? [], strict: true }).includes(ISSUE));
 check('1 verify stage is live on the repo', verified.length > 0, verified.length ? `#${verified[0].number} is past dev verification` : 'no issue is past dev verification');
 check(`2 closing PR merged to ${BASE} and inside the 30-PR window`, idx >= 0, idx >= 0 ? `PR #${merged[idx].number} at position ${idx + 1} of ${merged.length}` : 'not found');
 check('3 issue moved past pr merged', labels.some((l) => ['pr merged', 'pr approved', 'ready for prod release', 'release pending'].includes(l)), labels.join(', '));
