@@ -420,3 +420,27 @@ test("a save keeps the ETag of the write, so the next restart revalidates the co
   const e = Object.values(JSON.parse(readFileSync(path, "utf8")).entries)[0];
   assert.match(e.etag, /^W\/"w-\d+"$/);
 });
+
+// A repo the login cannot see: the reason the card-block load matches on (404) must survive the anchor discovery.
+const ghErr = (stderr) => Object.assign(new Error(`Command failed: gh\n${stderr}`), { stderr });
+const repoKey = { repo: REPO, kind: "repo", number: 0 };
+for (const [name, fail, want] of [
+  ["uncached: metadata 404 then search 422 reports the 404", (a) => (a[1] === `repos/${REPO}` ? ghErr("gh: Not Found (HTTP 404)") : a[1].startsWith("search/issues") ? ghErr("gh: Validation Failed (HTTP 422)") : false), /HTTP 404/],
+  ["uncached: metadata 403 then search 422 keeps the 422 (fails closed, not a 404)", (a) => (a[1] === `repos/${REPO}` ? ghErr("gh: Forbidden (HTTP 403)") : a[1].startsWith("search/issues") ? ghErr("gh: Validation Failed (HTTP 422)") : false), /HTTP 422/],
+  ["uncached: metadata 502 then search 422 keeps the 422", (a) => (a[1] === `repos/${REPO}` ? ghErr("gh: Bad Gateway (HTTP 502)") : a[1].startsWith("search/issues") ? ghErr("gh: Validation Failed (HTTP 422)") : false), /HTTP 422/],
+  ["known anchor: the record comment read 404 reports the 404", (a) => (a.includes("--paginate") ? ghErr("gh: Not Found (HTTP 404)") : false), /HTTP 404/],
+]) {
+  test(`repo record read: ${name}`, async () => {
+    const io = {
+      login: () => SELF,
+      run(a) {
+        const err = fail(a);
+        if (err) throw err;
+        return a[1] === `repos/${REPO}` ? REPO : "5";
+      },
+    };
+    const load = await new GitHubRecordStore(io).loadRecord(repoKey, cfg);
+    assert.equal(load.status, "unavailable");
+    assert.match(load.reason, want);
+  });
+}
