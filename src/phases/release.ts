@@ -54,7 +54,7 @@ import { followRelease } from "./promote.js";
 import { epicRefs, handoffSubject } from "../unstick.js";
 import { evidenceLinks, expireHeldRelease, holdExpiry } from "./verify-expiry.js";
 import { codeHost } from "../plugins/registry.js";
-import { HUMAN_LANE_LABEL } from "./skill-deliver.js";
+import { HUMAN_LANE_LABEL } from "../adapters.js";
 import { report, resolve as resolveStall, stallClockEnabled, unresolvedStalls, type StallCause } from "../stall-clock.js";
 import { releaseTagName } from "../config-schema/github.js";
 import type { IssueSnapshot, ReleasePrView } from "../code-host.js";
