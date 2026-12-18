@@ -3076,5 +3076,12 @@ test("a release held by a `blocked` card says so at info, once per change of the
   assert.equal(await tryRelease(rt, repo, config, cap, 3), false);
   const held = cap.at("info").filter((m) => /not deploying while #5, #6 carry `blocked`/.test(m));
   assert.equal(held.length, 1, "named once, not every pass");
+  // The 2026-12-17 case: the stop is lifted from #6 only, and #5 alone still holds the release.
+  unblock(6);
+  cap.clear();
+  assert.equal(await tryRelease(rt, repo, config, cap, 4), false);
+  assert.equal(await tryRelease(rt, repo, config, cap, 5), false);
+  const rest = cap.at("info").filter((m) => /not deploying while #5 carries `blocked`/.test(m));
+  assert.equal(rest.length, 1, "the remaining blocker is named once when the set changes");
   assert.equal(agentCalls().length, 1, "the SRE never runs");
 });
