@@ -1790,9 +1790,17 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   else if (!recheck) await blockedHold(rt, repoConfig, config, open.number, stopped, gate.loaded.records, logger);
   if (stopped.length > 0 && !recheck) {
     await settleSignoff();
-    logger.debug(`Release PR #${open.number}: ${stopped.map((n) => `#${n}`).join(", ")} blocked; not deploying`);
+    // Info, once per change of the blocked set: a release held by one `blocked` card (a stop lifted on only some of
+    // its issues) was invisible at debug and sat ~30 min on 2026-12-17.
+    const heldOn = stopped.map((n) => `#${n}`).join(", ");
+    const heldKey = `${repoConfig.name}#${open.number}`;
+    if (rt.memory.releaseBlockedLogged.get(heldKey) !== heldOn) {
+      rt.memory.releaseBlockedLogged.set(heldKey, heldOn);
+      logger.info(`Release PR #${open.number}: not deploying while ${heldOn} carr${stopped.length === 1 ? "ies" : "y"} \`${repoConfig.github.blockedLabel}\`; remove it from each to release`);
+    }
     return false;
   }
+  rt.memory.releaseBlockedLogged.delete(`${repoConfig.name}#${open.number}`);
   if (recheck) logger.info(`Release PR #${open.number}: re-checking the pre-deploy stop of ${stopped.map((n) => `#${n}`).join(", ")} (last STOP ${recheck.at})`);
 
   let pr: ReleasePrView;
