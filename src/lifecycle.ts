@@ -74,7 +74,7 @@ export const MOVES = Object.freeze({
   queue: { from: "new", to: "queued", why: "Held behind an open feature PR on the same branch; builds once that PR merges or closes." },
   implemented: { from: "new", to: "inReview", why: "An implement session (or a reconciliation, or orphan adoption) opened the PR." },
   alreadyApproved: { from: "new", to: "approved", why: "Implement found the work already merged and there is no verify stage." },
-  alreadyMerged: { from: "new", to: "merged", why: "Implement found the work already merged; dev verification is next." },
+  alreadyMerged: { from: "new", to: "merged", why: "Implement found the work already merged (Foreman-built or person-built); dev verification is next." },
   reviewApproved: { from: "inReview", to: "approved", why: "The review approved and merged, and there is no verify stage." },
   reviewMerged: { from: "inReview", to: "merged", why: "The review approved and merged (qaBeforeMerge on: after QA passed the approved head); dev verification is next." },
   changesRequested: { from: "inReview", to: "changesRequested", why: "The review asked for changes, its CI is red, QA failed the approved head (qaBeforeMerge on), or a stranded changes-requested verdict is caught up." },
