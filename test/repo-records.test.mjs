@@ -29,7 +29,7 @@ const NOW = "2026-11-01T12:00:00.000Z";
 const question = (kind, reason) => ({ issue: 0, kind, reason, status: "open", attempts: 1, since: NOW });
 const block = (reason, at = "approved") => ({ reason, at });
 
-let store, failSave, failLoad;
+let store, failSave, failLoad, notFoundRepo;
 
 before(async () => {
   const bin = mkTmp("repo-records-gh-");
@@ -45,8 +45,9 @@ beforeEach(() => {
   store = new InMemoryRecordStore();
   failSave = false;
   failLoad = false;
+  notFoundRepo = null;
   const source = activeWorkSource();
-  source.loadRecord = async (key, rc) => (failLoad && key.kind === "repo" ? { status: "unavailable" } : store.loadRecord(key, rc));
+  source.loadRecord = async (key, rc) => (failLoad && key.kind === "repo" ? { status: "unavailable" } : notFoundRepo === rc.githubRepo && key.kind === "repo" ? { status: "unavailable", reason: "gh: Not Found (HTTP 404)" } : store.loadRecord(key, rc));
   source.saveRecord = async (key, record, rc) => (failSave && key.kind === "repo" ? false : store.saveRecord(key, record, rc));
   rt = new ForemanRuntime();
   removeLegacy();
@@ -208,6 +209,24 @@ test("card blocks: any repo's record unreadable makes the whole load null, and a
   assert.equal(await blocks.save("c2", block("two"), "example/a"), false);
   assert.equal(await blocks.save("c3", null, "nowhere/else"), true, "forgetting a block no repo holds is done");
   assert.equal(await blocks.save("c3", block("three"), "nowhere/else"), false, "keeping one with no repo to hold it is not");
+});
+
+test("card blocks: a repo whose record read is a 404 is skipped with one warning; the others still load", async () => {
+  const warnings = [];
+  const blocks = createCardBlockStore(() => [repoA, repoB], rt.records, rt.legacy, (m) => warnings.push(m));
+  await blocks.save("c1", block("one"), "example/a");
+  await blocks.save("c2", block("two"), "example/b");
+  notFoundRepo = "example/a";
+  assert.deepEqual(Object.keys(await blocks.load()), ["c2"]);
+  assert.deepEqual(Object.keys(await blocks.load()), ["c2"]);
+  assert.equal(warnings.length, 1, "warned once per repo");
+  assert.match(warnings[0], /example\/a.*HTTP 404/);
+});
+
+test("card blocks: a non-404 failure still makes the load null", async () => {
+  const blocks = createCardBlockStore(() => [repoA, repoB], rt.records, rt.legacy, () => {});
+  failLoad = true;
+  assert.equal(await blocks.load(), null);
 });
 
 test("branch block: the issues told and the rulings carried out are the only persisted parts", async () => {

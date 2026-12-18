@@ -334,7 +334,12 @@ export class GitHubRecordStore {
     try {
       const out = String(await this.io.run(["api", `repos/${repo}`, "--jq", ".full_name"], cwd)).trim();
       if (/^[^/\s]+\/[^/\s]+$/.test(out)) name = out;
-    } catch { return repo; }
+    } catch (err) {
+      // A 404 means the login cannot see the repo: the search below would only fail with an unrelated 422 and lose the reason.
+      const { message, stderr } = formatGhError(err);
+      if (/\(HTTP 404\)/.test(stderr.split("\n")[0] || message.split("\n")[0])) throw err;
+      return repo;
+    }
     this.names.set(repo, name);
     return name;
   }
