@@ -4,7 +4,7 @@
 import type { AgentConfig, RepoConfig } from "../config.js";
 import { roleFor } from "../plugins/registry.js";
 import type { Logger } from "../logger.js";
-import type { Relation, SessionEvent, SessionReport } from "../adapters.js";
+import { HUMAN_LANE_LABEL, type Relation, type SessionEvent, type SessionReport } from "../adapters.js";
 import { selectWork, heldWork, emit, advance, wantsSessionReports, workSourceFor } from "../work-source.js";
 import { isApprovedUnbuilt } from "../lifecycle.js";
 import { implementApprovedIssues } from "./implement-workflow.js";
@@ -415,6 +415,56 @@ export async function reviseCoveredApproved(rt: ForemanRuntime, repoConfig: Repo
   }
 }
 
+/**
+ * Advance issues whose work is already merged to the base branch: `pr merged` with a verifier (the verify stage is next,
+ * EM#441), else `pr approved`. The one copy of the advance and notify, used by the skip path and the person-built pass.
+ */
+async function advanceMerged(
+  rt: ForemanRuntime,
+  repoConfig: RepoConfig,
+  merged: readonly { issueNumber: number; prNumber: number }[],
+  hasVerifier: boolean,
+  repoLogger: Logger,
+  events?: CycleEvent[],
+): Promise<number[]> {
+  const mergedNums = merged.map((m) => m.issueNumber);
+  await notifyOnce(rt, "merged", repoConfig, mergedNums, repoLogger);
+  for (const n of mergedNums) {
+    // With a verify stage, merged work still owes its acceptance evidence (EM#441).
+    await advance(rt, itemOf(repoConfig, n), hasVerifier ? "alreadyMerged" : "alreadyApproved", repoConfig, repoLogger);
+  }
+  repoLogger.info(
+    `Advanced ${mergedNums.length} already-merged issue(s) to '${repoConfig.lifecycleLabels[hasVerifier ? "prMerged" : "prApproved"]}': ${merged.map((m) => `#${m.issueNumber} (merged in PR #${m.prNumber})`).join(", ")}`,
+  );
+  events?.push({
+    message: `Advanced ${mergedNums.length} already-merged issue(s) on ${repoConfig.githubRepo} to '${repoConfig.lifecycleLabels.prApproved}': ${mergedNums.map((n) => `#${n}`).join(", ")}`,
+    level: "info",
+  });
+  return mergedNums;
+}
+
+/**
+ * A person-built (`approved-for-human`) issue the Foreman never claims, so the skip path above never sees it (#519).
+ * When its closing PR merged to the base branch and it carries no lifecycle label, advance it like any already-merged
+ * work, so dev verification runs. Needs a verifier; a lookup error advances nothing. Never starts a session or claims.
+ */
+export async function advanceHumanMerged(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, repoLogger: Logger, events?: CycleEvent[]): Promise<number[]> {
+  if (roleFor("verifier", config) === undefined) return [];
+  try {
+    const lifecycle = new Set<string>(Object.values(repoConfig.lifecycleLabels));
+    const candidates = (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, repoLogger))
+      .filter((i) => codeHost().hasLabel(i, HUMAN_LANE_LABEL) && !i.labels.some((l) => lifecycle.has(l.name)))
+      .map((i) => i.number);
+    if (candidates.length === 0) return [];
+    const merged = await codeHost().findIssuesMergedToBase(repoConfig, candidates, repoLogger);
+    if (merged.length === 0) return [];
+    return await advanceMerged(rt, repoConfig, merged, true, repoLogger, events);
+  } catch (err) {
+    repoLogger.warn(`Could not check person-built issues for a merged PR: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
 export async function tryBatchImplementation(
   rt: ForemanRuntime,
   repoConfig: RepoConfig,
@@ -429,6 +479,7 @@ export async function tryBatchImplementation(
 
   await deliverPendingHandoffs(rt, repoConfig, config, repoLogger);
   await reviseCoveredApproved(rt, repoConfig, repoLogger);
+  await advanceHumanMerged(rt, repoConfig, config, repoLogger, events);
 
   // Claude is backing off (or its one half-open probe is already out): no
   // per-repo events — the back-off module has already said so, once.
@@ -949,19 +1000,7 @@ export async function tryBatchImplementation(
       const alreadyMerged = await codeHost().findIssuesMergedToBase(repoConfig, skippedSet, repoLogger);
       const hasVerifier = roleFor("verifier", config) !== undefined;
       if (alreadyMerged.length > 0) {
-        const mergedNums = alreadyMerged.map((m) => m.issueNumber);
-        await notifyOnce(rt, "merged", repoConfig, mergedNums, repoLogger);
-        for (const n of mergedNums) {
-          // With a verify stage, merged work still owes its acceptance evidence (EM#441).
-          await advance(rt, itemOf(repoConfig, n), hasVerifier ? "alreadyMerged" : "alreadyApproved", repoConfig, repoLogger);
-        }
-        repoLogger.info(
-          `Advanced ${mergedNums.length} already-merged issue(s) to '${repoConfig.lifecycleLabels[hasVerifier ? "prMerged" : "prApproved"]}': ${alreadyMerged.map((m) => `#${m.issueNumber} (merged in PR #${m.prNumber})`).join(", ")}`,
-        );
-        events?.push({
-          message: `Advanced ${mergedNums.length} already-merged issue(s) on ${repoConfig.githubRepo} to '${repoConfig.lifecycleLabels.prApproved}': ${mergedNums.map((n) => `#${n}`).join(", ")}`,
-          level: "info",
-        });
+        const mergedNums = await advanceMerged(rt, repoConfig, alreadyMerged, hasVerifier, repoLogger, events);
         // They're out of the actionable set now — no skip record needed, and a
         // stale one would linger in state forever.
         for (const n of mergedNums) await rt.records.updateIssueRecord(repoConfig, n, (d) => { delete d.skipped; });

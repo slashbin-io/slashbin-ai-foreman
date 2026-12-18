@@ -54,7 +54,6 @@ import { followRelease } from "./promote.js";
 import { epicRefs, handoffSubject } from "../unstick.js";
 import { evidenceLinks, expireHeldRelease, holdExpiry } from "./verify-expiry.js";
 import { codeHost } from "../plugins/registry.js";
-import { HUMAN_LANE_LABEL } from "../adapters.js";
 import { report, resolve as resolveStall, stallClockEnabled, unresolvedStalls, type StallCause } from "../stall-clock.js";
 import { releaseTagName } from "../config-schema/github.js";
 import type { IssueSnapshot, ReleasePrView } from "../code-host.js";
@@ -1467,35 +1466,6 @@ async function soak(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentCon
 }
 
 /**
- * An `approved-for-human` issue (a person builds it; the Foreman never claims it) that a person merged to the base branch
- * carries no lifecycle label, so the release PR lists it unsigned and nothing advances it (#519). Advance each such
- * unsigned issue whose merged PR closes it to `pr merged`: it then takes the normal verify path and is signed once
- * approved. Needs a verifier; a read error advances nothing (under-advance by design).
- */
-export async function advanceHumanMerged(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, issues: readonly IssueSnapshot[], unsigned: readonly number[], logger: Logger): Promise<number[]> {
-  if (!roleFor("verifier", config)) return [];
-  const lifecycle = new Set<string>(Object.values(repoConfig.lifecycleLabels));
-  const want = new Set(unsigned);
-  const candidates = issues
-    .filter((i) => want.has(i.number) && codeHost().hasLabel(i, HUMAN_LANE_LABEL) && !i.labels.some((l) => lifecycle.has(l.name)))
-    .map((i) => i.number);
-  if (candidates.length === 0) return [];
-  try {
-    const hits = await codeHost().findIssuesMergedToBase(repoConfig, candidates, logger);
-    const advanced: number[] = [];
-    for (const h of hits) {
-      await advance(rt, itemOf(repoConfig, h.issueNumber), "alreadyMerged", repoConfig, logger);
-      logger.info(`#${h.issueNumber} (person-built) was merged in PR #${h.prNumber}; advanced to '${repoConfig.lifecycleLabels.prMerged}' for dev verification`);
-      advanced.push(h.issueNumber);
-    }
-    return advanced;
-  } catch (err) {
-    logger.warn(`Could not check person-built unsigned issues for a merged PR: ${errText(err)}`);
-    return [];
-  }
-}
-
-/**
  * `unsigned` less the dark issues: an issue whose Pre-Flight names `Dark flag: <ENV_NAME>` ships with its flag off, so
  * an unsigned one never holds the release (#353: one unsigned feature held a service's release and seven signed issues).
  * It is not `release pending`, so this release neither verifies nor closes it; once signed, a later release carries
@@ -1781,7 +1751,6 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
     repoConfig.baseBranch, dark);
   await trackHold(rt, repoConfig, "release-sign-off", unsigned, open.number, gate.loaded.records, logger);
   if (unsigned.length > 0) {
-    await advanceHumanMerged(rt, repoConfig, config, issues, unsigned, logger);
     try {
       const headSha = (await codeHost().viewReleasePr(repoConfig, open.number)).headSha;
       await previewPrerequisites(repoConfig, config, open.number, headSha, logger);

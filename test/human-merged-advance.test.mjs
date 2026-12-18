@@ -1,12 +1,13 @@
 // #519: a person-built (`approved-for-human`) issue a person merged to the base branch gets no lifecycle label, so the
-// release PR lists it unsigned forever. The release stage advances it to `pr merged` so the verify path signs it.
-// The code host's merged-PR lookup is stubbed; the move itself runs through the real GitHub work source over a fake `gh`.
+// release PR lists it unsigned forever. Implement's merged-work pass advances it to `pr merged` so the verify path runs,
+// with no release PR involved and without claiming the issue. The code host's reads are stubbed; the move itself runs
+// through the real GitHub work source over a fake `gh`.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { advanceHumanMerged } from "../dist/phases/release.js";
+import { advanceHumanMerged } from "../dist/phases/implement.js";
 import { setCodeHost } from "../dist/plugins/registry.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
@@ -33,10 +34,11 @@ const repoConfig = {
 const config = { techLeadPath: "/x", srePath: "/x", qaPath: "/x", emRepoPath: "/x", qaRepos: [], paperclip: { enabled: false } };
 const issue = (number, ...labels) => ({ number, title: "t", labels: labels.map((name) => ({ name })) });
 
-function setup(merged, { fail = false } = {}) {
+function setup(open, merged, { fail = false } = {}) {
   const asked = [];
   setCodeHost({
     hasLabel: (i, n) => i.labels.some((l) => l.name === n),
+    getOpenIssues: async () => open,
     findIssuesMergedToBase: async (_c, cands) => {
       asked.push(cands);
       if (fail) throw new Error("boom");
@@ -46,12 +48,12 @@ function setup(merged, { fail = false } = {}) {
   writeFileSync(GH_LOG, "");
   return asked;
 }
-const run = (issues, unsigned) => advanceHumanMerged(new ForemanRuntime(), repoConfig, config, issues, unsigned, logger);
+const run = (cfg = config) => advanceHumanMerged(new ForemanRuntime(), repoConfig, cfg, logger);
 const edits = () => readFileSync(GH_LOG, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 
-test("an unsigned person-built issue with no lifecycle label, whose PR merged, is advanced with alreadyMerged", async () => {
-  const asked = setup([1]);
-  assert.deepEqual(await run([issue(1, "approved-for-human")], [1]), [1]);
+test("a person-built issue with no lifecycle label, whose PR merged, is advanced to pr merged with no release PR present", async () => {
+  const asked = setup([issue(1, "approved-for-human")], [1]);
+  assert.deepEqual(await run(), [1]);
   assert.deepEqual(asked, [[1]]);
   const e = edits();
   assert.equal(e.length, 1);
@@ -59,22 +61,29 @@ test("an unsigned person-built issue with no lifecycle label, whose PR merged, i
   assert.ok(e[0].includes("pr merged"), `adds pr merged: ${e[0]}`);
 });
 
-test("an unmerged one is not advanced", async () => {
-  setup([]);
-  assert.deepEqual(await run([issue(2, "approved-for-human")], [2]), []);
+test("an unmerged one is unchanged", async () => {
+  setup([issue(2, "approved-for-human")], []);
+  assert.deepEqual(await run(), []);
   assert.deepEqual(edits(), []);
 });
 
-test("one with a lifecycle label, or without approved-for-human, or not unsigned, is never asked about", async () => {
-  const asked = setup([3, 4, 6]);
-  assert.deepEqual(await run([issue(3, "approved-for-human", "pr merged"), issue(4, "approved"), issue(6, "approved-for-human")], [3, 4]), []);
+test("with no verifier nothing is read or changed", async () => {
+  const asked = setup([issue(3, "approved-for-human")], [3]);
+  assert.deepEqual(await run({ ...config, srePath: undefined }), []);
   assert.deepEqual(asked, []);
   assert.deepEqual(edits(), []);
 });
 
-test("a read error advances nothing", async () => {
-  setup([5], { fail: true });
-  assert.deepEqual(await run([issue(5, "approved-for-human")], [5]), []);
+test("a lookup error advances nothing", async () => {
+  setup([issue(5, "approved-for-human")], [5], { fail: true });
+  assert.deepEqual(await run(), []);
+  assert.deepEqual(edits(), []);
+});
+
+test("an issue with a lifecycle label, or without approved-for-human, is never asked about", async () => {
+  const asked = setup([issue(6, "approved-for-human", "pr merged"), issue(7, "approved"), issue(8, "approved-for-human", "pr approved")], [6, 7, 8]);
+  assert.deepEqual(await run(), []);
+  assert.deepEqual(asked, []);
   assert.deepEqual(edits(), []);
 });
 
