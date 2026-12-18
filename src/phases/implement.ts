@@ -453,7 +453,7 @@ export async function advanceHumanMerged(rt: ForemanRuntime, repoConfig: RepoCon
   try {
     const lifecycle = new Set<string>(Object.values(repoConfig.lifecycleLabels));
     const candidates = (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, repoLogger))
-      .filter((i) => codeHost().hasLabel(i, HUMAN_LANE_LABEL) && !i.labels.some((l) => lifecycle.has(l.name)))
+      .filter((i) => i.labels.some((l) => l.name.toLowerCase() === HUMAN_LANE_LABEL) && !i.labels.some((l) => lifecycle.has(l.name)))
       .map((i) => i.number);
     if (candidates.length === 0) return [];
     const merged = await codeHost().findIssuesMergedToBase(repoConfig, candidates, repoLogger);
