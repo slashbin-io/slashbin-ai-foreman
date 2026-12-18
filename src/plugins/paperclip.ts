@@ -97,7 +97,7 @@ export class PaperclipPlugin implements ForemanPlugin {
       logger,
       { ...config.lifecycleLabels, shippedDark: config.github.shippedDarkLabel },
       // A card's block (reason, holder, stage, ruling) outlives a restart, in its repo's own record.
-      createCardBlockStore(() => this.repos, this.stores.records, this.stores.legacy),
+      createCardBlockStore(() => this.repos, this.stores.records, this.stores.legacy, (m) => logger.warn(m)),
       config.paperclip.registryUrl
         ? createRepoIdentity({ url: config.paperclip.registryUrl, apiKey: config.paperclip.registryApiKey })
         : undefined,
