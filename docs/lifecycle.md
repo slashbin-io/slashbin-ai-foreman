@@ -72,7 +72,7 @@ Every state change the Foreman makes. *From* is the state the caller knows the i
 | `queue` | new | queued | `approved` | Held behind an open feature PR on the same branch; builds once that PR merges or closes. |
 | `implemented` | new | inReview | `inReview` | An implement session (or a reconciliation, or orphan adoption) opened the PR. |
 | `alreadyApproved` | new | approved | `pendingVerification` | Implement found the work already merged and there is no verify stage. |
-| `alreadyMerged` | new | merged | `merged` | Implement found the work already merged; dev verification is next. |
+| `alreadyMerged` | new | merged | `merged` | Implement, or the release stage for a person-built issue, found the work already merged; dev verification is next. |
 | `reviewApproved` | inReview | approved | `pendingVerification` | The review approved and merged, and there is no verify stage. |
 | `reviewMerged` | inReview | merged | `merged` | The review approved and merged (qaBeforeMerge on: after QA passed the approved head); dev verification is next. |
 | `changesRequested` | inReview | changesRequested | `changesRequested` | The review asked for changes, its CI is red, QA failed the approved head (qaBeforeMerge on), or a stranded changes-requested verdict is caught up. |
