@@ -393,21 +393,27 @@ async function withdrawStaleUnlinkedFixes(rt: ForemanRuntime, repoConfig: RepoCo
 }
 
 /**
- * Release each `dead-zone` hold whose issue has left the dead zone: it now carries `pr merged` or a later lifecycle label
- * (`pr approved`, `ready for prod release`, `release pending`). Reconcile raises the hold when recovery's label write fails,
- * but a later recovery that succeeds is only a transition, so the hold stood on a card the verify stage had already moved
- * on: the EM was asked about it four times and a `handoff-gave-up` stall opened on nothing (2026-12-17). Same release as a closed PR's hold: `unblocked` when no other blocker stands, else only this question
- * is dropped. An unreadable board keeps the hold.
+ * Release each reconcile `dead-zone` hold whose issue has left the dead zone: it now carries `pr merged` or a later lifecycle
+ * label (`pr approved`, `ready for prod release`, `release pending`, `prod verification held`, `ready to close`). Reconcile
+ * raises the hold when recovery's label write fails, but a later recovery that succeeds is only a transition, so the hold
+ * stood on a card the verify stage had already moved on: the EM was asked about it four times and a `handoff-gave-up` stall
+ * opened on nothing (2026-12-17). Same release as a closed PR's hold: `unblocked` when no other blocker stands, else only
+ * this question is dropped. The give-up stall opened on this question resolves here too, in the same pass: the sweep below
+ * resolves a give-up stall only when no question at all stands unanswered, and the stage the card moved to may raise its own.
+ *
+ * The release stage raises `dead-zone` as well, for a release read that keeps failing (`noteReleaseRead`); that hold's
+ * premise is `releaseReadHeld`, which only a working read clears, so an issue still carrying it is never released here.
+ * An unreadable board keeps the hold.
  */
 async function releaseLeftDeadZones(rt: ForemanRuntime, repoConfig: RepoConfig, issues: Awaited<ReturnType<CodeHost["getOpenIssues"]>> | null, loaded: IssueRecords, log: Logger): Promise<void> {
   if (!issues) return;
   const labels = repoConfig.lifecycleLabels;
-  const onward = [labels.prMerged, labels.prApproved, labels.readyForProd, labels.releasePending].filter(Boolean);
+  const onward = [labels.prMerged, labels.prApproved, labels.readyForProd, labels.releasePending, labels.prodVerifyHeld, labels.readyToClose].filter(Boolean);
   const byNumber = new Map(issues.map((i) => [i.number, i]));
   for (const [n, r] of loaded.records) {
     const table = r.unstick ?? {};
     const key = unstickKey(n, "dead-zone");
-    if (!table[key]) continue;
+    if (!table[key] || r.releaseReadHeld) continue;
     const issue = byNumber.get(n);
     if (!issue || !onward.some((l) => codeHost().hasLabel(issue, l))) continue;
     const gaveUp = unstickKey(n, "stalled", "handoff-gave-up");
@@ -416,11 +422,20 @@ async function releaseLeftDeadZones(rt: ForemanRuntime, repoConfig: RepoConfig, 
       if (!await mutate(rt, repoConfig, n, (t) => { delete t[key]; })) continue;
       delete r.unstick?.[key];
       log.info(`#${n}: the dead-zone hold is dropped — the issue has advanced; another hold still stands`);
-      continue;
+    } else {
+      await emit(rt, { kind: "unblocked", item: itemOf(repoConfig, n), reason: "unblocked: the issue left the dead zone (its lifecycle label moved on) — the dead-zone hold is over" }, repoConfig, log);
+      delete r.unstick;
+      log.info(`#${n}: released — the issue left the dead zone`);
     }
-    await emit(rt, { kind: "unblocked", item: itemOf(repoConfig, n), reason: "unblocked: the issue left the dead zone (its lifecycle label moved on) — the dead-zone hold is over" }, repoConfig, log);
-    delete r.unstick;
-    log.info(`#${n}: released — the issue left the dead zone`);
+    const stall = unresolvedStalls(r.stalls).find((st) => st.cause === "handoff-gave-up");
+    if (!stall || !stall.nextAction.startsWith("take dead-zone:")) continue;
+    try {
+      if (await resolveStall(rt, repoConfig, n, "handoff-gave-up", new Date().toISOString())) {
+        r.stalls = { ...r.stalls, "handoff-gave-up": { ...stall, state: "resolved", resolvedAt: new Date().toISOString() } };
+      }
+    } catch (err) {
+      log.warn(`Could not resolve the dead-zone give-up stall on #${n}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 

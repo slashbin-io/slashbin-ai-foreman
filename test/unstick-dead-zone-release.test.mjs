@@ -13,6 +13,7 @@ import { addObserver, drainObservers } from "../dist/work-source.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
 import { memoryRecords, recordOf } from "./issue-records.mjs";
+import { report as reportStall } from "../dist/stall-clock.js";
 
 const ITEM = 90;
 await startAgentPlugins();
@@ -43,7 +44,7 @@ async function world(labels, holds) {
 const a = process.argv.slice(2);
 if (a[0] === "unstick") { fs.appendFileSync(${JSON.stringify(calls)}, a.join(" ") + "\\n"); process.exit(1); }
 console.log("[]");`);
-  const repo = { name: "host", githubRepo: "o/host", repoPath: em, lifecycleLabels: { prMerged: "pr merged", prApproved: "pr approved", readyForProd: "ready for prod release", releasePending: "release pending" } };
+  const repo = { name: "host", githubRepo: "o/host", repoPath: em, lifecycleLabels: { prMerged: "pr merged", prApproved: "pr approved", readyForProd: "ready for prod release", releasePending: "release pending", prodVerifyHeld: "prod verification held", readyToClose: "ready to close" } };
   const config = { emRepoPath: em, sessionEnv: [], repos: [repo], unstickEscalationOwner: "owner-login", backoff: { verifyRetry: { maxAttempts: 3 }, handoff: { baseMs: 1, capMs: 1, factor: 1, maxRecalls: 1 } } };
   const rt = new ForemanRuntime();
   for (const h of holds) {
@@ -51,6 +52,7 @@ console.log("[]");`);
     else assert.equal(await rt.handoffs.noteStuck(repo, ITEM, h.kind, h.reason), true);
   }
   return {
+    rt, repo,
     pass: async (i) => { dropIssueSnapshot("o/host"); await sleep(5); resetDecomposeThrottle(); const n = await tryUnstick(rt, repo, config, logger, i, { comment: () => {} }); await drainObservers(); return n; },
     calls: () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").length : 0),
     questions: async () => Object.keys((await recordOf(rt, repo, ITEM)).unstick ?? {}),
@@ -70,7 +72,7 @@ test("an issue still in the dead zone keeps its hold and the EM is asked", async
 const noDeadZone = (qs) => qs.filter((q) => q.includes("dead-zone"));
 
 test("an issue that moved on releases its dead-zone hold: the card is unblocked", async () => {
-  for (const label of ["pr merged", "pr approved", "ready for prod release", "release pending"]) {
+  for (const label of ["pr merged", "pr approved", "ready for prod release", "release pending", "prod verification held", "ready to close"]) {
     const w = await world(["approved", label], [{ kind: "dead-zone", reason: DEAD }]);
     await w.pass(1);
     assert.deepEqual(noDeadZone(await w.questions()), [], label);
@@ -91,5 +93,34 @@ test("another blocker on the issue: only the dead-zone hold is dropped, the card
   const qs = await w.questions();
   assert.deepEqual(noDeadZone(qs), []);
   assert.ok(qs.includes(`${ITEM}:verify-held`));
+  assert.equal(w.unblocked().length, 0);
+});
+
+// With the stall clock on: the give-up stall opened on the dead-zone question resolves in the same pass that releases the
+// hold, even though the stage the card moved to (`pr approved`) raises its own release-gate question.
+test("stall clock on: the dead-zone give-up stall resolves in the same pass as the release", async () => {
+  const prev = process.env.FOREMAN_STALL_CLOCK;
+  process.env.FOREMAN_STALL_CLOCK = "1";
+  try {
+    const w = await world(["approved", "pr approved"], [{ kind: "dead-zone", reason: DEAD }]);
+    await reportStall(w.rt, w.repo, { issue: ITEM, cause: "handoff-gave-up", eventAt: new Date(Date.now() - 60_000).toISOString(), affected: [`o/host#${ITEM}`], resolver: "owner-login", nextAction: "take dead-zone: the EM handoff gave up", resumptionCondition: "the dead-zone question stops standing on the issue" });
+    await w.pass(1);
+    assert.deepEqual(noDeadZone(await w.questions()), []);
+    assert.equal(w.unblocked().length, 1);
+    const stall = (await recordOf(w.rt, w.repo, ITEM)).stalls["handoff-gave-up"];
+    assert.equal(stall.state, "resolved");
+    assert.ok(stall.resolvedAt);
+  } finally {
+    if (prev === undefined) delete process.env.FOREMAN_STALL_CLOCK; else process.env.FOREMAN_STALL_CLOCK = prev;
+  }
+});
+
+// The release stage's own `dead-zone` (a release read that keeps failing) waits for a working read, not for a label: an
+// issue already on `release pending` that still carries `releaseReadHeld` keeps its question and stays blocked.
+test("a release-read dead-zone is kept while its read still fails, whatever the label", async () => {
+  const w = await world(["approved", "release pending"], [{ kind: "dead-zone", reason: "the release read keeps failing" }]);
+  assert.equal(await w.rt.records.updateIssueRecord(w.repo, ITEM, (d) => { d.releaseReadHeld = { error: "gh: 502", firstFailedAt: new Date().toISOString() }; }), true);
+  await w.pass(1);
+  assert.deepEqual(noDeadZone(await w.questions()), [`${ITEM}:dead-zone`]);
   assert.equal(w.unblocked().length, 0);
 });
