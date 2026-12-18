@@ -106,6 +106,8 @@ export class PhaseMemory {
   readonly personBlocked = new Set<string>();
   /** `repo#pr@head` whose fix-forward re-review already gave a verdict (release.ts `blockedHold`): judged once per head per process. */
   readonly fixForwardJudged = new Set<string>();
+  /** `repo#pr` → the blocked issue list a release was last logged as held on (release.ts): logged at info when it changes. */
+  readonly releaseBlockedLogged = new Map<string, string>();
   /** Per repo: when it was last scanned for releases to adopt. */
   readonly lastAdoptScan = new Map<string, number>();
   /** repo → when its next EM QA re-run read is due (verify.ts `QA_RERUN_POLL_MS`). */

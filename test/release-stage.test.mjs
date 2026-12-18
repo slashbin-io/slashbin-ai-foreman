@@ -3066,3 +3066,15 @@ test("the indexed backfill still leaves a blocked issue alone, keeps retryAt, an
   await run(2);
   for (const n of nums) assert.equal(waitNotes(n).length, n === blockedIssue ? 0 : 1, `#${n} is not told again`);
 });
+
+test("a release held by a `blocked` card says so at info, once per change of the blocked set", async () => {
+  world(pending(), { approve: { exit: 4, out: "head moved since the review" } });
+  assert.equal(await run(), true);
+  rt = withFreshMemory(rt);
+  const cap = captureLogger();
+  assert.equal(await tryRelease(rt, repo, config, cap, 2), false);
+  assert.equal(await tryRelease(rt, repo, config, cap, 3), false);
+  const held = cap.at("info").filter((m) => /not deploying while #5, #6 carry `blocked`/.test(m));
+  assert.equal(held.length, 1, "named once, not every pass");
+  assert.equal(agentCalls().length, 1, "the SRE never runs");
+});
