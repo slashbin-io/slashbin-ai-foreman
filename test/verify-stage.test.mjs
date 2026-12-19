@@ -363,3 +363,14 @@ test("correctionMerged releases verify-held and verify-exhausted only, and has a
   assert.equal(passingCheck("verify-held", { correctionMerged: undefined }), null);
   assert.equal(passingCheck("verify-no-pr", { correctionMerged: true }), null);
 });
+
+// Seen 2026-12-18: the spec edit made while filing a corrective released the charged hold, the
+// unchanged code failed again, and each new hold re-called the EM. An unmet corrective keeps the hold.
+test("a spec edit releases a charged hold only when no corrective is still open", async () => {
+  const { specEditReleases } = await import("../dist/phases/verify.js");
+  assert.equal(specEditReleases({ kind: "waiting", on: ["#1254"] }), false);
+  assert.equal(specEditReleases({ kind: "fixed", via: ["#1254"] }), true);
+  assert.equal(specEditReleases({ kind: "none" }), true);
+  assert.equal(specEditReleases(undefined), undefined);
+  assert.equal(passingCheck("verify-held", { specEdited: specEditReleases({ kind: "waiting", on: ["#1254"] }) }), null);
+});
