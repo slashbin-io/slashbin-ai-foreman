@@ -698,6 +698,8 @@ export interface CodeHost {
   findQaPendingPr(config: RepoConfig, reviewerLogin: string | undefined, logger: Logger): Promise<QaPendingPr | null>;
   /** The issues among `issueNumbers` that carry `github.blockedLabel` (the EM's hold). */
   blockedAmong(config: RepoConfig, issueNumbers: ReadonlyArray<number>, logger: Logger): Promise<number[]>;
+  /** The issues among `issueNumbers` that `trustedActors` does not allow to start a session (unlisted author or approver, or unreadable). Empty when the repo sets no list. */
+  untrustedAmong(config: RepoConfig, issueNumbers: ReadonlyArray<number>): Promise<number[]>;
   /** The PR's current head SHA. Throws when it cannot be read (EM#1244 f5). */
   readPrHeadSha(config: RepoConfig, prNumber: number, logger: Logger): Promise<string>;
   /** Who opened the PR, and whether the reviewer's current verdict on it requests changes (foreman#135). Throws when it cannot be read. */

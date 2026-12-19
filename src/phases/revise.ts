@@ -66,6 +66,17 @@ export async function tryRevision(
   // The EM's `blocked` label on the PR's issue pauses revise (docs/em-coordination.md §1).
   if (await pausedByBlockedLabel(rt, repoConfig, "revise", prNumber, pending.issueNumbers, revLogger)) return null;
 
+  // `trustedActors` gates every code-writing admission the way implement does: an unlisted author or latest approver,
+  // or a failed read, starts no revise session. Silent: implement's announce is the customer-facing comment.
+  if (repoConfig.trustedActors?.length) {
+    let untrusted: number[];
+    try { untrusted = await codeHost().untrustedAmong(repoConfig, pending.issueNumbers); } catch { untrusted = [...pending.issueNumbers]; }
+    if (untrusted.length > 0) {
+      revLogger.info(`PR #${prNumber}: no revise session, ${untrusted.map((n) => `#${n}`).join(", ")} not filed and approved by a trustedActors account (or unreadable)`);
+      return null;
+    }
+  }
+
   // The head the no-commit streak is keyed on. An unreadable head throws and fails the pass (EM#1244 f5).
   const head = pending.pr.headRefOid ?? await codeHost().readPrHeadSha(repoConfig, prNumber, revLogger);
 

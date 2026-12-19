@@ -410,3 +410,34 @@ test("trustedActors set: an unreadable actor builds nothing and says nothing", a
   assert.equal(posted().length, 0);
   withTrusted(undefined);
 });
+
+test("trustedActors set: an unlisted author approved by a trusted account does not build; one comment says the EM will file it anew", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: labelBy("trusted-one") });
+  authoredBy("outsider");
+  withTrusted(["trusted-one", "em-bot"]);
+  assert.deepEqual(await eligible(await connector("au1")), []);
+  assert.deepEqual(await eligible(await connector("au1")), [], "second cycle");
+  assert.deepEqual(await eligible(await connector("au2")), [], "after a restart");
+  assert.equal(posted().length, 1, "exactly one comment");
+  assert.match(posted()[0].body, /filed by @outsider/);
+  assert.match(posted()[0].body, /file it to Slashbin's standard as a new issue/);
+  assert.doesNotMatch(posted()[0].body, /re-approve/);
+  assert.deepEqual(fileState().board[0].labels, [{ name: "approved" }], "no blocked label");
+  authoredBy("TRUSTED-ONE");
+  assert.deepEqual(await eligible(await connector("au3")), [7], "a listed author with a listed approver builds");
+  withTrusted(undefined);
+});
+
+test("trustedActors set: an unreadable author builds nothing and says nothing", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: labelBy("trusted-one"), authorError: true });
+  withTrusted(["trusted-one"]);
+  assert.deepEqual(await eligible(await connector("au4")), []);
+  assert.deepEqual(await eligible(await connector("au4")), []);
+  assert.equal(posted().length, 0);
+  setState({ authorError: false });
+  authoredBy("trusted-one");
+  assert.deepEqual(await eligible(await connector("au5")), [7], "retried next cycle");
+  withTrusted(undefined);
+});

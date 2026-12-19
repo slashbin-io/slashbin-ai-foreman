@@ -502,6 +502,11 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   async deadZoneResolve(config: RepoConfig, issueNumber: number, verdict: "pass" | "fail" | "merged", logger: Logger): Promise<boolean> {
     const { prUnderReview, prPendingActions } = config.lifecycleLabels;
     // "merged": no verdict here — hand the issue to the verify stage (EM#441).
+    // `trustedActors`: recovery never advances an untrusted (or unreadable) issue to `pr pending actions`, the stage revise admits.
+    if (verdict === "fail" && config.trustedActors?.length && await trustGate(config, issueNumber, await this.identity.login(config.repoPath)) !== null) {
+      logger.info(`Dead-zone resolve skipped for #${issueNumber} — its author or approver is not a trustedActors account (or unreadable)`);
+      return false;
+    }
     const nextLabel = config.lifecycleLabels[verdict === "pass" ? "prApproved" : verdict === "merged" ? "prMerged" : "prPendingActions"];
     try {
       // Remove only what is actually present. `gh` errors on removing an absent

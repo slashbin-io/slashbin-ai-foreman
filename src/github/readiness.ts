@@ -344,3 +344,15 @@ export async function trustGate(config: RepoConfig, num: number, self?: string):
     return "unreadable";
   }
 }
+
+/**
+ * The issues among `nums` that may NOT start a code-writing session under `trustedActors`: an unlisted author or
+ * latest approver, or either read failing (unreadable blocks). Empty when the repo sets no list. The one gate every
+ * revise admission shares with implement (`trustGate`).
+ */
+export async function untrustedAmong(config: RepoConfig, nums: ReadonlyArray<number>, self?: string): Promise<number[]> {
+  if (!config.trustedActors?.length) return [];
+  const out: number[] = [];
+  for (const n of nums) if (await trustGate(config, n, self) !== null) out.push(n);
+  return out;
+}
