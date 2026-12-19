@@ -283,7 +283,7 @@ const CM_REPO = {
 const CM_CONFIG = { qaRepos: [], stages: [], paperclip: { enabled: false }, backoff: DEFAULT_BACKOFF, qaGate: false };
 
 /** One verify pass over issue 407 (PR 408), held with `reason`; `correctors` are the issues the code host says correct it, `merged` the merged PRs by issue. */
-async function correctionPass({ reason = "acceptance-not-verified", attempts = VERIFY_MAX_ATTEMPTS, correctors = [436], merged = {}, correctorsThrow = false }) {
+async function correctionPass({ reason = "acceptance-not-verified", attempts = VERIFY_MAX_ATTEMPTS, correctors = [436], merged = {}, correctorsThrow = false, editedAt = null, fixForward }) {
   resetRegistryForTests();
   const rt = new ForemanRuntime();
   const store = new InMemoryRecordStore();
@@ -309,7 +309,8 @@ async function correctionPass({ reason = "acceptance-not-verified", attempts = V
       forgetOpenPrs: () => {},
       correctorsOf: async () => { if (correctorsThrow) throw new Error("422"); return correctors; },
       foreignBlockerClosedSince: async () => false,
-      issueLastEditedAt: async () => null,
+      issueLastEditedAt: async () => editedAt,
+      ...(fixForward ? { fixForwardOf: async () => fixForward } : {}),
     }[k];
     return impl ?? (async () => { throw new Error(`unexpected code host call: ${String(k)}`); });
   } }));
@@ -362,6 +363,17 @@ test("correctionMerged releases verify-held and verify-exhausted only, and has a
   assert.equal(passingCheck("verify-held", { correctionMerged: true }), "correctionMerged");
   assert.equal(passingCheck("verify-held", { correctionMerged: undefined }), null);
   assert.equal(passingCheck("verify-no-pr", { correctionMerged: true }), null);
+});
+
+test("tryVerify: a spec edit after an exhausted charged hold keeps it while the corrective is open, and releases it once none is", async () => {
+  const edit = { correctors: [], editedAt: "2026-11-14T04:00:00Z" };
+  const waiting = await correctionPass({ ...edit, fixForward: { kind: "waiting", on: ["#436"] } });
+  assert.deepEqual(waiting.unblocked, [], "an edit while the corrective is open does not release");
+  assert.deepEqual(waiting.forced, [], "no SRE run");
+  assert.equal(waiting.held?.reason, "acceptance-not-verified", "still held, evidence intact");
+  const none = await correctionPass({ ...edit, fixForward: { kind: "none" } });
+  assert.equal(none.unblocked.length, 1, "with no open corrective the spec edit releases the hold");
+  assert.equal(none.held, undefined);
 });
 
 // Seen 2026-12-18: the spec edit made while filing a corrective released the charged hold, the
