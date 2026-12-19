@@ -130,6 +130,8 @@ cycle). No `blocked` label is added. If the author or approver cannot be read, n
 and nothing is posted. A top-level `trustedActors` is the default for every repo; a repo's own list
 replaces it (an empty repo list opts it out). The Foreman's own login always counts, so the dependency
 batches it files and approves itself (`dependencyPreApproved`) still build; it need not be listed.
+The same rule gates revising a PR: it is checked against the issues that PR itself links (never another pending
+issue), and a PR with no readable link revises nothing. An unlisted linked issue gets the same one comment.
 
 ```json
 {

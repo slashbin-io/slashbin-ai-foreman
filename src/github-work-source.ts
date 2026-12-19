@@ -17,7 +17,7 @@ import { isApprovedUnbuilt } from "./lifecycle.js";
 import { laterStageLabels } from "./github/lifecycle-scan.js";
 import { blockerRef, blockersOf, unmetBlockers } from "./github/blockers.js";
 import { acceptanceVerdict } from "./github/acceptance-gate.js";
-import { announceHold, trustGate, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
+import { announceHold, trustGate, untrustedAmong, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
 import { CardReads, issueStates } from "./github/cards.js";
 import { GitHubRecordStore } from "./github/record-store.js";
 import { ghAsync } from "./github/gh.js";
@@ -502,6 +502,11 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   async deadZoneResolve(config: RepoConfig, issueNumber: number, verdict: "pass" | "fail" | "merged", logger: Logger): Promise<boolean> {
     const { prUnderReview, prPendingActions } = config.lifecycleLabels;
     // "merged": no verdict here — hand the issue to the verify stage (EM#441).
+    // `trustedActors`: recovery never advances an untrusted (or unreadable) issue to `pr pending actions`, the stage revise admits.
+    if (verdict === "fail" && config.trustedActors?.length && (await untrustedAmong(config, [issueNumber], await this.identity.login(config.repoPath))).length > 0) {
+      logger.info(`Dead-zone resolve skipped for #${issueNumber} — its author or approver is not a trustedActors account (or unreadable)`);
+      return false;
+    }
     const nextLabel = config.lifecycleLabels[verdict === "pass" ? "prApproved" : verdict === "merged" ? "prMerged" : "prPendingActions"];
     try {
       // Remove only what is actually present. `gh` errors on removing an absent
