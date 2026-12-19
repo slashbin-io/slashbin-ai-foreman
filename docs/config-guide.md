@@ -116,10 +116,20 @@ override any of: `triggerLabel`, `baseBranch`, `featureBranch`, `productionBranc
 `branchPrefix`, `skillPath`, `revisionSkillPath`, `skillOverlayPath`,
 `revisionSkillOverlayPath`, `prompt`, `model`, `maxTurns`, `maxDurationMs`, `reviewEnabled`, `reviewerLogin`. A repo entry
 also takes keys that have no top-level value: `dependencyPreApproved`
-and `skillSyncSkills` (every per-repo key:
+`trustedActors` and `skillSyncSkills` (every per-repo key:
 [configuration.md](configuration.md#per-repo-entries-repos)). The
 reference marks which fields fall back to a top-level value; other fields apply
 only to the entry that sets them.
+
+`trustedActors` is an optional list of GitHub logins (case-insensitive) the Foreman trusts on that repo.
+Unset or empty, nobody is filtered. When set, an issue builds only if its **author** AND the actor of its
+most recent `approved` label event are both listed; otherwise the Foreman builds nothing and posts one
+comment naming the actor and the list (an unlisted author: the EM will file it as a new issue, and no
+approval changes that; an unlisted approver: an allowed account re-applying `approved` releases it next
+cycle). No `blocked` label is added. If the author or approver cannot be read, nothing builds that cycle
+and nothing is posted. A top-level `trustedActors` is the default for every repo; a repo's own list
+replaces it (an empty repo list opts it out). The Foreman's own login always counts, so the dependency
+batches it files and approves itself (`dependencyPreApproved`) still build; it need not be listed.
 
 ```json
 {

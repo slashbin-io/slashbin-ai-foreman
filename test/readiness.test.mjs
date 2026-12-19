@@ -152,7 +152,10 @@ else if (a[0] === "api" && a[1] === "graphql") {
     nodes: all.slice(start, end) } } } } });
 }
 else if (a[0] === "api" && /\\/dependencies\\/blocked_by$/.test(a[1])) out("[]");
-else if (a[0] === "api" && /^repos\\/example\\/repo\\/issues\\/\\d+$/.test(a[1])) out(S.body);
+else if (a[0] === "api" && /^repos\\/example\\/repo\\/issues\\/\\d+$/.test(a[1])) {
+  if ((a[a.indexOf("--jq") + 1] || "").includes(".user.login")) { if (S.authorError) fail("gh: Server Error (HTTP 500)"); out(S.author === undefined ? "em-bot" : S.author); }
+  else out(S.body);
+}
 else if (a[0] === "api" && a[1].startsWith("repos/o/m/contents/")) {
   if (S.fileError) fail("gh: Server Error (HTTP 500)");
   if (S.fileOnMain) out("sha"); else fail("gh: Not Found (HTTP 404)");
@@ -175,9 +178,10 @@ after(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+let trustedActors;
 function config() {
   const p = join(tmp, "cfg.json");
-  writeFileSync(p, JSON.stringify({ stages: [{ type: "implement" }], repos: [{ name: "ws", repoPath: tmp, githubRepo: "example/repo" }] }));
+  writeFileSync(p, JSON.stringify({ stages: [{ type: "implement" }], repos: [{ name: "ws", repoPath: tmp, githubRepo: "example/repo", ...(trustedActors ? { trustedActors } : {}) }] }));
   return loadConfig(p);
 }
 
@@ -317,4 +321,92 @@ test("readinessCheck: a hold made only of failed reads is unreadable; a judged u
   const r = await readinessCheck(mixed, (a) => { if (a[1].endsWith("/5")) throw err("gh: Server Error (HTTP 500)"); return "open"; });
   assert.equal(r.unmet.length, 2);
   assert.equal(r.unreadable, false, "one judged unmet predicate makes it a real hold");
+});
+
+// ---- the per-repo trustedActors list: whose `approved` label counts ----
+
+const authoredBy = (author) => setState({ author });
+const OK_BODY = "## Pre-Flight\n- None external.\n\n## Acceptance\n- **Script:** `scripts/x/x-acceptance.mjs`\n";
+const labelBy = (...logins) => logins.map((login) => ({ label: { name: "approved" }, actor: { login } }));
+const withTrusted = (list) => { trustedActors = list; };
+
+test("trustedActors unset or empty: any actor's approved label builds, as before", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: labelBy("stranger") });
+  withTrusted(undefined);
+  assert.deepEqual(await eligible(await connector("ap1")), [7]);
+  withTrusted([]);
+  assert.deepEqual(await eligible(await connector("ap2")), [7]);
+  assert.equal(posted().length, 0);
+  withTrusted(undefined);
+});
+
+test("trustedActors set: an allowed actor builds, case-insensitively, with no comment", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: labelBy("Lead-One") });
+  withTrusted(["lead-one", "em-bot"]);
+  assert.deepEqual(await eligible(await connector("ap3")), [7]);
+  assert.equal(posted().length, 0);
+  withTrusted(undefined);
+});
+
+test("trustedActors set: a disallowed actor does not build; one comment across two cycles and a restart; no blocked label", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: labelBy("outsider"), author: "em-bot" });
+  withTrusted(["trusted-one", "em-bot"]);
+  const c = await connector("ap4");
+  assert.deepEqual(await eligible(c), []);
+  assert.deepEqual(await eligible(c), []);
+  assert.equal(posted().length, 1);
+  const body = posted()[0].body;
+  assert.match(body, /<!-- foreman:readiness-hold trust:\S+ -->/);
+  assert.match(body, /approved by @outsider/);
+  assert.match(body, /only @trusted-one, @em-bot can approve/);
+  assert.match(body, /Slashbin EM will review the request and re-approve/);
+  assert.deepEqual(await eligible(await connector("ap4-restarted")), []);
+  assert.equal(posted().length, 1, "dedupe is on the issue, not memory");
+  assert.deepEqual(fileState().board[0].labels, [{ name: "approved" }], "no blocked label");
+  withTrusted(undefined);
+});
+
+test("trustedActors set: the latest approved label wins (disallowed, then allowed, builds; and the reverse holds)", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: labelBy("outsider") });
+  withTrusted(["trusted-one", "em-bot"]);
+  const c = await connector("ap5");
+  assert.deepEqual(await eligible(c), []);
+  setState({ labeled: labelBy("outsider", "trusted-one") });
+  assert.deepEqual(await eligible(c), [7], "an allowed re-apply releases it next cycle");
+  setState({ labeled: labelBy("trusted-one", "outsider") });
+  assert.deepEqual(await eligible(c), []);
+  withTrusted(undefined);
+});
+
+test("trustedActors set: the Foreman's own login (dependency batches) always builds", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: labelBy("Foreman-Bot") });
+  withTrusted(["trusted-one", "em-bot"]);
+  assert.deepEqual(await eligible(await connector("ap8")), [7]);
+  assert.equal(posted().length, 0);
+  withTrusted(undefined);
+});
+
+test("a top-level trustedActors is the default; a repo's own list overrides it", () => {
+  const p = join(tmp, "cfg2.json");
+  const write = (repo) => { writeFileSync(p, JSON.stringify({ stages: [{ type: "implement" }], trustedActors: ["a"], repos: [{ name: "ws", repoPath: tmp, githubRepo: "example/repo", ...repo }, { name: "w2", repoPath: tmp, githubRepo: "example/two", ...repo, ...(repo.trustedActors ? {} : {}) }] })); return loadConfig(p).repos; };
+  assert.deepEqual([...write({})[0].trustedActors], ["a"]);
+  assert.deepEqual([...write({ trustedActors: ["b"] })[0].trustedActors], ["b"]);
+  assert.equal(write({ trustedActors: [] })[0].trustedActors, undefined, "an empty repo list opts the repo out");
+});
+
+test("trustedActors set: an unreadable actor builds nothing and says nothing", async () => {
+  reset(["approved"], OK_BODY);
+  setState({ labeled: null });
+  withTrusted(["trusted-one", "em-bot"]);
+  assert.deepEqual(await eligible(await connector("ap6")), []);
+  assert.equal(posted().length, 0);
+  setState({ labeled: [] });
+  assert.deepEqual(await eligible(await connector("ap7")), [], "no label event at all: unknown actor");
+  assert.equal(posted().length, 0);
+  withTrusted(undefined);
 });

@@ -486,6 +486,7 @@ Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes
 
 - `name`: The repo's short name: in logs, state, notifications and `--repo <name>`.
 - `dependencyPreApproved`: Owner standing authorization: file this repo's dependency batch issue already carrying the trigger label and the production grant label (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files the batch unapproved, and nothing builds until a person approves it.
+- `trustedActors`: Optional. GitHub logins (case-insensitive) trusted on this repo; unset or empty, no filter. When set, an issue builds only if its author and the actor of its latest `approved` label are both listed (the Foreman's own login always counts); otherwise one comment explains and nothing builds. An unreadable author or actor builds nothing that cycle. A top-level `trustedActors` is the fleet default; a repo's own list replaces it.
 - `skillSyncSkills`: The skills this repo's copy follows when skillSync is on, in place of skillSync.skills. [] opts the repo out of skill sync.
 - `syncOnly`: RETIRED and refused: a human-lane repo (registry lane `human`) is not a Foreman repo. The key is read only so a leftover entry fails config load (see the refinement below) instead of being dropped.
 
