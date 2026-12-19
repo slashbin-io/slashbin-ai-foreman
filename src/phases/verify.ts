@@ -136,6 +136,16 @@ export async function correctionMergedSince(repoConfig: RepoConfig, holder: numb
   return merged.some((m) => Date.parse(m.mergedAt) > since);
 }
 
+/**
+ * Whether a spec edit may release a charged hold, given the held card's blocked-by state (`CodeHost.fixForwardOf`):
+ * not while a blocker is unmet (open, not yet merged); that corrective's merge releases it (`correctionMerged`).
+ * An unreadable blocker list is unknown, and unknown never unblocks.
+ */
+export function specEditReleases(fixForward: { kind: string } | undefined): boolean | undefined {
+  if (!fixForward) return undefined;
+  return fixForward.kind !== "waiting";
+}
+
 export function reopensOnBaseAdvance(reason: string): boolean {
   return reason !== "acceptance-not-verified";
 }
@@ -472,10 +482,16 @@ export async function tryVerify(
     // named wait charges nothing and retries on its own, so it reads nothing.
     const charged = !noPr && ["charge", "decide"].includes(verifyHoldPlan(h.reason).kind);
     const correctionMerged = charged ? await correctionMergedSince(repoConfig, n, h.heldAt, vlog) : undefined;
+    const edited = noPr ? undefined : await issueEditedSince(repoConfig, n, h.heldAt);
+    // A spec edit made while the corrective it waits on is still open does not release a charged hold: the code is
+    // unchanged, so a re-verify fails the same way and re-holds with new evidence, which re-calls the EM
+    // (seen 2026-12-18: the edit that filed a corrective released the hold, three rework-decision calls).
+    const specEdited = charged && edited === true && correctionMerged !== true ? specEditReleases(await codeHost().fixForwardOf(repoConfig, [n]).catch(() => undefined)) : edited;
+    if (edited === true && specEdited !== true) vlog.debug(`#${n}: spec edited, but the corrective it waits on is still open — held until it merges`);
     const ok = noPr
       ? await releaseIfResolved(rt, "verify-no-pr", { mergedPrFound: refs.some((r) => r.issueNumber === n) }, [n], repoConfig, vlog)
       : await releaseIfResolved(rt, kind, {
-        specEdited: await issueEditedSince(repoConfig, n, h.heldAt),
+        specEdited,
         ...(correctionMerged !== undefined ? { correctionMerged } : {}),
         ...(exhausted && reopensOnBaseAdvance(h.reason) ? { baseAdvanced: await baseAdvancedSince(repoConfig, h.heldAt) } : {}),
         // Exhausted on a reason that no longer charges (it joined TOOLING_HOLDS after the
