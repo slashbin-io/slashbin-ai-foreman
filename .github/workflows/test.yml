@@ -22,3 +22,12 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run docs:check
+  secret-scan-selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/secret-scan/install-gitleaks.sh
+      - run: |
+          export PATH="$RUNNER_TEMP/gitleaks-bin:$PATH"
+          scripts/secret-scan/selftest.sh
