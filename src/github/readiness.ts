@@ -344,3 +344,37 @@ export async function trustGate(config: RepoConfig, num: number, self?: string):
     return "unreadable";
   }
 }
+
+/**
+ * The issues among `nums` that may NOT start a code-writing session under `trustedActors`: an unlisted author or
+ * latest approver, or either read failing (unreadable blocks). Empty when the repo sets no list. The one gate every
+ * revise admission shares with implement (`trustGate`). A definite refusal (not an unreadable read) is explained once
+ * on the issue with the same idempotent marker comment implement posts, so an issue already in a lifecycle label gets it.
+ */
+export async function untrustedAmong(config: RepoConfig, nums: ReadonlyArray<number>, self?: string): Promise<number[]> {
+  if (!config.trustedActors?.length) return [];
+  const out: number[] = [];
+  for (const n of nums) {
+    const gate = await trustGate(config, n, self);
+    if (gate === null) continue;
+    out.push(n);
+    if (gate !== "unreadable") {
+      try { await announceHold(config, n, "trust", [gate.did, gate.actor, ...config.trustedActors], self); } catch { /* a comment miss retries next cycle */ }
+    }
+  }
+  return out;
+}
+
+/**
+ * The numbers among `nums` that are issues, never pull requests (a PR body's `See #69` or a commit's `(#69)` names a
+ * PR, which has no `approved` timeline to authorize). Order kept. Throws when any one cannot be read.
+ */
+export async function issuesAmong(config: RepoConfig, nums: ReadonlyArray<number>): Promise<number[]> {
+  const out: number[] = [];
+  for (const n of nums) {
+    const isPr = (await ghAsync(["api", `repos/${config.githubRepo}/issues/${n}`, "--jq", "has(\"pull_request\")"], config.repoPath)).trim();
+    if (isPr !== "true" && isPr !== "false") throw new Error(`#${n}: could not tell an issue from a pull request`);
+    if (isPr === "false") out.push(n);
+  }
+  return out;
+}

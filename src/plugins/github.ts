@@ -191,6 +191,8 @@ export function githubCodeHost(
     findPendingRevisions: reviewQueue.findPendingRevisions,
     findQaPendingPr: async (config, reviewerLogin, logger) => await reviewQueue.findQaPendingPr(config, reviewerLogin, logger, isBuildInFlight),
     blockedAmong: reviewQueue.blockedAmong,
+    issuesAmong: async (config, nums) => await readiness.issuesAmong(config, nums),
+    untrustedAmong: async (config, nums) => config.trustedActors?.length ? await readiness.untrustedAmong(config, nums, await identity.login(config.repoPath)) : [],
     readPrHeadSha: reviewFreshness.readPrHeadSha,
     readPrState: reviewFreshness.readPrState,
     readPrStanding: reviewFreshness.readPrStanding,
