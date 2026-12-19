@@ -17,7 +17,7 @@ import { isApprovedUnbuilt } from "./lifecycle.js";
 import { laterStageLabels } from "./github/lifecycle-scan.js";
 import { blockerRef, blockersOf, unmetBlockers } from "./github/blockers.js";
 import { acceptanceVerdict } from "./github/acceptance-gate.js";
-import { announceHold, trustGate, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
+import { announceHold, trustGate, untrustedAmong, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
 import { CardReads, issueStates } from "./github/cards.js";
 import { GitHubRecordStore } from "./github/record-store.js";
 import { ghAsync } from "./github/gh.js";
@@ -503,7 +503,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
     const { prUnderReview, prPendingActions } = config.lifecycleLabels;
     // "merged": no verdict here — hand the issue to the verify stage (EM#441).
     // `trustedActors`: recovery never advances an untrusted (or unreadable) issue to `pr pending actions`, the stage revise admits.
-    if (verdict === "fail" && config.trustedActors?.length && await trustGate(config, issueNumber, await this.identity.login(config.repoPath)) !== null) {
+    if (verdict === "fail" && config.trustedActors?.length && (await untrustedAmong(config, [issueNumber], await this.identity.login(config.repoPath))).length > 0) {
       logger.info(`Dead-zone resolve skipped for #${issueNumber} — its author or approver is not a trustedActors account (or unreadable)`);
       return false;
     }

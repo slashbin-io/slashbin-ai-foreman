@@ -66,13 +66,22 @@ export async function tryRevision(
   // The EM's `blocked` label on the PR's issue pauses revise (docs/em-coordination.md §1).
   if (await pausedByBlockedLabel(rt, repoConfig, "revise", prNumber, pending.issueNumbers, revLogger)) return null;
 
-  // `trustedActors` gates every code-writing admission the way implement does: an unlisted author or latest approver,
-  // or a failed read, starts no revise session. Silent: implement's announce is the customer-facing comment.
+  // `trustedActors` gates every code-writing admission the way implement does, against the issues THIS PR links to
+  // (findOpenFeaturePR's reading, the one implement uses), never the pending issue the queue happened to pick: an
+  // unrelated trusted issue authorizes nothing. No link, an unreadable link, or any linked issue whose author or latest
+  // approver is unlisted or unreadable starts no session. A definite refusal is explained once on the issue.
   if (repoConfig.trustedActors?.length) {
-    let untrusted: number[];
-    try { untrusted = await codeHost().untrustedAmong(repoConfig, pending.issueNumbers); } catch { untrusted = [...pending.issueNumbers]; }
-    if (untrusted.length > 0) {
-      revLogger.info(`PR #${prNumber}: no revise session, ${untrusted.map((n) => `#${n}`).join(", ")} not filed and approved by a trustedActors account (or unreadable)`);
+    let untrusted: number[] | null = null;
+    let why = "its linked issues could not be established";
+    try {
+      const linked = await codeHost().findOpenFeaturePR(repoConfig, [headBranch]);
+      if (linked && linked.number === prNumber && linked.issueNumbers.length > 0) {
+        untrusted = await codeHost().untrustedAmong(repoConfig, linked.issueNumbers);
+        why = `${untrusted.map((n) => `#${n}`).join(", ")} not filed and approved by a trustedActors account (or unreadable)`;
+      }
+    } catch { /* unreadable: refuse */ }
+    if (untrusted === null || untrusted.length > 0) {
+      revLogger.info(`PR #${prNumber}: no revise session, ${why}`);
       return null;
     }
   }

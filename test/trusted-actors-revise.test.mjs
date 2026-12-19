@@ -60,7 +60,13 @@ const has = (s) => args.join(" ").includes(s);
 const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringify(v));
 if (args[0] === "issue" && args[1] === "list") out([{ number: ${ISSUE}, title: "the issue", labels: w.labels.map((name) => ({ name })) }]);
 else if (args[0] === "pr" && args[1] === "list") out([{ number: ${PR}, url: "https://github.com/${REPO}/pull/${PR}", title: "Build #${ISSUE}", body: "Closes #${ISSUE}", headRefName: "features", baseRefName: "develop" }]);
+else if (args[0] === "pr" && args[1] === "view" && has("number,title,body,commits")) {
+  if (w.linkDown) { process.stderr.write("gh: Server Error (HTTP 500)\\n"); process.exit(1); }
+  out({ number: ${PR}, title: "Build", body: w.prBody ?? "Closes #${ISSUE}", commits: [], headRefOid: w.head, headRefName: "features" });
+}
 else if (args[0] === "pr" && args[1] === "view" && has("headRefOid")) out({ headRefOid: w.head });
+else if (args[0] === "issue" && args[1] === "comment") { w.posted = [...(w.posted ?? []), { body: args[args.indexOf("--body") + 1], author: { login: "foreman-bot" } }]; fs.writeFileSync(${JSON.stringify(F.world)}, JSON.stringify(w)); }
+else if (args[0] === "api" && args[1] === "user") out("foreman-bot");
 else if (args[0] === "pr" && args[1] === "view" && has("--json state")) out({ state: "OPEN" });
 else if (args[0] === "pr" && args[1] === "view" && has("reviews")) out({ reviews: w.reviews ?? [], commits: [{ committedDate: "2026-11-01T19:40:00Z" }] });
 else if (args[0] === "pr" && args[1] === "view") out("{}");
@@ -71,11 +77,14 @@ else if (args[0] === "api" && has("/branches/")) {
   if (left !== undefined) { w.branchOkLeft = left - 1; fs.writeFileSync(${JSON.stringify(F.world)}, JSON.stringify(w)); }
   out(w.head);
 }
-else if (args[0] === "api" && has(".user.login")) { if (w.authorDown) { process.stderr.write("gh: Server Error (HTTP 500)\\n"); process.exit(1); } out(w.author ?? "em-bot"); }
+else if (args[0] === "api" && has(".user.login")) { if (w.authorDown) { process.stderr.write("gh: Server Error (HTTP 500)\\n"); process.exit(1); } const n = (args[1].match(/issues\\/(\\d+)/) || [])[1]; out((w.authors && w.authors[n]) ?? w.author ?? "em-bot"); }
 else if (args[0] === "api" && args[1] === "graphql") {
   if (w.labeledDown) { process.stderr.write("gh: Server Error (HTTP 500)\\n"); process.exit(1); }
-  out({ data: { repository: { issue: { timelineItems: { pageInfo: { hasPreviousPage: false, startCursor: null },
-    nodes: (w.approvers ?? []).map((login) => ({ label: { name: "approved" }, actor: { login } })) } } } } });
+  const q = args[args.indexOf("-f") + 1];
+  const n = (args.find((x) => /^n=/.test(x)) || "").slice(2);
+  if (!q.includes("timelineItems")) out({ data: { repository: { issue: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: w.posted ?? [] } } } } });
+  else out({ data: { repository: { issue: { timelineItems: { pageInfo: { hasPreviousPage: false, startCursor: null },
+    nodes: ((w.approversBy && w.approversBy[n]) ?? w.approvers ?? []).map((login) => ({ label: { name: "approved" }, actor: { login } })) } } } } });
 }
 else if (args[0] === "api" && has("--jq")) out("");
 else out("[]");
@@ -184,4 +193,62 @@ test("recovered revision: dead-zone recovery does not advance an untrusted faile
   world({ approvers: ["lead-one"] });
   assert.equal(await new GitHubIssueConnector().deadZoneResolve(repo, ISSUE, "fail", logger), true);
   assert.ok(readFileSync(F.ghLog, "utf8").includes("issue edit"));
+});
+
+const linkedIssue = (n, o = {}) => ({ prBody: `Closes #${n}`, ...o });
+
+test("linked: a PR whose own linked issue is trusted revises, including after a trusted re-approval", async () => {
+  const config = loadTrusted(["lead-one", "em-bot"]);
+  labelIssue(LABELS.pending);
+  world({ ...linkedIssue(ISSUE), authors: { [ISSUE]: "em-bot" }, approversBy: { [ISSUE]: ["outsider", "lead-one"] } });
+  assert.ok(await pendingPass(config, 1));
+  assert.equal(claudeRuns(), 1);
+});
+
+test("unrelated: a trusted pending issue never authorizes a PR that links another, untrusted issue", async () => {
+  const config = loadTrusted(["lead-one", "em-bot"]);
+  labelIssue(LABELS.pending); // the queue's pending issue (#ISSUE) is trusted
+  world({ ...linkedIssue(1700), authors: { [ISSUE]: "em-bot", 1700: "outsider" }, approversBy: { [ISSUE]: ["lead-one"], 1700: ["lead-one"] } });
+  for (const cycle of [1, 2]) assert.equal(await pendingPass(config, cycle), null);
+  assert.equal(claudeRuns(), 0, "no revise session");
+  // one explanation, on the linked issue, idempotent across cycles
+  const posted = JSON.parse(readFileSync(F.world, "utf8")).posted ?? [];
+  assert.equal(posted.length, 1, "exactly one trust comment across two cycles");
+  assert.match(posted[0].body, /filed by @outsider/);
+  assert.match(readFileSync(F.ghLog, "utf8"), /issue comment 1700 /);
+});
+
+test("unrelated: an untrusted latest approver on the linked issue is explained once and starts no session", async () => {
+  const config = loadTrusted(["lead-one", "em-bot"]);
+  labelIssue(LABELS.pending);
+  world({ ...linkedIssue(1700), authors: { [ISSUE]: "em-bot", 1700: "em-bot" }, approversBy: { [ISSUE]: ["lead-one"], 1700: ["lead-one", "outsider"] } });
+  for (const cycle of [1, 2]) assert.equal(await pendingPass(config, cycle), null);
+  assert.equal(claudeRuns(), 0);
+  const posted = JSON.parse(readFileSync(F.world, "utf8")).posted ?? [];
+  assert.equal(posted.length, 1);
+  assert.match(posted[0].body, /approved by @outsider/);
+});
+
+for (const [name, w] of [
+  ["a PR that links no issue", { prBody: "No issue here" }],
+  ["an unreadable PR-to-issue link", { linkDown: true }],
+]) {
+  test(`unestablished: ${name} starts no session and says nothing`, async () => {
+    const config = loadTrusted(["lead-one", "em-bot"]);
+    labelIssue(LABELS.pending);
+    world({ authors: { [ISSUE]: "em-bot" }, approversBy: { [ISSUE]: ["lead-one"] }, ...w });
+    assert.equal(await pendingPass(config, 1), null);
+    assert.equal(claudeRuns(), 0);
+    assert.equal((JSON.parse(readFileSync(F.world, "utf8")).posted ?? []).length, 0);
+  });
+}
+
+test("recovery: an untrusted failed card gets the one explanation comment and no label move", async () => {
+  const { GitHubIssueConnector } = await import("../dist/github-work-source.js");
+  const config = loadTrusted(["lead-one", "em-bot"]);
+  labelIssue(LABELS.review);
+  world({ approvers: ["outsider"], author: "em-bot" });
+  for (let i = 0; i < 2; i++) assert.equal(await new GitHubIssueConnector().deadZoneResolve(config.repos[0], ISSUE, "fail", logger), false);
+  assert.equal((JSON.parse(readFileSync(F.world, "utf8")).posted ?? []).length, 1);
+  assert.ok(!readFileSync(F.ghLog, "utf8").includes("issue edit"));
 });
