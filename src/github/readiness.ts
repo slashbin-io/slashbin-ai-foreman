@@ -160,7 +160,10 @@ export async function readinessCheck(readiness: Readiness, read: GhRead): Promis
 const MARKER_PREFIX = "<!-- foreman:readiness-hold ";
 
 /** Why an issue is held. Each kind is announced and deduped on its own, so one never suppresses another. */
-export type HoldKind = "readiness" | "acceptance";
+export type HoldKind = "readiness" | "acceptance" | "trust";
+
+/** The hold code the EM map names: the issue was filed, or its `approved` label applied, by an account the repo does not list in `trustedActors`. */
+export const TRUST_HOLD = "untrusted-actor";
 
 /** A short stable digest of a reason, so the marker never carries issue text. */
 function reasonKey(reason: string): string {
@@ -179,11 +182,24 @@ function markerKey(kind: HoldKind, reasons: string[]): string {
 function kindOf(comment: string | undefined): HoldKind | undefined {
   const m = comment?.match(/<!-- foreman:readiness-hold (\S+) -->/);
   if (!m) return undefined;
+  if (m[1].startsWith("trust:")) return "trust";
   return m[1].startsWith("acceptance:") ? "acceptance" : "readiness";
 }
 
 /** The comment announcing a hold. Carries the marker that dedupes it. */
 export function holdComment(kind: HoldKind, reasons: string[], approver: string): string {
+  if (kind === "trust") {
+    // reasons = [what the actor did ("filed" | "approved"), the actor, ...the logins this repo trusts]
+    const [did, actor, ...allowed] = reasons;
+    const list = allowed.map((a) => `@${a}`).join(", ");
+    const head = did === "filed"
+      ? `Not building this card: it was filed by @${actor}, and on this repo only issues filed by ${list} are built. An \`approved\` label from anyone does not change that.`
+      : `Not building this card yet: it was approved by @${actor}, and on this repo only ${list} can approve a build.`;
+    const tail = did === "filed"
+      ? "The Slashbin EM will review the request and file it to Slashbin's standard as a new issue; this one will not be built."
+      : "The Slashbin EM will review the request and re-approve it. Re-applying the `approved` label from a trusted account releases it on the next cycle; nothing else is needed.";
+    return [`${MARKER_PREFIX}${markerKey(kind, reasons)} -->`, head, "", tail].join("\n");
+  }
   const lead = kind === "readiness"
     ? "Holding this issue: its Pre-Flight readiness block is not met yet."
     : "Holding this issue: it cannot be built until its body says how the work is accepted.";
@@ -268,6 +284,10 @@ export async function announceHold(config: RepoConfig, num: number, kind: HoldKi
           c.author?.login?.toLowerCase() === self && c.body?.includes(MARKER_PREFIX) && kindOf(c.body) === kind ? c.body : undefined)
       : undefined;
     if (announcesReason(lastHold, reasons, kind)) return true;
+    if (kind === "trust") {
+      await commentOnIssue(config, num, holdComment(kind, reasons, reasons[0] ?? "unknown"));
+      return true;
+    }
     const approver = await findLatest<LabeledNode, string>(config, num, LABELED_QUERY, "timelineItems", (e) =>
       e.label?.name === config.triggerLabel && e.actor?.login ? e.actor.login : undefined) ?? "unknown";
     await commentOnIssue(config, num, holdComment(kind, reasons, approver));
@@ -290,4 +310,37 @@ export async function readIssueState(config: RepoConfig, repo: string, num: numb
 /** The issue body, live. Throws on a gh failure. */
 export async function readIssueBody(config: RepoConfig, num: number): Promise<string> {
   return await memoRead(`issuebody:${config.githubRepo}#${num}`, () => ghAsync(["api", `repos/${config.githubRepo}/issues/${num}`, "--jq", ".body // \"\""], config.repoPath));
+}
+
+/** The login that applied `config.triggerLabel` most recently; undefined if it never was or the actor is unknown. Throws on a read failure. */
+export async function latestApprover(config: RepoConfig, num: number): Promise<string | undefined> {
+  return await findLatest<LabeledNode, string>(config, num, LABELED_QUERY, "timelineItems", (e) =>
+    e.label?.name === config.triggerLabel ? (e.actor?.login ?? "") : undefined) || undefined;
+}
+
+/** The login that filed issue `num`. Throws on a read failure. */
+async function issueAuthor(config: RepoConfig, num: number): Promise<string | undefined> {
+  return (await ghAsync(["api", `repos/${config.githubRepo}/issues/${num}`, "--jq", ".user.login // \"\""], config.repoPath)).trim() || undefined;
+}
+
+/**
+ * The trust gate. null when the repo sets no `trustedActors`, or the issue's author AND the latest `approved` actor
+ * are each listed (case-insensitive) or the Foreman itself (it files and approves dependency batches);
+ * `{ did, actor }` for the first one who is not (the author is checked first); "unreadable" when either could not be
+ * read (no build this cycle, no comment).
+ */
+export async function trustGate(config: RepoConfig, num: number, self?: string): Promise<null | { did: "filed" | "approved"; actor: string } | "unreadable"> {
+  const allowed = new Set((config.trustedActors ?? []).map((a) => a.toLowerCase()));
+  if (!allowed.size) return null;
+  if (self) allowed.add(self.toLowerCase());
+  try {
+    const author = await issueAuthor(config, num);
+    if (!author) return "unreadable";
+    if (!allowed.has(author.toLowerCase())) return { did: "filed", actor: author };
+    const actor = await latestApprover(config, num);
+    if (!actor) return "unreadable";
+    return allowed.has(actor.toLowerCase()) ? null : { did: "approved", actor };
+  } catch {
+    return "unreadable";
+  }
 }
