@@ -17,7 +17,7 @@ import { isApprovedUnbuilt } from "./lifecycle.js";
 import { laterStageLabels } from "./github/lifecycle-scan.js";
 import { blockerRef, blockersOf, unmetBlockers } from "./github/blockers.js";
 import { acceptanceVerdict } from "./github/acceptance-gate.js";
-import { announceHold, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
+import { announceHold, trustGate, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
 import { CardReads, issueStates } from "./github/cards.js";
 import { GitHubRecordStore } from "./github/record-store.js";
 import { ghAsync } from "./github/gh.js";
@@ -768,6 +768,12 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
    * readiness, then acceptance. `unreadable`: the hold is a failed read, not a judged precondition.
    */
   private async holdOf(config: RepoConfig, num: number): Promise<{ hold: string | null; announce: { kind: HoldKind; reasons: string[] } | null; unreadable: boolean }> {
+    const gate = await trustGate(config, num, await this.identity.login(config.repoPath));
+    if (gate === "unreadable") return { hold: "its author or approver could not be read", announce: null, unreadable: true };
+    if (gate) {
+      const reasons = [gate.did, gate.actor, ...(config.trustedActors ?? [])];
+      return { hold: `${gate.did} by @${gate.actor}, not one of ${(config.trustedActors ?? []).join(", ")}`, announce: { kind: "trust", reasons }, unreadable: false };
+    }
     try {
       const unmet = unmetBlockers(await blockersOf(config.githubRepo, num, config.repoPath), config.lifecycleLabels);
       if (unmet.length) return { hold: `blocked by ${unmet.map((b) => blockerRef(b, config.githubRepo)).join(", ")} until it merges`, announce: null, unreadable: false };
@@ -801,6 +807,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       this.blockerHoldAnnounced.delete(key);
       this.holdCommented.delete(`${key}|readiness`);
       this.holdCommented.delete(`${key}|acceptance`);
+      this.holdCommented.delete(`${key}|trust`);
       return false;
     }
     if (announce?.kind === "acceptance") held.push({ item: { issueNumber: num, repo: config.githubRepo }, reason: hold });

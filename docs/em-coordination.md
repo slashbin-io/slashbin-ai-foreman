@@ -156,7 +156,13 @@ retried on `backoff.releaseRetry` (5 min → 2 h) — wait.
   other account ever applied) is never retried, and neither are `merge-refused-repeatedly` and
   `merge-blocked-check`. A re-check that ends in a Tech Lead refusal, `merge-refused-repeatedly` or `merge-blocked-check` puts `blocked` back and ends the timed retry (the record is deleted: a person decides). An `owner-hold` or a transient failure puts `blocked` back and keeps the record. A `predeploy-stop` raised before this record existed has none: lift it by hand once.
 
-Build-side refusals (no card move; one comment each): a missing or invalid `## Acceptance`,
+Build-side refusals (no card move; one comment each): an issue filed by, or approved by, an account the repo's `trustedActors` list does not name (hold
+`untrusted-actor`; one comment names the actor and the list; no `blocked` label and no block to lift:
+waiting for a trusted account is the hold). An unlisted **author** never builds, whoever approves it: file
+the request as a new issue to Slashbin's standard. An unlisted **approver** is released by re-approving
+(a trusted account re-applying `approved` releases it next cycle). A failed author or approver read builds
+nothing and says nothing until it succeeds),
+a missing or invalid `## Acceptance`,
 an unmet Pre-Flight readiness fence, an unmerged blocked-by link (silent), a dead blocker
 (closed with no PR: dependents are blocked and the EM is told). Each needs the spec or the
 blocker fixed, then nothing — the next poll picks it up.

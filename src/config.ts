@@ -94,6 +94,8 @@ const repoEntrySchema = z.object({
   // (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files
   // the batch unapproved, and nothing builds until a person approves it.
   dependencyPreApproved: z.boolean().optional(),
+  // GitHub logins (case-insensitive) whose `approved` label counts on this repo. Unset or empty: any actor's does.
+  trustedActors: z.array(z.string().min(1)).optional(),
   // The skills this repo's copy follows when skillSync is on, in place of
   // skillSync.skills. [] opts the repo out of skill sync.
   skillSyncSkills: z.array(z.string()).optional(),
@@ -447,6 +449,8 @@ export const configSchema = z.object({
   // so a missing login can suppress a review but never loop one. Per-repo
   // override supported.
   reviewerLogin: z.string().optional(),
+  // Fleet default for the per-repo `trustedActors`; a repo's own list replaces it. Unset or empty: any actor's counts.
+  trustedActors: z.array(z.string().min(1)).optional(),
 
   // --- Pipeline ---
 
@@ -605,6 +609,8 @@ export interface RepoConfig {
   reviewerLogin?: string;
   // File the dependency batch issue pre-approved. Per-repo opt-in, default false.
   dependencyPreApproved: boolean;
+  /** Logins whose `approved` label counts here (case-insensitive); undefined or empty: any actor's. */
+  trustedActors?: readonly string[];
   /** The fleet-wide Dependabot selection — the global value. */
   dependabot: DependabotConfig;
   /** The metrics observer's settings — the global value. */
@@ -926,6 +932,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     reviewMaxDurationMs: process.env.AI_AGENT_REVIEW_MAX_DURATION_MS ?? fileConfig.reviewMaxDurationMs,
     reviewAllowedTools: fileConfig.reviewAllowedTools,
     reviewerLogin: fileConfig.reviewerLogin,
+    trustedActors: fileConfig.trustedActors,
     reviewLabelReconcile: process.env.AI_AGENT_REVIEW_LABEL_RECONCILE ?? fileConfig.reviewLabelReconcile,
     lifecycleLabels: fileConfig.lifecycleLabels,
     stages: fileConfig.stages,
@@ -1018,6 +1025,7 @@ export function loadConfig(configPath?: string): AgentConfig {
         reviewEnabled: entry.reviewEnabled ?? parsed.reviewEnabled,
         reviewerLogin: entry.reviewerLogin ?? parsed.reviewerLogin,
         dependencyPreApproved: entry.dependencyPreApproved ?? false,
+        ...((entry.trustedActors ?? parsed.trustedActors)?.length ? { trustedActors: Object.freeze([...(entry.trustedActors ?? parsed.trustedActors)!]) } : {}),
         ...(entry.skillSyncSkills ? { skillSyncSkills: Object.freeze([...entry.skillSyncSkills]) } : {}),
         ...globals,
       };
@@ -1053,6 +1061,7 @@ export function loadConfig(configPath?: string): AgentConfig {
       maxDurationMs: parsed.maxDurationMs,
       reviewEnabled: parsed.reviewEnabled,
       reviewerLogin: parsed.reviewerLogin,
+      ...(parsed.trustedActors?.length ? { trustedActors: Object.freeze([...parsed.trustedActors]) } : {}),
       dependencyPreApproved: false,
       ...globals,
     }];

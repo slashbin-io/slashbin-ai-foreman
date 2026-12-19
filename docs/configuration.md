@@ -412,6 +412,12 @@ Type: string · Default: none · Per repo: yes, falls back to this value
 
 GitHub login the review runs as — used by the freshness guard to detect a review already posted for the current PR head (avoids re-review loops). No default. Unset, the guard counts a verdict by ANY reviewer as current, so a missing login can suppress a review but never loop one. Per-repo override supported.
 
+### `trustedActors`
+
+Type: string[] · Default: none · Per repo: yes
+
+Fleet default for the per-repo `trustedActors`; a repo's own list replaces it. Unset or empty: any actor's counts.
+
 ## Pipeline
 
 ### `lifecycleLabels`
