@@ -46,7 +46,7 @@ export async function tryRevision(
   // implement is gated on "no pending revision", so #412 could not build either.
   // Clearing `pr pending actions` for one pass now resets it, as the comment on
   // `rt.memory.revisionEscalated` always claimed.
-  const pending = await codeHost().findPendingRevisions(repoConfig, revLogger);
+  let pending = await codeHost().findPendingRevisions(repoConfig, revLogger);
   if (!pending) {
     if (failures > 0) rt.memory.revisionFailureCount.set(repoName, 0);
     rt.memory.revisionEscalated.delete(repoName);
@@ -63,28 +63,36 @@ export async function tryRevision(
     return null;
   }
 
-  // The EM's `blocked` label on the PR's issue pauses revise (docs/em-coordination.md §1).
-  if (await pausedByBlockedLabel(rt, repoConfig, "revise", prNumber, pending.issueNumbers, revLogger)) return null;
-
   // `trustedActors` gates every code-writing admission the way implement does, against the issues THIS PR links to
-  // (findOpenFeaturePR's reading, the one implement uses), never the pending issue the queue happened to pick: an
-  // unrelated trusted issue authorizes nothing. No link, an unreadable link, or any linked issue whose author or latest
-  // approver is unlisted or unreadable starts no session. A definite refusal is explained once on the issue.
+  // (findOpenFeaturePR's reading, the one implement uses), never the pending issue the queue happened to pick
+  // (review-queue pairs a pending issue with the first open Foreman PR without checking they are related). With a list
+  // set that linked set is the ONE issue set the whole phase uses: session items, revision context, preflight,
+  // lifecycle transitions and the returned issues. The PR's own number is never an issue (a `(#N)` suffix or a `See #N`
+  // naming the PR itself). No link, an unreadable link, or any linked issue whose author or latest approver is unlisted
+  // or unreadable starts no session. A definite refusal is explained once on the issue.
   if (repoConfig.trustedActors?.length) {
     let untrusted: number[] | null = null;
+    let linkedSet: number[] = [];
     let why = "its linked issues could not be established";
     try {
       const linked = await codeHost().findOpenFeaturePR(repoConfig, [headBranch]);
-      if (linked && linked.number === prNumber && linked.issueNumbers.length > 0) {
-        untrusted = await codeHost().untrustedAmong(repoConfig, linked.issueNumbers);
-        why = `${untrusted.map((n) => `#${n}`).join(", ")} not filed and approved by a trustedActors account (or unreadable)`;
+      if (linked && linked.number === prNumber) {
+        linkedSet = linked.issueNumbers.filter((n) => n !== prNumber);
+        if (linkedSet.length > 0) {
+          untrusted = await codeHost().untrustedAmong(repoConfig, linkedSet);
+          why = `${untrusted.map((n) => `#${n}`).join(", ")} not filed and approved by a trustedActors account (or unreadable)`;
+        }
       }
     } catch { /* unreadable: refuse */ }
     if (untrusted === null || untrusted.length > 0) {
       revLogger.info(`PR #${prNumber}: no revise session, ${why}`);
       return null;
     }
+    pending = { ...pending, issueNumbers: linkedSet };
   }
+
+  // The EM's `blocked` label on the PR's issue pauses revise (docs/em-coordination.md §1).
+  if (await pausedByBlockedLabel(rt, repoConfig, "revise", prNumber, pending.issueNumbers, revLogger)) return null;
 
   // The head the no-commit streak is keyed on. An unreadable head throws and fails the pass (EM#1244 f5).
   const head = pending.pr.headRefOid ?? await codeHost().readPrHeadSha(repoConfig, prNumber, revLogger);

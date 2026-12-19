@@ -62,7 +62,7 @@ if (args[0] === "issue" && args[1] === "list") out([{ number: ${ISSUE}, title: "
 else if (args[0] === "pr" && args[1] === "list") out([{ number: ${PR}, url: "https://github.com/${REPO}/pull/${PR}", title: "Build #${ISSUE}", body: "Closes #${ISSUE}", headRefName: "features", baseRefName: "develop" }]);
 else if (args[0] === "pr" && args[1] === "view" && has("number,title,body,commits")) {
   if (w.linkDown) { process.stderr.write("gh: Server Error (HTTP 500)\\n"); process.exit(1); }
-  out({ number: ${PR}, title: "Build", body: w.prBody ?? "Closes #${ISSUE}", commits: [], headRefOid: w.head, headRefName: "features" });
+  out({ number: ${PR}, title: w.prTitle ?? "Build", body: w.prBody ?? "Closes #${ISSUE}", commits: w.commits ?? [], headRefOid: w.head, headRefName: "features" });
 }
 else if (args[0] === "pr" && args[1] === "view" && has("headRefOid")) out({ headRefOid: w.head });
 else if (args[0] === "issue" && args[1] === "comment") { w.posted = [...(w.posted ?? []), { body: args[args.indexOf("--body") + 1], author: { login: "foreman-bot" } }]; fs.writeFileSync(${JSON.stringify(F.world)}, JSON.stringify(w)); }
@@ -90,7 +90,8 @@ else if (args[0] === "api" && has("--jq")) out("");
 else out("[]");
 `);
   writeFileSync(join(bin, "claude"), `#!/usr/bin/env node
-require("node:fs").appendFileSync(${JSON.stringify(F.claudeLog)}, "run\\n");
+const fs = require("node:fs"); let input = ""; try { input = fs.readFileSync(0, "utf8"); } catch {}
+fs.appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify(process.argv.slice(2).join(" ") + " " + input) + "\\n");
 process.stdout.write("Read QA's report; the branch already does this.\\nFOREMAN_REVISION no-commit reason=the branch is already correct\\n");
 `);
   chmodSync(join(bin, "gh"), 0o755);
@@ -252,3 +253,95 @@ test("recovery: an untrusted failed card gets the one explanation comment and no
   assert.equal((JSON.parse(readFileSync(F.world, "utf8")).posted ?? []).length, 1);
   assert.ok(!readFileSync(F.ghLog, "utf8").includes("issue edit"));
 });
+
+// ---- one issue set: the PR's own linked issues, everywhere (Tech Lead round 3: R1/R2/R3/R7/R8) ----
+const OTHER = 1700; // the issue PR #1597 links
+const claudeText = () => (existsSync(F.claudeLog) ? readFileSync(F.claudeLog, "utf8") : "");
+const issueEdits = () => readFileSync(F.ghLog, "utf8").split("\n").filter((l) => /^issue edit /.test(l));
+
+for (const [name, w] of [
+  ["R1/R2/R7/R8: pending issue has an unlisted approver", { authors: { [ISSUE]: "em-bot", [OTHER]: "em-bot" }, approversBy: { [ISSUE]: ["outsider"], [OTHER]: ["lead-one"] } }],
+  ["R3: pending issue has a trusted author and an outsider approver", { authors: { [ISSUE]: "lead-one", [OTHER]: "em-bot" }, approversBy: { [ISSUE]: ["lead-one", "outsider"], [OTHER]: ["lead-one"] } }],
+  ["pending issue has an unlisted author", { authors: { [ISSUE]: "outsider", [OTHER]: "em-bot" }, approversBy: { [ISSUE]: ["lead-one"], [OTHER]: ["lead-one"] } }],
+]) {
+  test(`one issue set: ${name}; the pending issue is in no session, context, preflight, advance or return`, async () => {
+    const config = loadTrusted(["lead-one", "em-bot"]);
+    labelIssue(LABELS.pending); // the queue's pick is #ISSUE
+    world({ ...linkedIssue(OTHER), ...w });
+    const got = await pendingPass(config, 1);
+    assert.ok(got, "the trusted linked issue is revised");
+    assert.deepEqual(got.issueNumbers, [OTHER], "the returned set is the PR's linked set");
+    assert.equal(claudeRuns(), 1);
+    assert.match(claudeText(), new RegExp(`Linked issues: #${OTHER}\\b`), "revision context names the linked issue");
+    assert.ok(!new RegExp(`#${ISSUE}\\b`).test(claudeText()), "the pending issue is in no revision context");
+    assert.ok(!readFileSync(F.ghLog, "utf8").split("\n").some((l) => new RegExp(`(issue|api) .*\\b${ISSUE}\\b`).test(l) && /issue (edit|comment)/.test(l)), "nothing is written to the pending issue");
+    assert.ok(issueEdits().every((l) => !new RegExp(`\\b${ISSUE}\\b`).test(l)), "the pending issue is advanced by no label edit");
+    assert.equal((JSON.parse(readFileSync(F.world, "utf8")).posted ?? []).length, 0);
+  });
+}
+
+test("one issue set: R5 and R6 still refuse (untrusted linked issue; trusted pending issue does not rescue it)", async () => {
+  const config = loadTrusted(["lead-one", "em-bot"]);
+  labelIssue(LABELS.pending);
+  world({ ...linkedIssue(OTHER), authors: { [ISSUE]: "em-bot", [OTHER]: "em-bot" }, approversBy: { [ISSUE]: ["lead-one"], [OTHER]: ["outsider"] } });
+  assert.equal(await pendingPass(config, 1), null);
+  assert.equal(claudeRuns(), 0);
+});
+
+test("one issue set: a trusted linked issue stays revisable across repeated revision commits", async () => {
+  const config = loadTrusted(["lead-one", "em-bot"]);
+  labelIssue(LABELS.pending);
+  world({ ...linkedIssue(OTHER), authors: { [OTHER]: "em-bot" }, approversBy: { [OTHER]: ["lead-one"] } });
+  for (const head of [SHA, "c".repeat(40), "d".repeat(40)]) {
+    world({ head });
+    const got = await pendingPass(config, 1);
+    assert.deepEqual(got?.issueNumbers, [OTHER]);
+  }
+  assert.equal(claudeRuns(), 3);
+});
+
+test("one issue set: no trustedActors keeps today's pending-issue set", async () => {
+  const config = load();
+  labelIssue(LABELS.pending);
+  world({ ...linkedIssue(OTHER) });
+  assert.deepEqual((await pendingPass(config, 1))?.issueNumbers, [ISSUE]);
+});
+
+// ---- reference parsing: every way a PR names an issue, and the PR's own number is never one ----
+const keywords = ["close", "Closes", "FIX", "fixes", "Resolve", "resolves", "related to", "Related To", "ref", "REFS", "see"];
+const spellings = (kw, n) => [`${kw} #${n}`, `${kw}: #${n}`, `${kw}   #${n}`, `${kw} :#${n}`];
+// where a reference can sit: PR title, PR body, a commit headline, a commit body
+const places = {
+  title: (text) => ({ prTitle: text, prBody: "none" }),
+  body: (text) => ({ prBody: text }),
+  "commit headline": (text) => ({ prBody: "none", commits: [{ oid: "a".repeat(40), messageHeadline: text, messageBody: "" }] }),
+  "commit body": (text) => ({ prBody: "none", commits: [{ oid: "a".repeat(40), messageHeadline: "work", messageBody: text }] }),
+};
+const forms = [];
+for (const [place, put] of Object.entries(places)) {
+  for (const kw of keywords) for (const sp of spellings(kw, "N")) forms.push([`${place}: ${sp}`, put, (n) => sp.replace("N", n)]);
+}
+forms.push(["title: (#N)", places.title, (n) => `Build the thing (#${n})`], ["commit headline: (#N)", places["commit headline"], (n) => `Build the thing (#${n})`]);
+
+for (const [label, put, text] of forms) {
+  test(`reference ${label}: the PR's own number is no authorization target, a genuine untrusted issue refuses`, async () => {
+    const config = loadTrusted(["lead-one", "em-bot"]);
+    labelIssue(LABELS.pending);
+    const trusted = { authors: { [ISSUE]: "em-bot", [OTHER]: "em-bot" }, approversBy: { [ISSUE]: ["lead-one"], [OTHER]: ["lead-one"] } };
+    // 1. the PR names only itself: nothing established, so silent refusal and its number is never read as an issue
+    world({ ...trusted, ...put(text(PR)) });
+    assert.equal(await pendingPass(config, 1), null);
+    assert.equal(claudeRuns(), 0);
+    assert.ok(!new RegExp(`issues/${PR}\\b`).test(readFileSync(F.ghLog, "utf8")), "the PR's own number was never read as an issue");
+    assert.equal((JSON.parse(readFileSync(F.world, "utf8")).posted ?? []).length, 0);
+    // 2. it names a trusted issue and itself: revises, on the issue alone
+    world({ ...put(`${text(OTHER)}\n${text(PR)}`) });
+    assert.deepEqual((await pendingPass(config, 2))?.issueNumbers, [OTHER]);
+    // 3. it names an untrusted issue: refuses, explained once
+    rmSync(F.claudeLog, { force: true });
+    world({ authors: { ...trusted.authors, 1800: "outsider" }, approversBy: { ...trusted.approversBy, 1800: ["lead-one"] }, ...put(text(1800)), posted: [] });
+    for (const cycle of [3, 4]) assert.equal(await pendingPass(config, cycle), null);
+    assert.equal(claudeRuns(), 0);
+    assert.equal((JSON.parse(readFileSync(F.world, "utf8")).posted ?? []).length, 1);
+  });
+}
