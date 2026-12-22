@@ -14,7 +14,7 @@
       "skillPath": ".claude/skills/implement-approved-issues/SKILL.md",
       "revisionSkillPath": ".claude/skills/revise-pr-feedback/SKILL.md",
       "_model": "Per-repo override; omit it to inherit the top-level model.",
-      "model": "claude-opus-5-5"
+      "model": "claude-opus-5-6"
     },
     {
       "name": "big-feature-repo",
@@ -42,13 +42,13 @@
   "pollIntervalMs": 300000,
   "maxTurns": 30,
   "maxDurationMs": 3600000,
-  "model": "claude-opus-5-5",
+  "model": "claude-opus-5-6",
   "logFormat": "text",
   "logLevel": "info",
   "_review_phase": "Optional. Enable the Review phase to auto-review feature PRs. Disabled by default. Review runs through the Tech Lead: set techLeadPath to its checkout and put TECHLEAD_GITHUB_KEY (the reviewer's own GitHub token) in the environment. Per-repo overrides: add reviewEnabled or reviewerLogin to a repos[] entry.",
   "reviewEnabled": false,
   "techLeadPath": "../my-tech-lead",
-  "reviewModel": "claude-opus-5-5",
+  "reviewModel": "claude-opus-5-6",
   "reviewMaxTurns": 200,
   "reviewMaxDurationMs": 3600000,
   "reviewerLogin": "your-reviewer-bot-login"
