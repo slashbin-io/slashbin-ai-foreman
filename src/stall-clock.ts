@@ -154,6 +154,23 @@ export async function report(rt: ForemanRuntime, repoConfig: RepoConfig, r: Stal
 }
 
 /**
+ * Name `refs` in the `affected` of the unresolved (issue, cause) stall, keeping what it already names; the clock,
+ * evidence and notification stamp are untouched. Resolves `true` when the stall stands and now names them, `false`
+ * when there is no unresolved stall or the record could not be read or saved. Flag off: nothing is written.
+ */
+export async function nameAffected(rt: ForemanRuntime, repoConfig: RepoConfig, issue: number, cause: StallCause, refs: readonly string[]): Promise<boolean> {
+  if (!stallClockEnabled()) return false;
+  let named = false;
+  const ok = await rt.records.updateIssueRecord(repoConfig, issue, (d) => {
+    const standing = d.stalls?.[cause];
+    if (!standing || standing.state === "resolved") return;
+    d.stalls = { ...d.stalls, [cause]: { ...standing, affected: [...new Set([...standing.affected, ...refs])].sort() } };
+    named = true;
+  });
+  return ok && named;
+}
+
+/**
  * The clearing event happened: mark the unresolved stall resolved. No entry or already resolved: a no-op. Resolves
  * `false` only when the record could not be read or saved, so the stall still stands.
  */

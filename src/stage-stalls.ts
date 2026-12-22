@@ -99,6 +99,11 @@ export interface StageStallPlan {
   resolve: Array<{ issue: number; cause: StallCause }>;
   /** The index after the plan: every issue still holding a stage stall, or whose record could not be read. */
   index: number[];
+  /**
+   * Cards at a ruled stage that open no stage stall because a live stall covers them, which that stall's `affected`
+   * does not name yet: name each there (`holder`'s `cause` stall), so the card's wait has a recorded owner.
+   */
+  own: Array<{ issue: number; stage: StageOrDone; holder: number; cause: StallCause }>;
 }
 
 /**
@@ -118,7 +123,7 @@ export function planStageStalls(
   buildOccupied = false,
   held: ReadonlySet<number> = new Set(),
 ): StageStallPlan {
-  const plan: StageStallPlan = { report: [], resolve: [], index: [] };
+  const plan: StageStallPlan = { report: [], resolve: [], index: [], own: [] };
   const index = new Set<number>(unreadable);
   const live = (stalls: Partial<Record<StallCause, StallRecord>> | undefined, cause: StallCause) => {
     const s = stalls?.[cause];
@@ -131,13 +136,24 @@ export function planStageStalls(
     const m = /^(.+)#(\d+)$/.exec(a);
     if (m && m[1].toLowerCase() === repo.toLowerCase()) named.add(Number(m[2]));
   }
-  const releaseOwned = [...open.values()].some((stalls) => other(stalls).some((st) => RELEASE_STALL_CAUSES.has(st.cause)));
+  // The release-level stall that owns the release stages: the lowest issue holding one, its first release cause.
+  const releaseHolder = [...open].sort(([a], [b]) => a - b)
+    .map(([n, stalls]) => ({ holder: n, stall: other(stalls).find((st) => RELEASE_STALL_CAUSES.has(st.cause)) }))
+    .find((h) => h.stall !== undefined);
+  const releaseOwned = releaseHolder !== undefined;
   const building = buildOccupied || [...stages.values()].some((s) => BUILD_STAGES.has(s));
   for (const [issue, cardStalls] of open) {
     const stage = stages.get(issue);
     const queued = stage === "approved" && (building || held.has(issue));
     const covered = releaseOwned && stage !== undefined && RELEASE_STAGES.has(stage);
-    const rule = stage && !queued && !covered ? STAGE_STALL_RULES[stage] : undefined;
+    const ruled = stage && !queued ? STAGE_STALL_RULES[stage] : undefined;
+    const rule = covered ? undefined : ruled;
+    // A ruled card no stage stall of its own will hold: its own other stall owns it, else the release stall.
+    if (stage && ruled && !named.has(issue) && (covered || !live(cardStalls, ruled.cause))) {
+      const mine = other(cardStalls)[0];
+      if (mine) plan.own.push({ issue, stage, holder: issue, cause: mine.cause });
+      else if (covered) plan.own.push({ issue, stage, holder: releaseHolder!.holder, cause: releaseHolder!.stall!.cause });
+    }
     for (const cause of STAGE_STALL_CAUSES) {
       if (rule?.cause === cause && (live(cardStalls, cause) || (other(cardStalls).length === 0 && !named.has(issue)))) {
         index.add(issue);
