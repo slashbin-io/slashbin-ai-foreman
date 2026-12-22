@@ -115,6 +115,14 @@ one comment on it: "This looks like the fix for #N; mark #N as blocked by this i
 this a sub-issue of #N, or it queues behind #N." It moves no card and is not a block. Add the
 link and the next pass builds the fix first.
 
+**A person's PR with no approved issue** (foreman#533). When an open feature PR names no open `approved` issue and at least one
+of its commits is a person's (not the Foreman's login, `trustedActors` or `backoff.skip.agentLogins`; a merge commit or a GitHub App counts like any other; a commit tied to
+no account is a person's), the Foreman raises the unstick kind `unlinked-pr` once for that PR, before any review, and holds the
+review until you answer. Write the issue from the PR and link it in the PR body with a closing keyword; the next pass adopts it.
+Escalated or declined, the PR is reviewed with no issue, as an agent's is. One that names an open issue without `approved` is raised
+too, and stays held until the issue is approved or the PR is closed. With no EM configured, or commit authors that cannot be read,
+nothing is raised. An EM that cannot be reached after 3 calls does not hold the PR.
+
 **An orphan feature PR the Tech Lead asked changes of** (foreman#135). A feature PR that names no issue (a commit a person
 pushed straight to the base branch, which the reconciler turned into a PR) holds the build queue, and no stage revises it: revise is
 issue-driven. While it is under review the Tech Lead decides it and the queued issues wait. Once its current review verdict is
@@ -172,7 +180,7 @@ blocker fixed, then nothing — the next poll picks it up.
 The `unstick` stage asks the EM plugin (`src/plugins/em.ts`, which runs `bin/em.mjs unstick`) about each stuck item, by kind (`UNSTICK_KINDS`,
 `src/unstick.ts`): `skip`, `divergence`, `verify-held`, `verify-exhausted`, `verify-no-pr`,
 `revision-exhausted`, `revision-stalemate`, `needs-ruling`, `dead-zone`, `deploy-failed`,
-`release-gate`, `rework-decision`, `unrelated-error`, `epic-ready-to-close`, `dependency-batch-loop`, `unlinked-fix`, `epic-decompose`, `corrective-chain`, `check-defect`, `stalled`, `landed-changes-requested`. Verify holds become candidates only after their attempts are spent,
+`release-gate`, `rework-decision`, `unrelated-error`, `epic-ready-to-close`, `dependency-batch-loop`, `unlinked-fix`, `epic-decompose`, `corrective-chain`, `check-defect`, `stalled`, `landed-changes-requested`, `unlinked-pr`. Verify holds become candidates only after their attempts are spent,
 except `rework-decision`: the first visual QA FAIL, or the first charged verification failure that returned a
 verdict, is called in the same cycle, with the PR, the files it touched, the verdict and the evidence links in
 the reason. It is one call per failure (a retry that fails the same way keeps the first evidence); a charged

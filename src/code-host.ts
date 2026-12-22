@@ -144,6 +144,23 @@ export interface PendingRevisionInfo {
   pr: PendingRevisionPR;
 }
 
+/** An open feature PR that no approved issue covers, and why, as a clause that follows "PR #N". */
+export interface UnlinkedPr {
+  prNumber: number;
+  why: string;
+}
+
+/** Asked before such a PR is reviewed with no issue. "hold": not this pass. "review": review it with no issue. */
+export type UnlinkedPrHandoff = (u: UnlinkedPr) => Promise<"hold" | "review">;
+
+/** Who wrote one commit of a PR: its primary author, never a co-author trailer. */
+export interface PrCommitAuthor {
+  sha: string;
+  /** Empty when GitHub ties the commit to no account. */
+  login: string;
+  name: string;
+}
+
 export interface ReviewCandidate {
   prNumber: number;
   prUrl: string;
@@ -693,7 +710,7 @@ export interface CodeHost {
   readRulingState(repo: string, pr: number, cwd: string, logger: Logger): Promise<RulingState>;
 
   // Review and revision queues.
-  findPRsNeedingReview(config: RepoConfig, reviewerLogin: string | undefined, logger: Logger): Promise<ReviewCandidate | null>;
+  findPRsNeedingReview(config: RepoConfig, reviewerLogin: string | undefined, logger: Logger, onUnlinked?: UnlinkedPrHandoff): Promise<ReviewCandidate | null>;
   findPendingRevisions(config: RepoConfig, logger: Logger): Promise<PendingRevisionInfo | null>;
   findQaPendingPr(config: RepoConfig, reviewerLogin: string | undefined, logger: Logger): Promise<QaPendingPr | null>;
   /** The issues among `issueNumbers` that carry `github.blockedLabel` (the EM's hold). */
@@ -706,6 +723,8 @@ export interface CodeHost {
   readPrHeadSha(config: RepoConfig, prNumber: number, logger: Logger): Promise<string>;
   /** Who opened the PR, and whether the reviewer's current verdict on it requests changes (foreman#135). Throws when it cannot be read. */
   readPrStanding(config: RepoConfig, prNumber: number, reviewerLogin: string | undefined, logger: Logger): Promise<{ requestsChanges: boolean; author: string }>;
+  /** The author of every commit on the PR. Throws when GitHub cannot say. */
+  prCommitAuthors(config: RepoConfig, prNumber: number): Promise<PrCommitAuthor[]>;
   /** The PR's state read live. Throws when GitHub cannot say (EM#1244 f5). */
   readPrState(config: RepoConfig, prNumber: number, logger: Logger): Promise<"OPEN" | "MERGED" | "CLOSED">;
   hasPendingRevisions(config: RepoConfig, logger: Logger): Promise<boolean>;

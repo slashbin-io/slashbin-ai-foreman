@@ -5,6 +5,7 @@ import type { Logger } from "../logger.js";
 import { fleetState } from "../github-state.js";
 import { reads } from "./cache.js";
 import { ghAsync } from "./gh.js";
+import type { PrCommitAuthor } from "../code-host.js";
 
 
 /**
@@ -118,6 +119,19 @@ export async function readPrStanding(
     && await currentVerdictRequestsChanges(config, prNumber, reviewerLogin, logger);
   const data = JSON.parse(await ghAsync(["pr", "view", String(prNumber), "--repo", config.githubRepo, "--json", "author"], config.repoPath) || "{}") as { author?: { login?: string } };
   return { requestsChanges, author: data.author?.login ?? "unknown" };
+}
+
+/**
+ * The author of every commit on the PR. REST, not `gh pr view --json commits`: its `authors` lists Co-Authored-By
+ * trailers beside the author, which would make an agent's commit look like a person's. Throws when GitHub cannot say.
+ */
+export async function prCommitAuthors(config: RepoConfig, prNumber: number): Promise<PrCommitAuthor[]> {
+  const out = await ghAsync(["api", "--paginate", `repos/${config.githubRepo}/pulls/${prNumber}/commits?per_page=100`, "--jq",
+    `.[] | {sha, login: (.author.login // ""), name: (.commit.author.name // "")} | @json`], config.repoPath);
+  const rows = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as PrCommitAuthor);
+  // An open PR always has a commit: none is an unread list, not an empty one.
+  if (rows.length === 0) throw new Error(`PR #${prNumber}: GitHub returned no commits`);
+  return rows;
 }
 
 /**

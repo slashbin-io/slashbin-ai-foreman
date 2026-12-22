@@ -53,6 +53,7 @@ export const UNSTICK_KINDS = [
   "check-defect",
   "stalled",
   "landed-changes-requested",
+  "unlinked-pr",
 ] as const;
 export type UnstickKind = (typeof UNSTICK_KINDS)[number];
 
@@ -89,6 +90,7 @@ export const UNSTICK_LIFECYCLES: Readonly<Record<UnstickKind, UnstickLifecycle>>
   "check-defect": "blocker",
   stalled: "blocker",
   "landed-changes-requested": "notice",
+  "unlinked-pr": "notice",
 };
 
 export const lifecycleOf = (kind: UnstickKind): UnstickLifecycle => UNSTICK_LIFECYCLES[kind];
@@ -192,7 +194,7 @@ export function prHoldPr(entry: Pick<UnstickEntry, "kind" | "reason">): number |
 /** The kinds only an event can report: there is no persisted condition to read them from. */
 /** Immutable constant (not state): the kinds only an event can report. */
 export const EVENT_KINDS: ReadonlySet<UnstickKind> = new Set<UnstickKind>([
-  "needs-ruling", "dead-zone", "revision-exhausted", "revision-stalemate", "verify-held", "unrelated-error", "epic-ready-to-close", "dependency-batch-loop", "unlinked-fix", "epic-decompose", "corrective-chain", "check-defect", "stalled", "landed-changes-requested",
+  "needs-ruling", "dead-zone", "revision-exhausted", "revision-stalemate", "verify-held", "unrelated-error", "epic-ready-to-close", "dependency-batch-loop", "unlinked-fix", "epic-decompose", "corrective-chain", "check-defect", "stalled", "landed-changes-requested", "unlinked-pr",
 ]);
 
 /** The reason the release-gate call carries: stable, so one `pr approved` costs one call. */
