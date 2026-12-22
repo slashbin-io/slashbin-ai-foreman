@@ -15,6 +15,7 @@ import { BackoffTracker, formatWait } from "../backoff.js";
 import { prepareReviewCheckout, releaseReviewCheckout } from "../review-checkout.js";
 import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { reconcileReviewOutcomeLabels } from "./reconcile.js";
+import { unlinkedPrHandoff } from "./unlinked-pr.js";
 import { tryQaBeforeMerge } from "./qa-before-merge.js";
 import { qaBeforeMergeApplies } from "../qa-report.js";
 import { MAX_REVIEW_ATTEMPTS_PER_HEAD, reviewAttemptStep } from "../step-attempts.js";
@@ -96,7 +97,8 @@ async function reviewPass(
   }
 
   // Gate: is there an open feature PR awaiting EM review?
-  const candidate = await codeHost().findPRsNeedingReview(repoConfig, repoConfig.reviewerLogin, reviewLogger);
+  // A person's PR with no approved issue waits here for the EM to write one (foreman#533).
+  const candidate = await codeHost().findPRsNeedingReview(repoConfig, repoConfig.reviewerLogin, reviewLogger, unlinkedPrHandoff(rt, repoConfig, config, reviewLogger));
   if (!candidate) {
     if (failures > 0) rt.memory.reviewFailureCount.set(repoName, 0);
     return false;

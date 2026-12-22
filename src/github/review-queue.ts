@@ -8,7 +8,7 @@ import { ghAsync, isBackoffRefusal } from "./gh.js";
 import { extractImplementedIssues } from "./discovery.js";
 import { BackoffTracker, backoffSettings } from "../backoff.js";
 import { currentApprovalMs, currentVerdictRequestsChanges, hasFreshReview, readPrHeadSha, returnedToReviewSinceVerdict } from "./review-freshness.js";
-import type { PendingRevisionPR, PendingRevisionInfo, ReviewCandidate, QaPendingPr } from "../code-host.js";
+import type { PendingRevisionPR, PendingRevisionInfo, ReviewCandidate, QaPendingPr, UnlinkedPrHandoff } from "../code-host.js";
 
 /** Whether a build session is running in a repo's checkout, injected by the composition root (the runtime owns that state). */
 export type BuildProbe = (repo: string) => boolean;
@@ -155,6 +155,7 @@ export async function findPRsNeedingReview(
   logger: Logger,
   waits: BackoffTracker,
   isBuildInFlight: BuildProbe,
+  onUnlinked?: UnlinkedPrHandoff,
 ): Promise<ReviewCandidate | null> {
   try {
     const { prUnderReview, prPendingActions } = config.lifecycleLabels;
@@ -177,7 +178,7 @@ export async function findPRsNeedingReview(
     // Withdrawn work is held, not orphaned: the adoption fallback below would review its PR as an unlinked one.
     if (reviewable.length === 0 && withdrawn.length > 0) return null;
     if (reviewable.length === 0) {
-      return await adoptOrphanedReviewCandidate(config, reviewerLogin, logger, waits, isBuildInFlight);
+      return await adoptOrphanedReviewCandidate(config, reviewerLogin, logger, waits, isBuildInFlight, onUnlinked);
     }
 
     // Confirm an open feature PR exists (a Foreman-owned head into base).
@@ -283,6 +284,9 @@ export async function findQaPendingPr(
  * PR on `features`, linked to nothing) held #102 for days, logged once a
  * minute as "queued" (2026-10-10). The Tech Lead merges it or asks for changes;
  * the freshness guard keeps either verdict from being reviewed again.
+ *
+ * `onUnlinked` is asked first, and may hold the PR: a person's PR waits for the
+ * EM to write its issue (foreman#533, src/phases/unlinked-pr.ts).
  */
 export async function adoptOrphanedReviewCandidate(
   config: RepoConfig,
@@ -290,6 +294,7 @@ export async function adoptOrphanedReviewCandidate(
   logger: Logger,
   waits: BackoffTracker,
   isBuildInFlight: BuildProbe,
+  onUnlinked?: UnlinkedPrHandoff,
 ): Promise<ReviewCandidate | null> {
   const prs: { number: number; url: string; title: string; body: string }[] = await findOpenForemanPrs(config, 1);
   if (prs.length === 0) return null;
@@ -311,11 +316,12 @@ export async function adoptOrphanedReviewCandidate(
   const refs = new Set<number>(
     extractImplementedIssues({ title: pr.title, body: pr.body ?? "" }).filter((n) => n !== pr.number),
   );
-  const unlinked = (why: string): ReviewCandidate => {
+  const unlinked = async (why: string): Promise<ReviewCandidate | null> => {
+    if (await onUnlinked?.({ prNumber: pr.number, why }) === "hold") return null;
     logger.info(`${config.name}: PR #${pr.number} ${why} — reviewing it with no issue, so it cannot hold the queue`);
     return { prNumber: pr.number, prUrl: pr.url, issueNumbers: [], adopted: [] };
   };
-  if (refs.size === 0) return unlinked("names no issue");
+  if (refs.size === 0) return await unlinked("names no issue");
 
   // This probe runs on every idle cycle while a feature PR waits for review.
   // With the fleet state on, the open-issue list already answers "open, and
@@ -359,9 +365,11 @@ export async function adoptOrphanedReviewCandidate(
         `${config.name}: PR #${pr.number} names open issue(s) without "${config.triggerLabel}" (${withdrawnRefs.map((n) => `#${n}`).join(", ")}) — the work was withdrawn, ` +
         `so review will NOT run on it. Owner: the EM — re-apply "${config.triggerLabel}" to resume, or close the PR`,
       );
+      // An issue never approved looks the same as one withdrawn. The EM tells them apart; the PR is held either way.
+      await onUnlinked?.({ prNumber: pr.number, why: `names open issue(s) without "${config.triggerLabel}": ${withdrawnRefs.map((n) => `#${n}`).join(", ")}` });
       return null;
     }
-    if (!tracked) return unlinked(`names no open "${config.triggerLabel}" issue`);
+    if (!tracked) return await unlinked(`names no open "${config.triggerLabel}" issue`);
     logger.debug(`${config.name}: PR #${pr.number} is orphaned but its issues are owned by revise or prod`);
     return null;
   }

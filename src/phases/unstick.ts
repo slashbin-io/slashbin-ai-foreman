@@ -713,6 +713,8 @@ export async function tryUnstick(
       const refused = outcome.kind === "refused" ? outcome : undefined;
       reportRunResult(EM_UPSTREAM, !!refused, refused?.detail, refused?.resetAtMs);
       log.info(`EM unstick ${repoConfig.githubRepo}#${c.issue} (${c.kind}): ${outcome.kind}${outcome.detail ? ` — ${outcome.detail.slice(0, 200)}` : ""}`);
+      // The EM may have linked an issue to the PR: the review stage must read it live, not from the snapshot before the answer.
+      if (c.kind === "unlinked-pr") codeHost().forgetOpenPrs(where.githubRepo);
       let spent: UnstickEntry | undefined;
       await mutate(rt, where, c.issue, (table, receipts) => {
         const cur = table[key];

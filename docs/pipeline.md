@@ -161,7 +161,7 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
     verify-exhausted, verify-no-pr, revision-exhausted, revision-stalemate,
     needs-ruling, dead-zone, deploy-failed, release-gate, rework-decision, unrelated-error, dependency-batch-loop,
     epic-ready-to-close, unlinked-fix, epic-decompose, corrective-chain, check-defect, stalled,
-    landed-changes-requested (`UNSTICK_KINDS`, `src/unstick.ts`; `divergence` is also listed but retired, never raised, since there is no shared
+    landed-changes-requested, unlinked-pr (`UNSTICK_KINDS`, `src/unstick.ts`; `divergence` is also listed but retired, never raised, since there is no shared
     branch to diverge). A hold with
     retries left is not called for. Outcomes
     are kept in the issue's record (the repo's, for issue 0), keyed `<issue>:<kind>`: exit 0 `invoked` (a `release-gate` is delivered once per reason: never asked again, never given up on, never a stall; any other kind is a handoff: while the question stands it is called again after `backoff.handoff` (10 min, 30 min, 1.5 h, 4.5 h, 13.5 h, 24 h), up to 3 recalls, then the escalation owner is told once), 2
