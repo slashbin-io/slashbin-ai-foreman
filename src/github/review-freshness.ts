@@ -127,7 +127,7 @@ export async function readPrStanding(
  */
 export async function prCommitAuthors(config: RepoConfig, prNumber: number): Promise<PrCommitAuthor[]> {
   const out = await ghAsync(["api", "--paginate", `repos/${config.githubRepo}/pulls/${prNumber}/commits?per_page=100`, "--jq",
-    `.[] | {sha, login: (.author.login // ""), name: (.commit.author.name // ""), bot: (.author.type == "Bot"), merge: ((.parents | length) > 1)} | @json`], config.repoPath);
+    `.[] | {sha, login: (.author.login // ""), name: (.commit.author.name // "")} | @json`], config.repoPath);
   const rows = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as PrCommitAuthor);
   // An open PR always has a commit: none is an unread list, not an empty one.
   if (rows.length === 0) throw new Error(`PR #${prNumber}: GitHub returned no commits`);

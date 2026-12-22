@@ -15,12 +15,12 @@ import { HandoffNotSaved, UNSTICK_MAX_ATTEMPTS, unstickKey } from "../unstick.js
 export const unlinkedPrDedupeKey = (repo: string, pr: number): string => `unlinked-pr:${repo}#${pr}`;
 
 /**
- * The commits a person wrote. An agent is a login in `agents` (compared without case) or a GitHub App; a commit GitHub
- * ties to no account is a person's, since every agent commits under an account. A merge commit is nobody's work.
+ * The commits a person wrote. An agent is a login in `agents` (compared without case) and nothing else: any other login,
+ * a GitHub App's or a merge commit's included, is a person's, and so is a commit GitHub ties to no account.
  */
 export function personCommits(commits: readonly PrCommitAuthor[], agents: readonly string[]): PrCommitAuthor[] {
   const known = new Set(agents.map((a) => a.toLowerCase()));
-  return commits.filter((c) => !c.merge && !c.bot && !(c.login && known.has(c.login.toLowerCase())));
+  return commits.filter((c) => !(c.login && known.has(c.login.toLowerCase())));
 }
 
 /** Text from a commit or a file name goes into the EM's prompt: one line, bounded. */

@@ -35,7 +35,11 @@ const out = (v) => process.stdout.write(JSON.stringify(v));
 const path = a.find((x) => /\\/pulls\\/\\d+\\/commits/.test(x));
 if (path) {
   if (st.commitsFail) { process.stderr.write("HTTP 502"); process.exit(1); }
-  process.stdout.write(st.commits.map((c) => JSON.stringify(c)).join("\\n"));
+  // No jq here: a row in GitHub's shape carries the fields the caller's filter names, the commit's kind among them if asked.
+  const filter = a[a.indexOf("--jq") + 1];
+  if (st.rawCommits) process.stdout.write(st.rawCommits.map((c) => JSON.stringify({ sha: c.sha, login: c.author?.login ?? "", name: c.commit.author.name,
+    ...(filter.includes("bot:") ? { bot: c.author?.type === "Bot" } : {}), ...(filter.includes("merge:") ? { merge: c.parents.length > 1 } : {}) })).join("\\n"));
+  else process.stdout.write(st.commits.map((c) => JSON.stringify(c)).join("\\n"));
 } else if (a[0] === "api" && a.some((x) => x === "user" || x === "/user")) {
   a.includes("--jq") || a.includes("-q") ? process.stdout.write("foreman-bot") : out({ login: "foreman-bot" });
 } else if (a[0] === "pr" && a[1] === "list") out([st.pr]);
@@ -53,14 +57,14 @@ after(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-const commit = (login, extra = {}) => ({ sha: `${login || "none"}00000000`, login, name: "Some Name", bot: false, merge: false, ...extra });
+const commit = (login, extra = {}) => ({ sha: `${login || "none"}00000000`, login, name: "Some Name", ...extra });
 const issue = (number, labels, state = "OPEN") => ({ number, state, title: `t${number}`, labels: labels.map((name) => ({ name })) });
 
 let n = 0;
-function arrange({ body = "", issues = [], commits = [commit("")], commitsFail = false, em = true, unreadable = false, failWrites = false } = {}) {
+function arrange({ body = "", issues = [], commits = [commit("")], rawCommits, commitsFail = false, em = true, unreadable = false, failWrites = false } = {}) {
   const github = `example/em${++n}`;
   const pr = { number: 99, url: `https://github.com/${github}/pull/99`, title: "sync pages", body, headRefName: "features", baseRefName: "develop", headRefOid: "e4927f5", updatedAt: "2026-10-08T20:08:13Z" };
-  writeFileSync(ghState, JSON.stringify({ pr, issues, commits, commitsFail }));
+  writeFileSync(ghState, JSON.stringify({ pr, issues, commits, rawCommits, commitsFail }));
   rmSync(ghLog, { force: true });
   const p = join(tmp, `cfg${n}.json`);
   writeFileSync(p, JSON.stringify({ trustedActors: ["Trusted-Agent"], backoff: { skip: { agentLogins: ["other-agent"] } }, repos: [{ name: `a${n}`, repoPath: tmp, githubRepo: github }] }));
@@ -82,6 +86,7 @@ function arrange({ body = "", issues = [], commits = [commit("")], commitsFail =
     },
     raised: () => Object.values(doc.unstick ?? {}),
     set: (d) => { doc = d; },
+    push: (c) => { const st = JSON.parse(readFileSync(ghState, "utf8")); st.rawCommits.push(c); st.pr.headRefOid = "f00d001"; writeFileSync(ghState, JSON.stringify(st)); },
     commitReads: () => existsSync(ghLog) ? readFileSync(ghLog, "utf8").split("\n").filter((l) => l.includes("/commits")).length : 0,
   };
 }
@@ -100,16 +105,33 @@ test("a commit GitHub ties to no account is a person's", async () => {
   assert.match(t.raised()[0].reason, /\(no login\) Some Name/);
 });
 
-test("the Foreman, a trusted actor, another agent and an app are not people: reviewed with no issue, nothing raised", async () => {
-  const t = arrange({ commits: [commit("foreman-bot"), commit("trusted-agent"), commit("Other-Agent"), commit("some-app[bot]", { bot: true }), commit("someone", { merge: true })] });
-  assert.deepEqual((await t.pass())?.issueNumbers, []);
-  assert.deepEqual(t.raised(), []);
+// GitHub's own row shape, author type and parents included.
+const AGENTS = ["foreman-bot", "FOREMAN-BOT", "Trusted-Agent", "trusted-agent", "other-agent", "Other-Agent"];
+const OUTSIDE = [["someone", "User"], ["some-app[bot]", "Bot"], ["", null]];
+const row = (login, type, parents) => ({ sha: `${login || "none"}00000000`, author: login ? { login, type } : null, commit: { author: { name: "Some Name" } }, parents: Array.from({ length: parents }, (_, i) => ({ sha: `p${i}` })) });
+
+test("only a configured login is an agent: any other author, on an ordinary or a merge commit, is handed over once", async () => {
+  for (const parents of [1, 2]) for (const [login, type] of OUTSIDE) for (const mixed of [false, true]) {
+    const label = JSON.stringify({ login, type, parents, mixed });
+    const agents = mixed ? [row("foreman-bot", "User", 1), row("other-agent", "User", 2)] : [];
+    const t = arrange({ rawCommits: [...agents, row(login, type, parents)] });
+    // Every pass is a restart; the last one also sees a new head on the same PR.
+    assert.equal(await t.pass(), null, label);
+    assert.equal(await t.pass(), null, label);
+    t.push(row("foreman-bot", "User", 1));
+    assert.equal(await t.pass(), null, label);
+    assert.equal(t.raised().length, 1, label);
+    assert.ok(t.raised()[0].reason.includes(`Commit authors: ${login || "(no login)"} Some Name. Commits: ${(login || "none").padEnd(8, "0").slice(0, 8)}.`), `${label} ${t.raised()[0].reason}`);
+  }
 });
 
-test("one person's commit among an agent's is enough", async () => {
-  const t = arrange({ commits: [commit("foreman-bot"), commit("someone")] });
-  assert.equal(await t.pass(), null);
-  assert.equal(t.raised().length, 1);
+test("a history that is all agents is reviewed with no issue, nothing raised: each identity source, in any case, merges included", async () => {
+  const histories = [...AGENTS.flatMap((a) => [1, 2].map((p) => [row(a, "User", p)])), [row("other-agent", "Bot", 1)], AGENTS.map((a, i) => row(a, "User", 1 + (i % 2)))];
+  for (const rawCommits of histories) {
+    const t = arrange({ rawCommits });
+    assert.deepEqual((await t.pass())?.issueNumbers, [], JSON.stringify(rawCommits));
+    assert.deepEqual(t.raised(), []);
+  }
 });
 
 test("a later pass or a restart holds the review and asks nothing new, without reading the commits again", async () => {

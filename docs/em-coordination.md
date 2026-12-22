@@ -116,7 +116,7 @@ this a sub-issue of #N, or it queues behind #N." It moves no card and is not a b
 link and the next pass builds the fix first.
 
 **A person's PR with no approved issue** (foreman#533). When an open feature PR names no open `approved` issue and at least one
-of its commits is a person's (not the Foreman's login, `trustedActors`, `backoff.skip.agentLogins` or a GitHub App; a commit tied to
+of its commits is a person's (not the Foreman's login, `trustedActors` or `backoff.skip.agentLogins`; a merge commit or a GitHub App counts like any other; a commit tied to
 no account is a person's), the Foreman raises the unstick kind `unlinked-pr` once for that PR, before any review, and holds the
 review until you answer. Write the issue from the PR and link it in the PR body with a closing keyword; the next pass adopts it.
 Escalated or declined, the PR is reviewed with no issue, as an agent's is. One that names an open issue without `approved` is raised

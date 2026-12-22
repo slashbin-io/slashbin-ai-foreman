@@ -159,10 +159,6 @@ export interface PrCommitAuthor {
   /** Empty when GitHub ties the commit to no account. */
   login: string;
   name: string;
-  /** The author is a GitHub App. */
-  bot: boolean;
-  /** A merge commit (two or more parents). */
-  merge: boolean;
 }
 
 export interface ReviewCandidate {
