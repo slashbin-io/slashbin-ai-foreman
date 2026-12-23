@@ -317,6 +317,22 @@ test("Claude: a stated reset 6 hours out goes half-open at the cap, not at the r
   assert.equal(r.notes.length, 2, "one enter note and one reschedule note, nothing per probe");
 });
 
+test("Claude: a window timer that fires a millisecond early still goes half-open, with no second reschedule note", () => {
+  const r = runCase(`
+    // Node timers can fire just under their delay by Date.now(): make every one do so.
+    const realSet = globalThis.setTimeout, realNow = Date.now;
+    globalThis.setTimeout = (fn, ms, ...a) => {
+      const early = realNow() + ms - 1;
+      return realSet(() => { Date.now = () => early; try { fn(...a); } finally { Date.now = realNow; } }, ms);
+    };
+    B.reportRunResult("Claude", true, "spend limit", Date.now() + 6 * 3600_000);
+    globalThis.setTimeout = realSet;
+    await until(() => B.tryAcquire("Claude"), 5000);
+    console.log(JSON.stringify({ notes: notes.map((n) => n.t) }));
+  `, { baseMs: 600, capMs: 600, statedResetCapMs: 600 });
+  assert.equal(r.notes.length, 1, `only the enter note: ${JSON.stringify(r.notes)}`);
+});
+
 test("Claude: a refused probe re-blocks for at most the cap; a successful probe clears", () => {
   const r = runCase(`
     B.reportRunResult("Claude", true, "spend limit", Date.now() + 6 * 3600_000);
