@@ -288,7 +288,7 @@ test("F3: runQaReport, applyQaGate and runQaBeforeMerge share one run helper; a 
   await rt.qaReports.run(REPO, 9, d, logger);
   assert.match(d.posted[0], /errored|did not|could not|no verdict/i, "report-only still posts an errored note");
   const code = src("qa-report.ts");
-  assert.equal(code.split("mkdirSync(out, { recursive: true })").length - 1, 1, "cache setup exists once (the helper)");
+  assert.equal(code.split("qaOutputDir(repo").length - 1, 1, "cache setup exists once (the helper)");
   assert.equal(code.split("await deps.run(").length - 1, 1, "deps.run is called once (the helper)");
 });
 

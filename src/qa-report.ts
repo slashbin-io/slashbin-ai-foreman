@@ -1,12 +1,10 @@
 // The QA report: after the SRE's dev verify passes, run `qa.mjs check` once for the
 // merged PR and say what it found on the PR. Report-only: nothing here moves a label,
 // holds a card or waits (the caller does not await `reportQaAfterVerify`'s work).
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
 import type { AgentConfig, RepoConfig } from "./config.js";
 import type { Logger } from "./logger.js";
 import type { WorkItem } from "./adapters.js";
+import { qaOutputDir } from "./qa-output.js";
 import { recordRun, type RunBase, type SessionEnd } from "./session-run.js";
 import type { VerifyResult } from "./plugins/contract.js";
 import { qaFor, roleFor } from "./plugins/registry.js";
@@ -92,8 +90,7 @@ export function qaReportBody(pr: number, outcome: QaOutcome): string {
  */
 export async function executeQa(repo: string, pr: number, deps: Pick<QaDeps, "run">): Promise<QaOutcome> {
   try {
-    const out = join(homedir(), ".cache", "foreman-qa", repo.replace("/", "__"), String(pr));
-    mkdirSync(out, { recursive: true });
+    const out = qaOutputDir(repo.replace("/", "__"), String(pr));
     return await deps.run({ repo, pr, out });
   } catch (e) {
     return { kind: "errored", detail: `the run threw (${String(e).slice(0, 200)})` };
