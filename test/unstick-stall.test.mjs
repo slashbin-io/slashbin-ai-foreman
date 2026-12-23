@@ -252,7 +252,7 @@ test("a legacy escalated release gate (recalled, then given up on) resolves its 
 // --- Stage stalls: approved / prodVerifyHeld -> Foreman, awaitingRelease -> the escalation owner (stage-stalls.ts) ---
 import { activeWorkSource } from "../dist/plugins/registry.js";
 import { registerWorkSource } from "../dist/work-source.js";
-import { planStageStalls } from "../dist/stage-stalls.js";
+import { planStageStalls, releaseWaits } from "../dist/stage-stalls.js";
 
 /** Runs `body` with the work source's snapshot answering `stages()` ({ issue: stage }), or throwing when it returns null. */
 async function withStages(stages, body) {
@@ -499,4 +499,48 @@ test("an approved card the picker holds on a precondition opens no stall, and a 
   assert.deepEqual(plan.resolve, [{ issue: 2, cause: "stage-approved" }], "a live stall on a held card resolves");
   const notApproved = planStageStalls(new Map([[1, "prodVerifyHeld"]]), new Map([[1, undefined]]), new Map(), [], "o/host", false, new Set([1]));
   assert.deepEqual(notApproved.report.map((r) => [r.issue, r.rule.cause]), [[1, "stage-prod-verify-held"]], "a hold only excuses approved");
+});
+
+// A releasing card whose merged release waits on a time the SRE named is live and needs nobody.
+const HOUR = 3600_000;
+const releaseOf = (over = {}) => ({ pr: 100, headSha: "a".repeat(40), issues: [7], phase: "merged", mergeSha: "b".repeat(40), attempts: 0, since: iso(Date.now() - 2 * HOUR), ...over });
+
+test("a releasing card in the SRE's timed wait opens no stage stall, an open one resolves, and it stalls once the time passes", async () => {
+  const w = world();
+  writeFileSync(openFile, '[{"number":7,"title":"t","labels":[]}]');
+  const save = (over) => w.rt.releases.putRelease(w.repo, releaseOf(over));
+  await withStages(() => ({ 7: "releasing" }), async () => {
+    await save({ phase: "deploying", mergeSha: undefined });
+    await w.pass(1);
+    assert.equal((await w.stall(7, "stage-releasing")).state, "open", "a release that has not merged still stalls");
+    await save({ retryAt: iso(Date.now() + 4 * HOUR) });
+    await w.pass(2);
+    assert.equal((await w.stall(7, "stage-releasing")).state, "resolved");
+    assert.equal((await repoRecordOf(w.rt, w.repo)).stageStalls, undefined);
+    await w.pass(3);
+    assert.equal((await w.stall(7, "stage-releasing")).state, "resolved", "the wait opens no new episode");
+    await save({ retryAt: iso(Date.now() - HOUR) });
+    await w.pass(4);
+    assert.equal((await w.stall(7, "stage-releasing")).state, "open", "a re-verification that is due and has not closed it stalls");
+  });
+});
+
+test("releases that cannot be read are not a wait: the releasing card still stalls", async () => {
+  const w = world();
+  writeFileSync(openFile, '[{"number":7,"title":"t","labels":[]}]');
+  for (const answer of [async () => null, async () => { throw new Error("down"); }]) {
+    w.restart();
+    w.rt.releases.loadReleases = answer;
+    await withStages(() => ({ 7: "releasing" }), async () => { await w.pass(1); });
+    assert.equal((await w.stall(7, "stage-releasing")).state, "open");
+  }
+});
+
+test("releaseWaits: only a merged release with a time still ahead, and not a card another release is still deploying", () => {
+  const now = Date.now(), ahead = iso(now + HOUR);
+  assert.deepEqual([...releaseWaits([releaseOf({ issues: [7, 8], retryAt: ahead })], now)], [7, 8]);
+  assert.deepEqual([...releaseWaits([releaseOf(), releaseOf({ issues: [8], retryAt: iso(now) }), releaseOf({ issues: [9], phase: "held", retryAt: ahead }), releaseOf({ issues: [10], retryAt: "not a time" })], now)], []);
+  assert.deepEqual([...releaseWaits([releaseOf({ issues: [7, 8], retryAt: ahead }), releaseOf({ pr: 101, issues: [8], phase: "deploying" })], now)], [7]);
+  const plan = planStageStalls(new Map([[1, "releasing"], [2, "releasing"], [3, "awaitingSignoff"]]), new Map([[1, undefined], [2, undefined], [3, undefined]]), new Map(), [], "o/host", false, new Set(), new Set([1, 3]));
+  assert.deepEqual(plan.report.map((r) => r.issue), [2, 3], "the wait covers the releasing stage only");
 });
