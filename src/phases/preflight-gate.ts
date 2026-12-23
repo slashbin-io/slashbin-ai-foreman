@@ -3,13 +3,11 @@
 // head and hand its findings back to a fix session on the same branch. QA's `check --local` stays the independent
 // gate; this only moves the cheap defects from after the Tech Lead's review to the build. It never blocks the PR:
 // could-not-run and findings still unresolved after the rounds are said on the PR and the PR goes on.
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { PreflightOutcome } from "../plugins/contract.js";
 import { codeHost, qaFor } from "../plugins/registry.js";
+import { qaOutputDir } from "../qa-output.js";
 import { revisePRFeedback } from "./revise-workflow.js";
 import type { ClaudeTrust } from "../claude-trust.js";
 import { isShutdownRequested } from "./common.js";
@@ -102,8 +100,7 @@ export function realPreflightDeps(
     run: async (sha, round) => {
       const qa = await qaFor(repoConfig, config);
       if (!qa || qa === "unknown" || !qa.preflight) return null;
-      const out = join(homedir(), ".cache", "foreman-qa", "preflight", repoConfig.githubRepo.replace("/", "__"), String(pr), String(round));
-      mkdirSync(out, { recursive: true });
+      const out = qaOutputDir("preflight", repoConfig.githubRepo.replace("/", "__"), String(pr), String(round));
       return qa.preflight(repoConfig, config, { repo: repoConfig.githubRepo, ref: sha, out }, logger);
     },
     fix: async (findings) => {
