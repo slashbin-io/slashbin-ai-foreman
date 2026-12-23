@@ -270,7 +270,9 @@ function onWindowEnd(u: Upstream): void {
   // The runner said when it resets, but only that: probe at the reset or at the cap on waiting for it, whichever
   // is first (2026-12-09). A refused probe spends no tokens.
   const probeAt = s.resetAtMs !== undefined && s.resetAtMs > now ? Math.min(s.resetAtMs, s.blockedAt + statedResetCap()) : 0;
-  if (probeAt > now) {
+  // A timer can fire a millisecond before its time by Date.now(): a window that already ran to `probeAt` is over,
+  // and must not be rescheduled (and announced again) for the remainder.
+  if (probeAt > now && probeAt > s.until) {
     schedule(u, probeAt - now);
     notify(`Foreman still limited by ${nameOf(u)} — backing off until ${formatClock(probeAt)}`, "warn");
     return;
