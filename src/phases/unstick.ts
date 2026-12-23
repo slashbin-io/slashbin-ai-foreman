@@ -40,7 +40,7 @@ import { codeHost } from "../plugins/registry.js";
 import type { CodeHost } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
 import { emit, workSourceFor } from "../work-source.js";
-import { planStageStalls } from "../stage-stalls.js";
+import { planStageStalls, releaseWaits } from "../stage-stalls.js";
 import type { StageOrDone } from "../lifecycle.js";
 
 function transcript(repoConfig: RepoConfig, what: string, cycleNumber: number): string {
@@ -291,6 +291,13 @@ async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, conf
     try { buildOccupied = (await codeHost().findOpenFeaturePR(repoConfig)) !== null; }
     catch (err) { log.warn(`Could not read the open feature PR for the stage stalls: ${err instanceof Error ? err.message : String(err)}`); }
   }
+  // A merged release in a wait the SRE timed is not stalled. Releases that cannot be read are not a wait, so a read
+  // that keeps failing still stalls.
+  let waiting = new Set<number>();
+  if ([...stages.values()].includes("releasing")) {
+    try { waiting = releaseWaits((await rt.releases.loadReleases(repoConfig, log))?.releases ?? [], Date.now()); }
+    catch (err) { log.warn(`Could not read the releases for the stage stalls: ${err instanceof Error ? err.message : String(err)}`); }
+  }
   const indexed = new Set(repoRecord?.stageStalls ?? []);
   const gone = [...indexed].filter((n) => !open.has(n));
   const closed = gone.length > 0 ? await rt.records.loadIssueRecords(repoConfig, gone) : null;
@@ -303,6 +310,7 @@ async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, conf
     repoConfig.githubRepo,
     buildOccupied,
     held,
+    waiting,
   );
   const now = new Date().toISOString();
   const index = new Set(plan.index);

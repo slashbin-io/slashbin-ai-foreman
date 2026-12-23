@@ -33,11 +33,17 @@
 // it waits on that, not on the Foreman, and a stall already open on it resolves. A failed read is not a hold, so a read
 // that keeps failing still stalls (2026-11-28: a service card, held by an `issue_closed:` readiness line, was raised as a Foreman fault).
 //
+// A releasing card whose release is merged and waits on a time the SRE named (`waiting`: phase `merged`, `retryAt` still
+// ahead) is live in production and needs nobody: the release stage re-verifies it at that time. It opens no stall, and
+// one already open on it resolves. Once the time has passed it is ruled as before, so a re-verification that never
+// runs still stalls (2026-12-22: a card live since 5:14 pm, waiting until 10:22 pm, was raised as "has not reached production").
+//
 // Read from the work source's own snapshot, the stage the board shows. A stall starts when the unstick pass
 // first sees the card at the stage (the record keeps that start; nothing earlier is known), and resolves on
 // the first pass that sees the card anywhere else. Dark behind FOREMAN_STALL_CLOCK like every stall.
 
 import type { StageOrDone } from "./lifecycle.js";
+import type { ProdRelease } from "./issue-records.js";
 import type { StallCause, StallRecord } from "./stall-clock.js";
 
 export interface StageStallRule {
@@ -102,12 +108,25 @@ export interface StageStallPlan {
 }
 
 /**
+ * The issues whose merged release waits on a time the SRE named that is still ahead of `now`. A `merged` release has a
+ * `retryAt` only from such a wait (phases/release.ts `settleWait`). An issue another carried release has not yet
+ * brought to production is not one of them. Pure.
+ */
+export function releaseWaits(releases: readonly ProdRelease[], now: number): Set<number> {
+  const waits = (r: ProdRelease) => r.phase === "merged" && r.retryAt !== undefined && Date.parse(r.retryAt) > now;
+  const waiting = new Set(releases.filter(waits).flatMap((r) => r.issues));
+  for (const r of releases) if (r.phase === "deploying") for (const n of r.issues) waiting.delete(n);
+  return waiting;
+}
+
+/**
  * What one pass does. `stages`: the open lifecycle cards' stages. `open`: the readable open cards' stalls. `closed`:
  * the readable stalls of indexed cards no longer open. `unreadable`: indexed cards whose record could not be read,
  * left alone and kept in the index for the next pass. `buildOccupied`: the picker's own read that the repo's build is
  * taken (a build session running, or an open feature PR), which the board cannot show: a building card keeps its
  * `approved` label until its PR is labelled.
- * `held`: approved cards the picker holds on a precondition. Pure.
+ * `held`: approved cards the picker holds on a precondition. `waiting`: cards whose merged release waits on a time still
+ * ahead (`releaseWaits`). Pure.
  */
 export function planStageStalls(
   stages: ReadonlyMap<number, StageOrDone>,
@@ -117,6 +136,7 @@ export function planStageStalls(
   repo: string,
   buildOccupied = false,
   held: ReadonlySet<number> = new Set(),
+  waiting: ReadonlySet<number> = new Set(),
 ): StageStallPlan {
   const plan: StageStallPlan = { report: [], resolve: [], index: [] };
   const index = new Set<number>(unreadable);
@@ -137,7 +157,8 @@ export function planStageStalls(
     const stage = stages.get(issue);
     const queued = stage === "approved" && (building || held.has(issue));
     const covered = releaseOwned && stage !== undefined && RELEASE_STAGES.has(stage);
-    const rule = stage && !queued && !covered ? STAGE_STALL_RULES[stage] : undefined;
+    const timed = stage === "releasing" && waiting.has(issue);
+    const rule = stage && !queued && !covered && !timed ? STAGE_STALL_RULES[stage] : undefined;
     for (const cause of STAGE_STALL_CAUSES) {
       if (rule?.cause === cause && (live(cardStalls, cause) || (other(cardStalls).length === 0 && !named.has(issue)))) {
         index.add(issue);
