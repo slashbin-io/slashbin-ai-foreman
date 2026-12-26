@@ -2714,6 +2714,46 @@ test("predeploy-stop: the Foreman's blocked is lifted before the SRE is called, 
   assert.equal(agentCalls().length, 4);
 });
 
+/** Make the fake SRE checkout a git repo whose HEAD last moved `ms` from now (negative = in the past). */
+const sreMovedAt = (ms) => {
+  const date = `${Math.floor((Date.now() + ms) / 1000)} +0000`;
+  const git = (...a) => execFileSync("git", ["-C", sreDir, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", ...a],
+    { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }, stdio: "pipe" });
+  rmSync(join(sreDir, ".git"), { recursive: true, force: true });
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "--no-verify", "-m", "sre");
+};
+
+for (const [name, gap, movedMs, asked] of [
+  ["a tooling-gap STOP is re-asked once the SRE's code changed after it", "tooling-gap", -60_000, true],
+  ["a tooling-gap STOP waits while the SRE's code is older than it", "tooling-gap", -7_200_000, false],
+  ["a STOP about the release itself waits though the SRE's code changed", "real-defect", -60_000, false],
+  ["a tooling-gap STOP waits when the SRE checkout cannot be read", "tooling-gap", null, false],
+]) {
+  test(`predeploy-stop: ${name}`, async () => {
+    try {
+      world({ ...pending(), comments: { 100: [PV_COMMENT(1, "no probe for x", gap), PV_COMMENT(2, "no probe for x", gap)] } },
+        { approve: [{ exit: 0 }, { exit: 0 }], deploy: [STOP(1), STOP(2)] });
+      assert.equal(await run(), true);
+      assert.equal(/as soon as the SRE's code changes/.test(stopComments(5)[0]), gap === "tooling-gap");
+      withEvents(FOREMAN_LABELS);
+      await ageStop(3_600_000);
+      if (movedMs !== null) sreMovedAt(movedMs);
+      rt = withFreshMemory(rt);
+      assert.equal(await run(2), asked);
+      assert.equal(agentCalls().length, asked ? 4 : 2);
+      for (const n of [5, 6]) assert.ok(gh().issues[n].labels.includes("blocked"), `#${n} is blocked after a STOP`);
+      if (asked) {
+        rt = withFreshMemory(rt);
+        assert.equal(await run(3), false, "one ask per change of the SRE's code");
+        assert.equal(agentCalls().length, 4);
+      }
+    } finally {
+      rmSync(join(sreDir, ".git"), { recursive: true, force: true });
+    }
+  });
+}
+
 test("predeploy-stop: a STOP whose diagnosis changed is commented once", async () => {
   await dueAfterFirstStop(["registry row x not validated", "health check y is red"], { approve: [{ exit: 0 }, { exit: 0 }], deploy: [STOP(1), STOP(2)] });
   assert.equal(await run(2), true);

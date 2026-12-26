@@ -216,6 +216,8 @@ export interface Deployer {
   ): Promise<DeployResult>;
   /** Optional: the read-only production-prerequisites preview of release PR `pr` at `sha`, run while it waits on sign-off. Never rejects. */
   previewPrerequisites?(repo: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger, abortSignal?: AbortSignal): Promise<PreviewResult>;
+  /** Optional: when the deployer's own code last changed on this host (epoch ms), or null when that cannot be told. Never rejects. */
+  codeChangedAt?(config: AgentConfig): Promise<number | null>;
 }
 
 export interface QaRunner {

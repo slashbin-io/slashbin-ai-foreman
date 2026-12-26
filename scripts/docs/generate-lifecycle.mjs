@@ -220,7 +220,7 @@ out(
   "   `SRE_DEPLOY` trailer decides the outcome: `hold=predeploy-stop`, `merge-refused-repeatedly` and",
   "   `merge-blocked-check` block (`DEPLOY_STOPS`, src/phases/release.ts); every other hold, and",
   "   any run without a trailer, is retried. A `predeploy-stop` is also recorded on the release PR and asked",
-  "   about again: no sooner than `backoff.predeployStopRecheckMs` (24 h) after the last STOP the SRE",
+  "   about again: no sooner than `backoff.predeployStopRecheckMs` (24 h) after the last STOP, or once the SRE's code changes when its gap class is `tooling-gap`, the SRE",
   "   re-runs its read-only pre-deploy check (the Foreman lifts its own `blocked` for the call and puts it back on anything but a merge). A PROMOTE merges and the Foreman lifts `blocked` itself; a repeat",
   "   STOP keeps it, restarts the clock, and is not commented again unless its reason changed. A `blocked` a",
   "   person applied, and the other two stops, are never retried.",
