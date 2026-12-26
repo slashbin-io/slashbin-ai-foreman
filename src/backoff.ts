@@ -84,7 +84,8 @@ export const backoffConfigSchema = z.object({
   // has its issues labelled `blocked`. A fixed wait, not a growing one: no sooner
   // than `predeployStopRecheckMs` after the last STOP the Foreman asks the SRE to run the
   // pre-deploy check again (read-only: a STOP that still applies repeats, one
-  // that no longer applies promotes and the Foreman lifts `blocked` itself). Only
+  // that no longer applies promotes and the Foreman lifts `blocked` itself). A
+  // `tooling-gap` STOP is also asked about once the SRE's own code changes. Only
   // this stop: a person's `blocked`, `merge-refused-repeatedly` and
   // `merge-blocked-check` are never retried. Default 24 h.
   predeployStopRecheckMs: ms.default(86_400_000),
