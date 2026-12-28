@@ -117,6 +117,8 @@ export function githubCodeHost(
     dependencyBatchBases: dependencies.dependencyBatchBases,
     describeDependencyPR: dependencies.describeDependencyPR,
     fetchOpenAlertPackages: dependencies.fetchOpenAlertPackages,
+    dependencyPackagesOf: dependencies.dependencyPackagesOf,
+    fetchOpenSecurityAlerts: dependencies.fetchOpenSecurityAlerts,
     findDependencyPRs: dependencies.findDependencyPRs,
     retireDependencyPR: dependencies.retireDependencyPR,
     findOpenDependencyBatchIssue: dependencies.findOpenDependencyBatchIssue,

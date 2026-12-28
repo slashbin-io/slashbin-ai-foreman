@@ -151,10 +151,16 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
    packages are read from the title and body; unreadable means non-security). Other version-update
    PRs are left alone — not batched, merged or closed. If the alerts API cannot be read (404 when
    alerts are disabled, a network error) the cycle batches nothing. `dependabot.securityOnly: false`
-   restores batching every Dependabot PR. It is
+   restores batching every Dependabot PR.
+   With `securityOnly` on, the same issue also covers each open critical or high alert that has a published fix and that no
+   PR in the batch bumps (one row per lockfile and package, `UncoveredAlertSelection`), so an alert is worked even when
+   Dependabot opened no PR for it. An alert with no published fix is not filed: a session cannot fix it. If the alert list cannot
+   be read, only the PRs are filed. An alert that was in a batch that ended is never filed again unless its fixed version
+   moves; one whose issue closed with no recorded outcome waits 7 days (`alertsAlreadyFiled`). GitHub keeps an alert open until the
+   default branch has the fix, so without this each release gap would file it again. The issue is
    filed with the trigger label and the production grant label (`prodGrantLabel`, default `approved for prod`) when the repo sets `dependencyPreApproved` (opt-in per repo, default off, so a newly onboarded repo needs a deliberate edit). Renovate
    instead of Dependabot: `github.dependencyBranchPrefixes: ["renovate/"]`.
-   **A batch is its PRs at their head commits, and the repo record remembers what became of it** (`dependencyBatches`,
+   **A batch is its PRs at their head commits plus its alerts, and the repo record remembers what became of it** (`dependencyBatches`,
    `src/dependency-batch/`; foreman#230). A batch that ended is never filed again; a new Dependabot push is a new batch and is
    filed once; the same batch filed 3 times in 24 h is held and raised to the EM as `dependency-batch-loop`. When the implement
    session answers `landed` for a batch issue, the Foreman closes each Dependabot PR in the batch (`CodeHost.retireDependencyPR`,

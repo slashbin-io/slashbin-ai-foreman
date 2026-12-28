@@ -6,6 +6,7 @@ import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { DependencyChange, PrSnapshot } from "../code-host.js";
 import type { GithubConventions } from "../config-schema/github.js";
+import { alertRef, groupSecurityAlerts, uncoveredAlertGroups, type OpenSecurityAlertRow, type SecurityAlertGroup } from "./alerts.js";
 import { DependencyBatch } from "./batch.js";
 
 /** The slice of the code host the sweep uses. `CodeHost` satisfies it. */
@@ -13,11 +14,13 @@ export interface DependencyHostPort {
   dependencyBatchBases(baseBranch: string | undefined, productionBranch: string, legacyFeatureBranch?: string): string[];
   findDependencyPRs(repo: string, cwd: string, bases: readonly string[], logger?: Logger, conventions?: GithubConventions): Promise<PrSnapshot[]>;
   fetchOpenAlertPackages(repo: string, cwd: string): Promise<Set<string>>;
+  dependencyPackagesOf(pr: Pick<PrSnapshot, "title" | "body">): string[];
+  fetchOpenSecurityAlerts(repo: string, cwd: string): Promise<OpenSecurityAlertRow[]>;
   selectSecurityPRs<T extends Pick<PrSnapshot, "title" | "body">>(prs: readonly T[], alertPackages: ReadonlySet<string>): T[];
   formatGhError(err: unknown): { message: string; stderr: string; status: number | null };
   findOpenDependencyBatchIssue(repo: string, cwd: string, logger: Logger, conventions?: GithubConventions): Promise<{ number: number } | undefined>;
   describeDependencyPR(number: number, title: string, body?: string): DependencyChange;
-  buildDependencyBatchIssue(landingBranch: string, changes: readonly DependencyChange[], conventions?: GithubConventions, baseBranch?: string): { title: string; body: string };
+  buildDependencyBatchIssue(landingBranch: string, changes: readonly DependencyChange[], conventions?: GithubConventions, baseBranch?: string, alerts?: readonly SecurityAlertGroup[]): { title: string; body: string };
   createIssue(repo: string, cwd: string, title: string, body: string, labels: string[], logger?: Logger): Promise<number | null>;
 }
 
@@ -73,9 +76,35 @@ export class SecuritySelection {
   }
 }
 
-/** The batch a set of PR snapshots makes. */
-export function batchOf(prs: readonly PrSnapshot[]): DependencyBatch {
-  return DependencyBatch.of(prs.map((p) => ({ number: p.number, headSha: p.headRefOid })));
+/**
+ * Step 2b: the critical/high alerts no selected PR fixes. A Dependabot PR is the usual carrier of a fix, but an alert
+ * can have none: Dependabot opens PRs on its own schedule and cap, a PR may target a branch the sweep does not read
+ * (the production branch), and a transitive dependency often gets no PR at all. Those alerts were never filed
+ * (2026-12-14: two repos with 113 and 24 open, none filed). Only on `dependabot.securityOnly`
+ * (the security lane); an unreadable alert list yields none, never "everything".
+ */
+export class UncoveredAlertSelection {
+  constructor(private readonly host: Pick<DependencyHostPort, "fetchOpenSecurityAlerts" | "dependencyPackagesOf" | "formatGhError">) {}
+
+  async select(repoConfig: RepoConfig, selectedPrs: readonly PrSnapshot[], logger: Logger): Promise<SecurityAlertGroup[]> {
+    if (!repoConfig.dependabot.securityOnly) return [];
+    let rows: OpenSecurityAlertRow[];
+    try {
+      rows = await this.host.fetchOpenSecurityAlerts(repoConfig.githubRepo, repoConfig.repoPath);
+    } catch (err) {
+      logger.warn("dependabot: could not read open security alerts — filing no alert-driven batch this cycle", {
+        ...this.host.formatGhError(err), repo: repoConfig.githubRepo,
+      });
+      return [];
+    }
+    const covered = new Set(selectedPrs.flatMap((p) => this.host.dependencyPackagesOf(p)));
+    return uncoveredAlertGroups(groupSecurityAlerts(rows), covered);
+  }
+}
+
+/** The batch a set of PR snapshots, and the alert groups no PR fixes, make. */
+export function batchOf(prs: readonly PrSnapshot[], alerts: readonly SecurityAlertGroup[] = []): DependencyBatch {
+  return DependencyBatch.of(prs.map((p) => ({ number: p.number, headSha: p.headRefOid })), alerts.map(alertRef));
 }
 
 /** A batch issue ready to file. */
@@ -89,9 +118,9 @@ export interface ComposedIssue {
 export class BatchIssueComposer {
   constructor(private readonly host: Pick<DependencyHostPort, "describeDependencyPR" | "buildDependencyBatchIssue">) {}
 
-  compose(repoConfig: RepoConfig, prs: readonly PrSnapshot[]): ComposedIssue {
+  compose(repoConfig: RepoConfig, prs: readonly PrSnapshot[], alerts: readonly SecurityAlertGroup[] = []): ComposedIssue {
     const changes = prs.map((p) => this.host.describeDependencyPR(p.number, p.title, p.body));
-    const { title, body } = this.host.buildDependencyBatchIssue(repoConfig.baseBranch, changes, repoConfig.github, repoConfig.baseBranch);
+    const { title, body } = this.host.buildDependencyBatchIssue(repoConfig.baseBranch, changes, repoConfig.github, repoConfig.baseBranch, alerts);
     return { title, body, changes };
   }
 }

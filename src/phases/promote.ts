@@ -16,7 +16,7 @@ import { codeHost } from "../plugins/registry.js";
 import type { PromotionIssue, ReleaseCarry } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
 import { DependencyBatchSweep } from "../dependency-batch/sweep.js";
-import { BatchIssueComposer, BatchIssueFiler, DependencyDiscovery, OpenBatchIssueProbe, SecuritySelection } from "../dependency-batch/collaborators.js";
+import { BatchIssueComposer, BatchIssueFiler, DependencyDiscovery, OpenBatchIssueProbe, SecuritySelection, UncoveredAlertSelection } from "../dependency-batch/collaborators.js";
 import { DependencyBatchFilingPolicy } from "../dependency-batch/policy.js";
 import { dependencyBatchLoopAlert } from "../unstick.js";
 import { prNumberFromUrl } from "../pr-url.js";
@@ -89,6 +89,7 @@ export function tryFileDependencyBatchIssue(
   return new DependencyBatchSweep({
     discovery: new DependencyDiscovery(host),
     security: new SecuritySelection(host),
+    alerts: new UncoveredAlertSelection(host),
     openIssue: new OpenBatchIssueProbe(host),
     ledger: rt.dependencyBatches,
     policy: new DependencyBatchFilingPolicy(),
