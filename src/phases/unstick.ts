@@ -40,7 +40,7 @@ import { codeHost } from "../plugins/registry.js";
 import type { CodeHost } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
 import { emit, workSourceFor } from "../work-source.js";
-import { planStageStalls, releaseWaits } from "../stage-stalls.js";
+import { gateAnswered, planStageStalls, releaseWaits } from "../stage-stalls.js";
 import type { StageOrDone } from "../lifecycle.js";
 
 function transcript(repoConfig: RepoConfig, what: string, cycleNumber: number): string {
@@ -311,6 +311,7 @@ async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, conf
     buildOccupied,
     held,
     waiting,
+    new Set([...loaded.records].filter(([n, r]) => gateAnswered(n, r.unstick)).map(([n]) => n)),
   );
   const now = new Date().toISOString();
   const index = new Set(plan.index);

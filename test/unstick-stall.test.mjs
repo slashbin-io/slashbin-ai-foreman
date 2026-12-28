@@ -252,7 +252,7 @@ test("a legacy escalated release gate (recalled, then given up on) resolves its 
 // --- Stage stalls: approved / prodVerifyHeld -> Foreman, awaitingRelease -> the escalation owner (stage-stalls.ts) ---
 import { activeWorkSource } from "../dist/plugins/registry.js";
 import { registerWorkSource } from "../dist/work-source.js";
-import { planStageStalls, releaseWaits } from "../dist/stage-stalls.js";
+import { gateAnswered, planStageStalls, releaseWaits } from "../dist/stage-stalls.js";
 
 /** Runs `body` with the work source's snapshot answering `stages()` ({ issue: stage }), or throwing when it returns null. */
 async function withStages(stages, body) {
@@ -543,4 +543,36 @@ test("releaseWaits: only a merged release with a time still ahead, and not a car
   assert.deepEqual([...releaseWaits([releaseOf({ issues: [7, 8], retryAt: ahead }), releaseOf({ pr: 101, issues: [8], phase: "deploying" })], now)], [7]);
   const plan = planStageStalls(new Map([[1, "releasing"], [2, "releasing"], [3, "awaitingSignoff"]]), new Map([[1, undefined], [2, undefined], [3, undefined]]), new Map(), [], "o/host", false, new Set(), new Set([1, 3]));
   assert.deepEqual(plan.report.map((r) => r.issue), [2, 3], "the wait covers the releasing stage only");
+});
+
+// The outcome gate already has an owner's answer: a card Ray holds is not "waiting on the EM to run the gate".
+test("a card whose release gate the EM answered opens no outcome-gate stall, and a live one resolves; any other gate state still stalls", () => {
+  const entry = (status) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: "r", status, attempts: 1, since: APPROVED } });
+  for (const status of ["escalated", "declined"]) assert.equal(gateAnswered(7, entry(status)), true, status);
+  for (const status of ["pending", "invoked", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status)), false, status);
+  assert.equal(gateAnswered(7, undefined), false, "never asked");
+  assert.equal(gateAnswered(8, entry("declined")), false, "another card's answer");
+  const live = { "stage-pending-verification": { state: "escalated", cause: "stage-pending-verification", affected: [] } };
+  const plan = planStageStalls(new Map([[1, "pendingVerification"], [2, "pendingVerification"], [3, "pendingVerification"], [4, "awaitingSignoff"]]),
+    new Map([[1, undefined], [2, live], [3, undefined], [4, undefined]]), new Map(), [], "o/host", false, new Set(), new Set(), new Set([1, 2, 4]));
+  assert.deepEqual(plan.report.map((r) => r.issue), [3, 4], "the answer covers the outcome gate only");
+  assert.deepEqual(plan.resolve, [{ issue: 2, cause: "stage-pending-verification" }]);
+});
+
+test("the pass reads the gate's answer off the card's record: a declined gate resolves the stall, a gate asked again stalls", async () => {
+  const w = world();
+  writeFileSync(openFile, '[{"number":7,"title":"t","labels":[]}]');
+  const answer = (status) => w.rt.records.updateIssueRecord(w.repo, 7, (d) => {
+    d.unstick = { ...d.unstick, "7:release-gate": { issue: 7, kind: "release-gate", reason: "r", status, attempts: 1, since: APPROVED } };
+  });
+  await withStages(() => ({ 7: "pendingVerification" }), async () => {
+    await w.pass(1);
+    assert.equal((await w.stall(7, "stage-pending-verification")).state, "open");
+    await answer("declined");
+    await w.pass(2);
+    assert.equal((await w.stall(7, "stage-pending-verification")).state, "resolved");
+    await answer("pending");
+    await w.pass(3);
+    assert.equal((await w.stall(7, "stage-pending-verification")).state, "open");
+  });
 });

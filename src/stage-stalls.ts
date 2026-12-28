@@ -38,6 +38,11 @@
 // one already open on it resolves. Once the time has passed it is ruled as before, so a re-verification that never
 // runs still stalls (2026-12-22: a card live since 5:14 pm, waiting until 10:22 pm, was raised as "has not reached production").
 //
+// A card at the outcome gate whose `release-gate` question the EM answered without signing (`gateAnswered`) is not
+// stalled: the gate ran, and it waits on what the answer named (a grant, a hold). That question is asked again when the
+// card's labels or grant change. A gate never asked, still pending, taken without an answer, or whose call failed is
+// not answered, so it still stalls (2026-12-28: a card Ray held until he tested on dev was raised as "run the outcome gate").
+//
 // Read from the work source's own snapshot, the stage the board shows. A stall starts when the unstick pass
 // first sees the card at the stage (the record keeps that start; nothing earlier is known), and resolves on
 // the first pass that sees the card anywhere else. Dark behind FOREMAN_STALL_CLOCK like every stall.
@@ -45,6 +50,7 @@
 import type { StageOrDone } from "./lifecycle.js";
 import type { ProdRelease } from "./issue-records.js";
 import type { StallCause, StallRecord } from "./stall-clock.js";
+import { unstickKey, type UnstickEntry } from "./unstick.js";
 
 export interface StageStallRule {
   readonly cause: StallCause;
@@ -120,13 +126,22 @@ export function releaseWaits(releases: readonly ProdRelease[], now: number): Set
 }
 
 /**
+ * True when the EM answered the card's `release-gate` question without signing it: `escalated` or `declined`. `invoked`
+ * is a gate the EM took and may have dropped, and `held`, `refused` and `failed` are calls it never answered. Pure.
+ */
+export function gateAnswered(issue: number, unstick: Readonly<Record<string, UnstickEntry>> | undefined): boolean {
+  const status = unstick?.[unstickKey(issue, "release-gate")]?.status;
+  return status === "escalated" || status === "declined";
+}
+
+/**
  * What one pass does. `stages`: the open lifecycle cards' stages. `open`: the readable open cards' stalls. `closed`:
  * the readable stalls of indexed cards no longer open. `unreadable`: indexed cards whose record could not be read,
  * left alone and kept in the index for the next pass. `buildOccupied`: the picker's own read that the repo's build is
  * taken (a build session running, or an open feature PR), which the board cannot show: a building card keeps its
  * `approved` label until its PR is labelled.
  * `held`: approved cards the picker holds on a precondition. `waiting`: cards whose merged release waits on a time still
- * ahead (`releaseWaits`). Pure.
+ * ahead (`releaseWaits`). `answered`: cards whose outcome gate the EM answered (`gateAnswered`). Pure.
  */
 export function planStageStalls(
   stages: ReadonlyMap<number, StageOrDone>,
@@ -137,6 +152,7 @@ export function planStageStalls(
   buildOccupied = false,
   held: ReadonlySet<number> = new Set(),
   waiting: ReadonlySet<number> = new Set(),
+  answered: ReadonlySet<number> = new Set(),
 ): StageStallPlan {
   const plan: StageStallPlan = { report: [], resolve: [], index: [] };
   const index = new Set<number>(unreadable);
@@ -158,7 +174,8 @@ export function planStageStalls(
     const queued = stage === "approved" && (building || held.has(issue));
     const covered = releaseOwned && stage !== undefined && RELEASE_STAGES.has(stage);
     const timed = stage === "releasing" && waiting.has(issue);
-    const rule = stage && !queued && !covered && !timed ? STAGE_STALL_RULES[stage] : undefined;
+    const ruled = stage === "pendingVerification" && answered.has(issue);
+    const rule = stage && !queued && !covered && !timed && !ruled ? STAGE_STALL_RULES[stage] : undefined;
     for (const cause of STAGE_STALL_CAUSES) {
       if (rule?.cause === cause && (live(cardStalls, cause) || (other(cardStalls).length === 0 && !named.has(issue)))) {
         index.add(issue);
