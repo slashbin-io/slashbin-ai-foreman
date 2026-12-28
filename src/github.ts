@@ -105,6 +105,7 @@ export {
   dependencyBatchBases,
   findDependencyPRs,
   fetchOpenAlertPackages,
+  fetchOpenSecurityAlerts,
   dependencyPackagesOf,
   selectSecurityPRs,
   DEPENDENCY_BATCH_TITLE_PREFIX,

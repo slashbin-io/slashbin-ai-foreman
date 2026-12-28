@@ -22,16 +22,20 @@ export const repoConfig = (over = {}) => ({
 export class FakeLedger {
   constructor() { this.table = new Map(); this.broken = false; this.failWrites = false; }
   #h(batch) {
-    if (!this.table.has(batch.key)) this.table.set(batch.key, { prs: [...batch.prs], filings: [], issues: [] });
+    if (!this.table.has(batch.key)) this.table.set(batch.key, { prs: [...batch.prs], ...(batch.alerts.length ? { alerts: [...batch.alerts] } : {}), filings: [], issues: [] });
     return this.table.get(batch.key);
   }
   async historyOf(_r, batch) { return this.broken ? null : structuredClone(this.table.get(batch.key)); }
+  async alertsAlreadyFiled(_r, now) {
+    const { filedAlertRefs } = await import("../dist/dependency-batch/ledger.js");
+    return this.broken ? null : filedAlertRefs(this.table.values(), now);
+  }
   async recordFiling(_r, batch, at) { if (this.failWrites) return false; this.#h(batch).filings.push(at.toISOString()); return true; }
   async attachIssue(_r, batch, n) { this.#h(batch).issues.push(n); return true; }
   async batchOfIssue(_r, issue) {
     if (this.broken) return null;
     const { DependencyBatch } = await import("../dist/dependency-batch/batch.js");
-    for (const h of this.table.values()) if (h.issues.includes(issue)) return { batch: DependencyBatch.fromRefs(h.prs), history: structuredClone(h) };
+    for (const h of this.table.values()) if (h.issues.includes(issue)) return { batch: DependencyBatch.fromRefs(h.prs, h.alerts), history: structuredClone(h) };
     return undefined;
   }
   async recordOutcome(_r, batch, outcome, at) { const h = this.#h(batch); h.outcome = outcome; h.outcomeAt = at.toISOString(); return true; }
@@ -40,7 +44,7 @@ export class FakeLedger {
 /** A fake code host with one dependency PR list, one issue list and switches for each failure. */
 export class FakeHost {
   constructor() {
-    this.prs = []; this.issues = []; this.alerts = new Set(); this.alertsFail = false;
+    this.prs = []; this.issues = []; this.alerts = new Set(); this.alertsFail = false; this.alertRows = []; this.alertRowsFail = false;
     this.retireFails = false; this.retired = []; this.filed = []; this.nextIssue = 100; this.ghFails = false;
   }
   addPr(number, headRefOid, title = `chore(deps): bump pkg${number} from 1.0.0 to 2.0.0`, base = "features") {
@@ -50,6 +54,7 @@ export class FakeHost {
   dependencyBatchBases = dependencyBatchBases;
   findDependencyPRs(_r, _c, bases) { return this.prs.filter((p) => bases.includes(p.baseRefName)); }
   fetchOpenAlertPackages() { if (this.alertsFail) throw new Error("404"); return this.alerts; }
+  fetchOpenSecurityAlerts() { if (this.alertRowsFail) throw new Error("404"); return this.alertRows; }
   selectSecurityPRs = selectSecurityPRs;
   formatGhError(err) { return { message: String(err), stderr: "", status: 1 }; }
   findOpenDependencyBatchIssue() { return this.issues.find((i) => i.open); }
