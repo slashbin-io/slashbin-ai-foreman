@@ -41,7 +41,7 @@
 // A card at the outcome gate whose `release-gate` question the EM answered without signing (`gateAnswered`) is not
 // stalled: the gate ran, and it waits on what the answer named (a grant, a hold). That question is asked again when the
 // card's labels or grant change. A gate never asked, still pending, taken without an answer, or whose call failed is
-// not answered, so it still stalls (2026-12-28: a card Ray held until he tested on dev was raised as "run the outcome gate").
+// not answered, so it still stalls (2026-12-28: a card its owner held until a dev test was raised as "run the outcome gate").
 //
 // Read from the work source's own snapshot, the stage the board shows. A stall starts when the unstick pass
 // first sees the card at the stage (the record keeps that start; nothing earlier is known), and resolves on

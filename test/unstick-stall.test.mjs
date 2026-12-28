@@ -545,7 +545,7 @@ test("releaseWaits: only a merged release with a time still ahead, and not a car
   assert.deepEqual(plan.report.map((r) => r.issue), [2, 3], "the wait covers the releasing stage only");
 });
 
-// The outcome gate already has an owner's answer: a card Ray holds is not "waiting on the EM to run the gate".
+// The outcome gate already has an owner's answer: a card on hold is not "waiting on the EM to run the gate".
 test("a card whose release gate the EM answered opens no outcome-gate stall, and a live one resolves; any other gate state still stalls", () => {
   const entry = (status) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: "r", status, attempts: 1, since: APPROVED } });
   for (const status of ["escalated", "declined"]) assert.equal(gateAnswered(7, entry(status)), true, status);
