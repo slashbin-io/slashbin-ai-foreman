@@ -118,7 +118,7 @@ link and the next pass builds the fix first.
 **A person's PR with no approved issue** (foreman#533). When an open feature PR names no open `approved` issue and at least one
 of its commits is a person's (not the Foreman's login, `trustedActors` or `backoff.skip.agentLogins`; a merge commit or a GitHub App counts like any other; a commit tied to
 no account is a person's), the Foreman raises the unstick kind `unlinked-pr` once for that PR, before any review, and holds the
-review until you answer. Write the issue from the PR and link it in the PR body with a closing keyword; the next pass adopts it.
+review until you answer. Write the issue from the PR, link it in the PR body with `Related to #N` and end the PR title with `(#N)`; the next pass adopts it. Never a closing keyword: where the base is the default branch it closes the card at merge, and the release then reads as work with no issue.
 Escalated or declined, the PR is reviewed with no issue, as an agent's is. One that names an open issue without `approved` is raised
 too, and stays held until the issue is approved or the PR is closed. With no EM configured, or commit authors that cannot be read,
 nothing is raised. An EM that cannot be reached after 3 calls does not hold the PR.
