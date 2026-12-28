@@ -1,7 +1,7 @@
 // Shared fixtures for the dependency-batch tests (foreman#230): an in-memory fake of the
 // DependencyBatchLedger interface, and a stateful fake code host the real collaborators run against.
 import {
-  describeDependencyPR, buildDependencyBatchIssue, selectSecurityPRs, dependencyBatchBases, dependencyPackagesOf,
+  describeDependencyPR, buildDependencyBatchIssue, selectSecurityPRs, dependencyBatchBases,
 } from "../dist/github/dependencies.js";
 
 export const quiet = { info() {}, warn() {}, error() {}, debug() {}, child() { return quiet; } };
@@ -56,7 +56,6 @@ export class FakeHost {
   fetchOpenAlertPackages() { if (this.alertsFail) throw new Error("404"); return this.alerts; }
   fetchOpenSecurityAlerts() { if (this.alertRowsFail) throw new Error("404"); return this.alertRows; }
   selectSecurityPRs = selectSecurityPRs;
-  dependencyPackagesOf = dependencyPackagesOf;
   formatGhError(err) { return { message: String(err), stderr: "", status: 1 }; }
   findOpenDependencyBatchIssue() { return this.issues.find((i) => i.open); }
   describeDependencyPR = describeDependencyPR;

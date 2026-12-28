@@ -1,11 +1,11 @@
-// Alert-driven batches: an open critical/high alert with a published fix and no Dependabot PR that bumps its package
-// is filed too (2026-12-14: two repos with 113 and 24 alerts, none filed).
+// Alert-driven batches: every open critical/high alert with a published fix is listed, beside any Dependabot PR
+// (2026-12-14: two repos with 113 and 24 alerts, none filed).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DependencyBatchSweep } from "../dist/dependency-batch/sweep.js";
 import { DependencyBatchFilingPolicy } from "../dist/dependency-batch/policy.js";
 import {
-  DependencyDiscovery, SecuritySelection, UncoveredAlertSelection, BatchIssueComposer, BatchIssueFiler, OpenBatchIssueProbe,
+  DependencyDiscovery, SecuritySelection, AlertSelection, BatchIssueComposer, BatchIssueFiler, OpenBatchIssueProbe,
 } from "../dist/dependency-batch/collaborators.js";
 import { DependencyBatchLanding } from "../dist/dependency-batch/landing.js";
 import { DependencyBatch } from "../dist/dependency-batch/batch.js";
@@ -16,7 +16,7 @@ const sec = (over = {}) => repoConfig({ dependabot: { securityOnly: true }, ...o
 const row = (pkg, manifest, patched, severity = "high") => ({ package: pkg, manifest, patched, severity });
 function build(host, ledger) {
   const sweep = new DependencyBatchSweep({
-    discovery: new DependencyDiscovery(host), security: new SecuritySelection(host), alerts: new UncoveredAlertSelection(host),
+    discovery: new DependencyDiscovery(host), security: new SecuritySelection(host), alerts: new AlertSelection(host),
     openIssue: new OpenBatchIssueProbe(host), ledger, policy: new DependencyBatchFilingPolicy(), composer: new BatchIssueComposer(host),
     filer: new BatchIssueFiler(host), notifier: { async batchLooping() { return true; } },
   });
@@ -47,25 +47,48 @@ test("alerts with no Dependabot PR at all file one approved batch (PRs on main o
   assert.match(f.title, /^chore\(deps\): validate and land 2 dependency updates/);
   assert.deepEqual(f.labels, ["approved", "ship to prod"]);
   assert.match(f.body, /\| `app-b\/package-lock\.json` \| undici \| critical \| `6\.29\.1` \|/);
-  assert.match(f.body, /No open Dependabot pull request fixes the 2 critical/);
+  assert.match(f.body, /No open Dependabot security pull request targets a working branch for the 2 critical/);
   assert.doesNotMatch(f.body, /Merge the Dependabot branches/);
   assert.match(f.body, /1\. Install from the lockfile/);
 });
 
-test("a package a selected PR already bumps is not repeated as an alert row", async () => {
-  const host = new FakeHost(), ledger = new FakeLedger();
-  host.addPr(7, "s7", "chore(deps): bump ws from 8.20.0 to 8.21.0", "develop");
-  host.alerts = new Set(["ws"]);
-  host.alertRows = [row("ws", "package-lock.json", "8.21.0"), row("tar", "desktop/package-lock.json", "8.0.2")];
-  const { sweep } = build(host, ledger);
-  await sweep.run(sec(), quiet);
-  const f = host.filed[0];
-  assert.match(f.title, /2 dependency updates/);
-  assert.match(f.body, /\| #7 \| ws \|/);
-  assert.doesNotMatch(f.body, /\| `package-lock\.json` \| ws \|/);
-  assert.match(f.body, /\| `desktop\/package-lock\.json` \| tar \| high \| `8\.0\.2` \|/);
-  assert.match(f.body, /Merge the Dependabot branches/);
-});
+// The sweep never guesses which alerts a PR fixes (Tech Lead review of #542: a PR for /app-a hid the same package's alert
+// in app-b). Whatever the PR says about folder, package or version, every alert row reaches the filed issue.
+const REQ = "| [ws](https://github.com/websockets/ws) | `8.20.0` | `8.21.0` |";
+const PR_SHAPES = [
+  ["root, no folder named", "chore(deps): bump ws from 8.20.0 to 8.21.0", ""],
+  ["one folder, the other lockfile", "chore(deps): bump ws from 8.20.0 to 8.21.0 in /app-a", ""],
+  ["the alert's own folder", "chore(deps): bump ws from 8.20.0 to 8.21.0 in /app-b", ""],
+  ["target below the fix", "chore(deps): bump ws from 8.19.0 to 8.20.0 in /app-b", ""],
+  ["target above the fix", "chore(deps): bump ws from 8.20.0 to 9.0.0 in /app-b", ""],
+  ["target not a version", "chore(deps): bump ws from 8.20.0 to next in /app-b", ""],
+  ["no target", "chore(deps): bump ws in /app-b", "Bumps ws."],
+  ["grouped, Updates lines", "chore(deps): bump the npm group across 2 directories with 1 update", "Updates `ws` from 8.20.0 to 8.21.0"],
+  ["Bumps link line", "chore(deps): bump the npm group in /app-a", "Bumps [ws](https://github.com/websockets/ws) from 8.20.0 to 8.21.0."],
+  ["linked requirements summary", "chore(deps): update ws requirement in /app-a", "Updates the requirements on [ws](https://github.com/websockets/ws) to permit the latest version."],
+  ["version table", "chore(deps): bump the npm group with 1 update", `| Package | From | To |\n| --- | --- | --- |\n${REQ}`],
+];
+for (const [name, title, body] of PR_SHAPES) {
+  test(`every alert row is filed beside a PR for the same package: ${name}`, async () => {
+    const host = new FakeHost(), ledger = new FakeLedger();
+    host.addPr(7, "s7", title, "develop");
+    host.prs[0].body = body;
+    host.selectSecurityPRs = (prs) => [...prs]; // the PR is in the batch, whatever its text parses to
+    host.alertRows = [
+      row("ws", "package-lock.json", "8.21.0"), row("ws", "app-a/package-lock.json", "8.21.0", "critical"),
+      row("ws", "app-b/package-lock.json", "7.5.11"), row("ws", "app-b/package-lock.json", "8.21.0"),
+    ];
+    assert.equal(await build(host, ledger).sweep.run(sec(), quiet), 100);
+    const f = host.filed[0];
+    assert.match(f.title, /validate and land 1 dependency update and 3 security alerts on/);
+    assert.match(f.body, /\| #7 \|/);
+    assert.match(f.body, /\| `package-lock\.json` \| ws \| high \| `8\.21\.0` \|/);
+    assert.match(f.body, /\| `app-a\/package-lock\.json` \| ws \| critical \| `8\.21\.0` \|/);
+    assert.match(f.body, /\| `app-b\/package-lock\.json` \| ws \| high \| `7\.5\.11`, `8\.21\.0` \|/);
+    assert.match(f.body, /check each row, never assume it/);
+    assert.match(f.body, /Merge the Dependabot branches/);
+  });
+}
 
 test("only non-security PRs open, alerts name other packages -> files the alert batch", async () => {
   const host = new FakeHost(), ledger = new FakeLedger();

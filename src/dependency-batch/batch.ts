@@ -1,5 +1,5 @@
 // A dependency batch: what one batch issue stands for: a set of Dependabot PRs, and the
-// open critical/high alerts no such PR fixes (either may be empty).
+// open critical/high alerts with a published fix (either may be empty).
 //
 // A value object. It has an identity and nothing else: no behaviour that knows
 // about GitHub, filing or outcomes. Two batches are the same batch exactly when
@@ -20,7 +20,7 @@ export class DependencyBatch {
   /** The PRs, ordered by number, each once. */
   readonly prs: readonly DependencyPrRef[];
   /**
-   * Open critical/high alerts that no open Dependabot PR fixes, each as `manifest:package>=patched`
+   * Open critical/high alerts with a published fix, each as `manifest:package>=patched`
    * (see `alertRef`), sorted, each once. Empty for a PR-only batch, whose key is then unchanged.
    */
   readonly alerts: readonly string[];

@@ -7,7 +7,7 @@ import type { Logger } from "../logger.js";
 import { alertRef } from "./alerts.js";
 import type { DependencyBatch } from "./batch.js";
 import {
-  batchOf, type UncoveredAlertSelection, type BatchIssueComposer, type BatchIssueFiler, type DependencyDiscovery, type OpenBatchIssueProbe, type SecuritySelection,
+  batchOf, type AlertSelection, type BatchIssueComposer, type BatchIssueFiler, type DependencyDiscovery, type OpenBatchIssueProbe, type SecuritySelection,
 } from "./collaborators.js";
 import type { DependencyBatchLedger } from "./ledger.js";
 import type { DependencyBatchFilingPolicy } from "./policy.js";
@@ -21,7 +21,7 @@ export interface SweepParts {
   discovery: DependencyDiscovery;
   security: SecuritySelection;
   /** The alert-driven half. Absent = PR-only batches, as before. */
-  alerts?: UncoveredAlertSelection;
+  alerts?: AlertSelection;
   openIssue: OpenBatchIssueProbe;
   ledger: DependencyBatchLedger;
   policy: DependencyBatchFilingPolicy;
@@ -39,13 +39,13 @@ export class DependencyBatchSweep {
 
     const found = await discovery.discover(repoConfig, logger);
     const prs = found ? await security.select(repoConfig, found.prs, logger) : [];
-    const uncovered = this.parts.alerts ? await this.parts.alerts.select(repoConfig, prs, logger) : [];
-    const alreadyFiled = uncovered.length > 0 ? await ledger.alertsAlreadyFiled(repoConfig, now) : new Set<string>();
+    const openAlerts = this.parts.alerts ? await this.parts.alerts.select(repoConfig, logger) : [];
+    const alreadyFiled = openAlerts.length > 0 ? await ledger.alertsAlreadyFiled(repoConfig, now) : new Set<string>();
     if (alreadyFiled === null) {
       logger.debug("the dependency ledger could not be read; filing nothing");
       return null;
     }
-    const alertGroups = uncovered.filter((g) => !alreadyFiled.has(alertRef(g)));
+    const alertGroups = openAlerts.filter((g) => !alreadyFiled.has(alertRef(g)));
     if (prs.length === 0 && alertGroups.length === 0) return null;
     const bases = found?.bases ?? [repoConfig.baseBranch];
 

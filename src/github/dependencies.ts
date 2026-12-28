@@ -149,7 +149,7 @@ export function selectSecurityPRs<T extends Pick<PrSnapshot, "title" | "body">>(
 }
 
 // ---------------------------------------------------------------------------
-// Alert-driven coverage: critical/high alerts that no Dependabot PR fixes
+// Alert-driven coverage: critical/high alerts with a published fix
 // ---------------------------------------------------------------------------
 
 /**
@@ -313,9 +313,9 @@ export function buildDependencyBatchIssue(
 ): { title: string; body: string } {
   const majors = changes.filter((c) => c.major === true);
   const unknownMajors = changes.filter((c) => c.major === null);
-  const n = changes.length + alerts.length;
+  const n = changes.length || alerts.length;
   const title =
-    `${conventions.dependencyBatchTitlePrefix}${n} dependency update${n === 1 ? "" : "s"} on \`${landingBranch}\`` +
+    `${conventions.dependencyBatchTitlePrefix}${n} dependency update${n === 1 ? "" : "s"}${changes.length > 0 && alerts.length > 0 ? ` and ${alerts.length} security alert${alerts.length === 1 ? "" : "s"}` : ""} on \`${landingBranch}\`` +
     (majors.length > 0 ? ` (${majors.length} major)` : "") +
     (unknownMajors.length > 0 ? ` (${unknownMajors.length} unknown)` : "");
 
@@ -336,7 +336,7 @@ export function buildDependencyBatchIssue(
   const body = [
     `## Problem`,
     ``,
-    ...(prCount === 0 ? [`No open Dependabot pull request fixes the ${alerts.length} critical or high security alert${alerts.length === 1 ? "" : "s"} below, so nothing else would ever land ${alerts.length === 1 ? "it" : "them"}.`] : [`${prCount} Dependabot pull request${prCount === 1 ? "" : "s"} target \`${landingBranch}\` (or the legacy shared branch) and ${prCount === 1 ? "is" : "are"} not merged.`,
+    ...(prCount === 0 ? [`No open Dependabot security pull request targets a working branch for the ${alerts.length} critical or high security alert${alerts.length === 1 ? "" : "s"} below, so nothing else would ever land ${alerts.length === 1 ? "it" : "them"}.`] : [`${prCount} Dependabot pull request${prCount === 1 ? "" : "s"} target \`${landingBranch}\` (or the legacy shared branch) and ${prCount === 1 ? "is" : "are"} not merged.`,
     `They do not reach \`${baseBranch}\` on their own: a bump aimed at the feature branch has no`,
     `mechanical merge path, because a CI check rollup proves the code compiles and never`,
     `proves the application still runs.`]),
@@ -353,7 +353,7 @@ export function buildDependencyBatchIssue(
     ...changes.map(row),
     ``]),
     ...(alerts.length === 0 ? [] : [
-      `${prCount === 0 ? "" : "Also: "}these open critical/high Dependabot alerts have a published fix and **no open Dependabot PR that bumps the package**. A manifest path is relative to the repo root; patched versions are the alert's first fixed release, and the highest one clears every alert on that package.`,
+      `${prCount === 0 ? "" : "Also: "}these open critical/high Dependabot alerts have a published fix.${prCount === 0 ? "" : " **A PR above may fix some of them, in some folders only: check each row, never assume it.**"} A manifest path is relative to the repo root; patched versions are the alert's first fixed release, and the highest one clears every alert on that package.`,
       ``,
       `| Manifest | Package | Severity | Patched in |`,
       `|---|---|---|---|`,
@@ -363,7 +363,7 @@ export function buildDependencyBatchIssue(
     `## Required Changes`,
     ``,
     ...(alerts.length === 0 ? [] : [
-      `**Alert rows:** raise each listed package, in its own manifest's lockfile, to at least the highest patched version shown (update the direct dependency, or an \`overrides\`/\`resolutions\` entry when it is transitive). Re-run that lockfile's install, then confirm the lockfile resolves the package at or above the floor. Drop a row only when no compatible version can be installed, and say why.`,
+      `**Alert rows:** ${prCount === 0 ? "" : "after the PRs above are merged into your branch, a row whose own lockfile already resolves the package at or above its highest patched version needs nothing more. For every other row, "}raise each listed package, in its own manifest's lockfile, to at least the highest patched version shown (update the direct dependency, or an \`overrides\`/\`resolutions\` entry when it is transitive). Re-run that lockfile's install, then confirm the lockfile resolves the package at or above the floor. Drop a row only when no compatible version can be installed, and say why.`,
       ``,
     ]),
     ...(prCount === 0 ? [] : [`Land every PR above through this issue's own PR into \`${landingBranch}\`, or leave behind the ones that cannot be landed`,

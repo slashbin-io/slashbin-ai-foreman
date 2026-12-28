@@ -152,9 +152,10 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
    PRs are left alone — not batched, merged or closed. If the alerts API cannot be read (404 when
    alerts are disabled, a network error) the cycle batches nothing. `dependabot.securityOnly: false`
    restores batching every Dependabot PR.
-   With `securityOnly` on, the same issue also covers each open critical or high alert that has a published fix and that no
-   PR in the batch bumps (one row per lockfile and package, `UncoveredAlertSelection`), so an alert is worked even when
-   Dependabot opened no PR for it. An alert with no published fix is not filed: a session cannot fix it. If the alert list cannot
+   With `securityOnly` on, the same issue also lists every open critical or high alert that has a published fix
+   (one row per lockfile and package, `AlertSelection`), so an alert is worked even when Dependabot opened no PR for it. A row is
+   listed even when a PR in the batch bumps the same package, because that PR may cover another folder or stop short of the fix;
+   the builder checks each row's lockfile after merging the PRs. An alert with no published fix is not filed: a session cannot fix it. If the alert list cannot
    be read, only the PRs are filed. An alert that was in a batch that ended is never filed again unless its fixed version
    moves; one whose issue closed with no recorded outcome waits 7 days (`alertsAlreadyFiled`). GitHub keeps an alert open until the
    default branch has the fix, so without this each release gap would file it again. The issue is

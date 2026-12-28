@@ -42,11 +42,3 @@ export function groupSecurityAlerts(rows: readonly OpenSecurityAlertRow[]): Secu
 export function alertRef(g: SecurityAlertGroup): string {
   return `${g.manifest}:${g.package}>=${g.patched[g.patched.length - 1]}`;
 }
-
-/** The groups no selected PR already fixes: a group is covered when a selected PR bumps its package. Pure. */
-export function uncoveredAlertGroups(
-  groups: readonly SecurityAlertGroup[],
-  coveredPackages: ReadonlySet<string>,
-): SecurityAlertGroup[] {
-  return groups.filter((g) => !coveredPackages.has(g.package));
-}

@@ -6,7 +6,7 @@ import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { DependencyChange, PrSnapshot } from "../code-host.js";
 import type { GithubConventions } from "../config-schema/github.js";
-import { alertRef, groupSecurityAlerts, uncoveredAlertGroups, type OpenSecurityAlertRow, type SecurityAlertGroup } from "./alerts.js";
+import { alertRef, groupSecurityAlerts, type OpenSecurityAlertRow, type SecurityAlertGroup } from "./alerts.js";
 import { DependencyBatch } from "./batch.js";
 
 /** The slice of the code host the sweep uses. `CodeHost` satisfies it. */
@@ -14,7 +14,6 @@ export interface DependencyHostPort {
   dependencyBatchBases(baseBranch: string | undefined, productionBranch: string, legacyFeatureBranch?: string): string[];
   findDependencyPRs(repo: string, cwd: string, bases: readonly string[], logger?: Logger, conventions?: GithubConventions): Promise<PrSnapshot[]>;
   fetchOpenAlertPackages(repo: string, cwd: string): Promise<Set<string>>;
-  dependencyPackagesOf(pr: Pick<PrSnapshot, "title" | "body">): string[];
   fetchOpenSecurityAlerts(repo: string, cwd: string): Promise<OpenSecurityAlertRow[]>;
   selectSecurityPRs<T extends Pick<PrSnapshot, "title" | "body">>(prs: readonly T[], alertPackages: ReadonlySet<string>): T[];
   formatGhError(err: unknown): { message: string; stderr: string; status: number | null };
@@ -77,16 +76,17 @@ export class SecuritySelection {
 }
 
 /**
- * Step 2b: the critical/high alerts no selected PR fixes. A Dependabot PR is the usual carrier of a fix, but an alert
- * can have none: Dependabot opens PRs on its own schedule and cap, a PR may target a branch the sweep does not read
- * (the production branch), and a transitive dependency often gets no PR at all. Those alerts were never filed
- * (2026-12-14: two repos with 113 and 24 open, none filed). Only on `dependabot.securityOnly`
- * (the security lane); an unreadable alert list yields none, never "everything".
+ * Step 2b: every open critical/high alert that has a published fix, whether or not a selected PR bumps its package.
+ * Dependabot often opens no PR for an alert (its own schedule and cap, a PR aimed at the production branch, a transitive
+ * dependency), and those were never filed (2026-12-14: two repos with 113 and 24 open, none filed). Whether a PR fixes an
+ * alert is NOT decided here: that means reading the PR's folders and versions out of its text, and a wrong guess drops
+ * the alert silently. The issue lists both, and the builder checks each row's lockfile after merging the PRs.
+ * Only on `dependabot.securityOnly` (the security lane); an unreadable alert list yields none, never "everything".
  */
-export class UncoveredAlertSelection {
-  constructor(private readonly host: Pick<DependencyHostPort, "fetchOpenSecurityAlerts" | "dependencyPackagesOf" | "formatGhError">) {}
+export class AlertSelection {
+  constructor(private readonly host: Pick<DependencyHostPort, "fetchOpenSecurityAlerts" | "formatGhError">) {}
 
-  async select(repoConfig: RepoConfig, selectedPrs: readonly PrSnapshot[], logger: Logger): Promise<SecurityAlertGroup[]> {
+  async select(repoConfig: RepoConfig, logger: Logger): Promise<SecurityAlertGroup[]> {
     if (!repoConfig.dependabot.securityOnly) return [];
     let rows: OpenSecurityAlertRow[];
     try {
@@ -97,12 +97,11 @@ export class UncoveredAlertSelection {
       });
       return [];
     }
-    const covered = new Set(selectedPrs.flatMap((p) => this.host.dependencyPackagesOf(p)));
-    return uncoveredAlertGroups(groupSecurityAlerts(rows), covered);
+    return groupSecurityAlerts(rows);
   }
 }
 
-/** The batch a set of PR snapshots, and the alert groups no PR fixes, make. */
+/** The batch a set of PR snapshots, and of alert groups, make. */
 export function batchOf(prs: readonly PrSnapshot[], alerts: readonly SecurityAlertGroup[] = []): DependencyBatch {
   return DependencyBatch.of(prs.map((p) => ({ number: p.number, headSha: p.headRefOid })), alerts.map(alertRef));
 }

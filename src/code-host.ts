@@ -541,8 +541,6 @@ export interface CodeHost {
   dependencyBatchBases(baseBranch: string | undefined, productionBranch: string, legacyFeatureBranch?: string): string[];
   describeDependencyPR(number: number, title: string, body?: string): DependencyChange;
   fetchOpenAlertPackages(repo: string, cwd: string): Promise<Set<string>>;
-  /** The packages a dependency PR bumps, lower-cased. */
-  dependencyPackagesOf(pr: Pick<PrSnapshot, "title" | "body">): string[];
   /** Open critical/high alerts that have a patched version. Throws when the alert list cannot be read. */
   fetchOpenSecurityAlerts(repo: string, cwd: string): Promise<OpenSecurityAlertRow[]>;
   findDependencyPRs(repo: string, cwd: string, bases: readonly string[], logger?: Logger, conventions?: GithubConventions): Promise<PrSnapshot[]>;
