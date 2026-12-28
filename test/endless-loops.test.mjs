@@ -209,6 +209,7 @@ test("#45: a side-branch PR into the base branch keeps its issue covered but hol
   assert.equal(held[0].skipped, true, "held for a person");
   assert.match(held[0].reason, /PR #50/);
   assert.match(held[0].reason, /Owner: the EM/);
+  assert.equal(held[0].sideBranchPr, 50, "named, so the implement phase can hand it to the EM");
 });
 
 test("#45: a Foreman-owned PR covers its issue with no hold", async () => {

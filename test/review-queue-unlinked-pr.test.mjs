@@ -11,7 +11,7 @@ import { codeHost } from "../dist/plugins/registry.js";
 import { loadConfig } from "../dist/config.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
 import { EmHandoffs, HandoffNotSaved, UNSTICK_MAX_ATTEMPTS, unstickKey } from "../dist/unstick.js";
-import { personCommits, unlinkedPrDedupeKey, unlinkedPrHandoff } from "../dist/phases/unlinked-pr.js";
+import { personCommits, raiseSideBranchHolds, sideBranchDedupeKey, unlinkedPrDedupeKey, unlinkedPrHandoff } from "../dist/phases/unlinked-pr.js";
 
 await startAgentPlugins();
 
@@ -84,6 +84,10 @@ function arrange({ body = "", issues = [], commits = [commit("")], rawCommits, c
       const rt = { records, handoffs: new EmHandoffs(records) };
       return codeHost().findPRsNeedingReview(repo, TL, logger, unlinkedPrHandoff(rt, repo, config, logger));
     },
+    // What the implement phase does with the hold the work source reports for a PR on a branch the Foreman does not own.
+    sidePass: (issues = [98]) => raiseSideBranchHolds({ records, handoffs: new EmHandoffs(records) }, repo, config,
+      issues.map((issueNumber) => ({ item: { issueNumber, repo: github }, reason: "r", skipped: true, sideBranchPr: 99 })), logger),
+    sideKey: unstickKey(0, "unlinked-pr", sideBranchDedupeKey(github, 99)),
     raised: () => Object.values(doc.unstick ?? {}),
     set: (d) => { doc = d; },
     push: (c) => { const st = JSON.parse(readFileSync(ghState, "utf8")); st.rawCommits.push(c); st.pr.headRefOid = "f00d001"; writeFileSync(ghState, JSON.stringify(st)); },
@@ -204,4 +208,41 @@ test("text from a commit cannot add a line to the EM's prompt", async () => {
   assert.ok(!t.raised()[0].reason.includes("\n"));
   assert.ok(t.raised()[0].reason.length < 300);
   assert.deepEqual(personCommits([commit("")], []).length, 1);
+});
+
+// --- a person's PR that names an approved issue from a side branch (2026-12-28) ---
+
+test("side branch: a person's PR is handed to the EM once, across passes and restarts, naming the PR and its issues", async () => {
+  const t = arrange({ commits: [commit("someone")] });
+  for (let i = 0; i < 3; i++) await t.sidePass([98, 97]);
+  assert.equal(t.raised().length, 1);
+  const [e] = t.raised();
+  assert.deepEqual([e.kind, e.issue, e.status], ["unlinked-pr", 0, "pending"]);
+  assert.match(e.reason, /PR #99 SIDE BRANCH: covers approved #98, #97 from a branch that does not start `foreman\/`/);
+  assert.match(e.reason, /Commit authors: someone Some Name\./);
+  assert.equal(t.commitReads(), 1);
+});
+
+test("side branch: an answered hand-off is never asked again, and the no-issue question's receipt does not answer it", async () => {
+  const t = arrange({ commits: [commit("someone")] });
+  t.set({ receipts: { [t.sideKey]: "2026-12-28T00:00:00Z" } });
+  await t.sidePass();
+  assert.deepEqual(t.raised(), []);
+  t.set({ receipts: { [t.key]: "2026-12-28T00:00:00Z" } });
+  await t.sidePass();
+  assert.equal(t.raised().length, 1);
+});
+
+test("side branch: an agent's PR, no EM, unread authors or an unreadable record raise nothing", async () => {
+  for (const o of [{ commits: [commit("Other-Agent")] }, { em: false }, { commitsFail: true }, { unreadable: true }]) {
+    const t = arrange({ commits: [commit("someone")], ...o });
+    await t.sidePass();
+    assert.deepEqual(t.raised(), [], JSON.stringify(o));
+  }
+});
+
+test("side branch: a record that cannot be written does not stop the build pass", async () => {
+  const t = arrange({ commits: [commit("someone")], failWrites: true });
+  await t.sidePass();
+  assert.deepEqual(t.raised(), []);
 });

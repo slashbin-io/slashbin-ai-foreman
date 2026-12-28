@@ -22,6 +22,7 @@ import { codeHost } from "../plugins/registry.js";
 import type { CodeHost, SkipGate } from "../code-host.js";
 import { HandoffNotSaved } from "../unstick.js";
 import { correctiveChainHold } from "./corrective-chain.js";
+import { raiseSideBranchHolds } from "./unlinked-pr.js";
 import { syncCheckDefects, type CheckDefect } from "./check-defect.js";
 import type { ForemanRuntime } from "../runtime.js";
 import { foremanBranchName } from "../foreman-branch.js";
@@ -518,6 +519,7 @@ export async function tryBatchImplementation(
   let handOff = offered;
   // Issues held for an invalid Acceptance wait on the board in every set this cycle emits, offered work or not.
   const acceptanceHolds = [...heldWork(repoConfig)];
+  await raiseSideBranchHolds(rt, repoConfig, config, acceptanceHolds, repoLogger);
   if (offered.length === 0) {
     // Nothing offered, so nothing waits: observers clear this repo's waits.
     await emit(rt, { kind: "waiting", repo: repoConfig.githubRepo, items: acceptanceHolds }, null, repoLogger);
