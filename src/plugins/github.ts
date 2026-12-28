@@ -13,6 +13,7 @@ import * as evidence from "../github/evidence.js";
 import * as fixForward from "../github/fix-forward.js";
 import * as lifecycleScan from "../github/lifecycle-scan.js";
 import * as prComments from "../github/pr-comments.js";
+import * as qaPictures from "../github/qa-pictures.js";
 import * as prBody from "../github/pr-body.js";
 import * as prs from "../github/pr.js";
 import * as promotion from "../github/promotion.js";
@@ -131,6 +132,7 @@ export function githubCodeHost(
     restoreEmGate: lifecycleScan.restoreEmGate,
     commentBodies: prComments.commentBodies,
     commentOnPr: prComments.commentOnPr,
+    publishQaPictures: qaPictures.publishQaPictures,
     editPrBody: prBody.editPrBody,
     commitSubjects: prBody.commitSubjects,
     commentsWithTimes: prComments.commentsWithTimes,

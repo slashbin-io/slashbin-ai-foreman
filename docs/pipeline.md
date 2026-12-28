@@ -68,6 +68,12 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
    a tooling hold that retries on `backoff.agentUnavailable` without charging an attempt.
    The comment is `## QA Report`, keyed by head SHA and verdict so a re-run after a restart does
    not double-post. Default false = the report-only step above.
+   **Pictures.** A `check --local` report shows up to 8 of the run's screenshots, one per page,
+   flagged pages first (`src/qa-pictures.ts`). The files are force-pushed to a ref of the PR's own
+   repo, `refs/qa-evidence/<date>/pr-<N>-<sha7>`, outside its branches, and refs older than 30 days
+   are deleted on the next publish (`src/github/qa-pictures.ts`). They are as private as the repo.
+   Only a local run publishes, because its database is a throwaway; a dev run never does. A failed
+   publish is a line in the report, never a changed verdict.
    **A void PASS is not a PASS.** A PASS with `Shots: 0` on a PR that changed client code
    (`client/...`, or a whole-app build input such as `package.json`, `vite.config.*`, a lockfile)
    checked nothing, so it counts as HELD. A comment opening `**EM QA re-run` on a merged PR,
