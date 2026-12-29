@@ -683,7 +683,7 @@ async function stopRelease(
   const body =
     `${codeHost().RELEASE_STOP_MARK} ${pr ? `Release PR #${pr}: ` : ""}${reason}${evidence ? ` (${evidence})` : ""}. ` +
     (predeploy
-      ? `The Foreman asks the SRE to run the pre-deploy check again ${formatWait(predeploy.recheckMs)} after this stop${/^gap=tooling-gap$/m.test(predeploy.reason) ? ", or as soon as the SRE's code changes," : ""} and lifts \`${blockedLabel}\` ` +
+      ? `The Foreman asks the SRE to run the pre-deploy check again ${formatWait(predeploy.recheckMs)} after this stop${clearsOnSreChange(predeploy.reason) ? ", or as soon as the SRE's code changes," : ""} and lifts \`${blockedLabel}\` ` +
         `itself when it passes; a repeat of this stop is not commented again. A \`${blockedLabel}\` you apply yourself is never retried, ` +
         "and removing the label releases it at once."
       : `The Foreman will not retry it while this issue carries \`${blockedLabel}\`; remove the label to release it again.`);
@@ -701,14 +701,17 @@ async function stopRelease(
   return { recorded };
 }
 
-/** The last STOP's gap class was `tooling-gap`: the SRE lacked an instrument, and found nothing wrong with the release. */
-const isToolingGap = (rec: PredeployStop): boolean => /^gap=tooling-gap$/m.test(rec.reason);
+/**
+ * The last STOP's gap class is one a change to the SRE's code can clear: `tooling-gap` (it lacked an instrument) or
+ * `spec-defect` (a rule it was given, its own included, contradicts the issue). A `real-defect` is in the release: never.
+ */
+const clearsOnSreChange = (reason: string): boolean => /^gap=(?:tooling-gap|spec-defect)$/m.test(reason);
 
 /**
  * Is this open release PR's `predeploy-stop` due for the SRE's re-check? Only when the Foreman's own record says it
  * blocked every issue that is blocked now (a `blocked` it did not record is a person's), no `blocked` label on them was
  * ever applied by anyone but the Foreman, and `backoff.predeployStopRecheckMs` has passed since the last
- * STOP, or the STOP was a `tooling-gap` and the SRE's code changed since. Returns the record, or null: left blocked.
+ * STOP, or the STOP is one the SRE's code can clear (`clearsOnSreChange`) and that code changed since. Returns the record, or null: left blocked.
  */
 async function predeployRecheck(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, pr: number, rec: PredeployStop | undefined, blocked: number[], open: number[], logger: Logger): Promise<PredeployStop | null> {
   if (!rec) return null;
@@ -721,13 +724,14 @@ async function predeployRecheck(rt: ForemanRuntime, repoConfig: RepoConfig, conf
   const released = open.some((n) => recorded.has(n) && !blockedNow.has(n));
   if (blocked.some((n) => !recorded.has(n))) return null;
   if (!released && !(now() >= Date.parse(rec.at) + config.backoff.predeployStopRecheckMs)) {
-    // A `tooling-gap` is fixed in the SRE, not in the release, so a change to the SRE's code is what can clear it: ask
+    // These gaps can be fixed in the SRE, not in the release, so a change to the SRE's code is what can clear them: ask
     // then. A repeat STOP restamps `at`, so each change buys one ask. WHY: a release PR (2026-12-26) sat
     // on the 24 h timer after the missing probe had shipped, and the EM was called again for a hold it had cleared.
-    if (!isToolingGap(rec)) return null;
+    // A `spec-defect` STOP did the same on 2026-12-29, after the SRE rule that caused it was corrected.
+    if (!clearsOnSreChange(rec.reason)) return null;
     const changed = await roleFor("deployer", config)?.codeChangedAt?.(config) ?? null;
     if (changed === null || !(changed > Date.parse(rec.at))) return null;
-    logger.info(`Release PR #${pr}: the SRE's code changed since its tooling-gap STOP; the pre-deploy check is due now`);
+    logger.info(`Release PR #${pr}: the SRE's code changed since its STOP; the pre-deploy check is due now`);
   }
   for (const n of blocked) {
     const key = `${repoConfig.githubRepo}#${pr}#${n}`;
