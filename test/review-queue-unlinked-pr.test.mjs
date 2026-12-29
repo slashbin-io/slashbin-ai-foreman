@@ -2,6 +2,7 @@
 // held until the EM answers. An agent's PR, or one whose authors cannot be read, is reviewed with no issue as before.
 //
 // Drives the BUILT review queue, hook and outbox over the real GitHub plugin; `gh` is a fake on PATH, the record is in memory.
+import { extractImplementedIssues } from "../dist/github/discovery.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, existsSync } from "node:fs";
@@ -245,4 +246,15 @@ test("side branch: a record that cannot be written does not stop the build pass"
   const t = arrange({ commits: [commit("someone")], failWrites: true });
   await t.sidePass();
   assert.deepEqual(t.raised(), []);
+});
+
+// The other half of the boundary: the EM's scripts/foreman/rehome-side-branch.mjs reads the same forms and writes these two.
+test("side branch: every form that raises the notice names the same cards on the PR that replaces it", () => {
+  const words = ["close", "closes", "fix", "fixes", "resolve", "resolves", "Related to", "ref", "refs", "see"];
+  for (const k of words.flatMap((w) => [w, w.toUpperCase()])) for (const gap of ["#", " #", ": #", " : #"]) {
+    assert.deepEqual(extractImplementedIssues({ title: "t", body: `x ${k}${gap}98 y` }), [98], k + gap);
+    assert.deepEqual(extractImplementedIssues({ title: "t (#97)", body: `${k}${gap}98, ${k}${gap}98` }), [97, 98], k + gap);
+  }
+  assert.deepEqual(extractImplementedIssues({ title: "t (#97) (#98)", body: "card #96\n\nRelated to #97\nRelated to #98" }), [97, 98]);
+  assert.deepEqual(extractImplementedIssues({ title: "t", body: "Carried by #100 (card #97)\n\nCarried by #100 (card #98)" }), []);
 });
