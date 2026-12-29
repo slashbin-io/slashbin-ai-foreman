@@ -16,4 +16,17 @@ grep -q "REDACTED" "$t/leak.log" || { echo "FAIL: no redaction marker in leak lo
 if grep -q "$key" "$t/leak.log"; then echo "FAIL: key value printed"; exit 1; fi
 "$here/run.sh" "$t/clean" >/dev/null 2>&1 || { echo "FAIL: clean tree failed"; exit 1; }
 if "$here/run.sh" "$t/nope" >/dev/null 2>&1; then echo "FAIL: bad path passed"; exit 1; fi
+# A leak committed on a branch stays red after a deletion-only follow-up; rewriting it out turns it green (EM#5317).
+mkdir "$t/pr"; mk "$t/pr"
+git -C "$t/pr" commit -q --allow-empty -m base
+base="$(git -C "$t/pr" rev-parse HEAD)"
+scan() { "$here/run.sh" "$t/pr" "$base..HEAD" >"$t/pr.log" 2>&1; }
+red() { if scan; then echo "FAIL: $1 passed"; exit 1; fi; grep -q "LEAK FOUND" "$t/pr.log" || { echo "FAIL: $1 was red for another reason"; exit 1; }; }
+printf 'aws_access_key_id = %s\n' "$key" > "$t/pr/planted.txt"; git -C "$t/pr" add . && git -C "$t/pr" commit -qm leak
+red "leak on the branch"
+git -C "$t/pr" rm -q planted.txt && git -C "$t/pr" commit -qm delete
+red "deletion-only follow-up"
+git -C "$t/pr" reset -q --hard "$base"
+echo ok > "$t/pr/a.txt"; git -C "$t/pr" add . && git -C "$t/pr" commit -qm rewritten
+scan || { echo "FAIL: rewritten history failed"; exit 1; }
 echo "selftest ok"
