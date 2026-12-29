@@ -181,11 +181,10 @@ async function raiseDecompose(rt: ForemanRuntime, repoConfig: RepoConfig, config
     const record = await rt.records.loadRepoRecord(repoConfig);
     if (record === null) return;
     const table = record?.unstick ?? {};
-    // One at a time: while a call is open, nothing is asked. No scan is paid for either, unless a due epic's stall is
-    // open: its clearing event is the epic leaving the list, which only a scan can see.
+    // One at a time: while a call is open, nothing is asked. With the stall clock on the scan is still paid: the epic
+    // just asked has no stall until a scan opens one, and an open stall clears only when a scan drops its epic.
     const inFlight = decomposeInFlight(table);
-    const tracking = stallClockEnabled() && (record.epicStalls?.length ?? 0) > 0;
-    if (inFlight && !tracking) return;
+    if (inFlight && !stallClockEnabled()) return;
     lastDecomposeCheck = Date.now();
     const due = await unsticker.epicDecompose(config, log);
     if (!due) return;
@@ -227,11 +226,14 @@ export function heldEpics(record: RepoRecord | null): number[] {
 async function trackDueEpics(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, due: readonly DecomposeCandidate[], record: RepoRecord, log: Logger): Promise<void> {
   if (!stallClockEnabled() || !config.epicRepo) return;
   const home = epicHome(repoConfig, config)!;
-  // A stalled card waits its turn behind the breakdowns by design, so it is a stall only once the EM's call for it is
-  // spent with the card still listed. Otherwise every queued card raises its own `stalled` call at once.
-  const spent = new Set(Object.values(record.unstick ?? {})
-    .filter((e) => e.kind === "epic-decompose" && e.status === "failed" && e.attempts >= UNSTICK_MAX_ATTEMPTS).map((e) => e.tag));
-  due = due.filter((d) => !d.stalled || spent.has(decomposeTag(d)));
+  // Queued behind the one-at-a-time call is not stalled. A breakdown is tracked once its current question has been
+  // asked: its stall goes to a `stalled` session, which cannot file the child of an epic still waiting its turn
+  // (EM#1414, 2026-11-29). A stalled card is tracked only once the EM's call for it is spent with the card still
+  // listed, else every queued card raises its own `stalled` call at once.
+  const questions = Object.values(record.unstick ?? {}).filter((e) => e.kind === "epic-decompose");
+  const asked = new Set(questions.map((e) => e.tag));
+  const spent = new Set(questions.filter((e) => e.status === "failed" && e.attempts >= UNSTICK_MAX_ATTEMPTS).map((e) => e.tag));
+  due = due.filter((d) => (d.stalled ? spent : asked).has(decomposeTag(d)));
   const dueNow = new Set(due.map((d) => d.epic));
   const setIndex = (epics: Iterable<number>) => rt.records.updateRepoRecord(repoConfig, (d) => { d.epicStalls = [...new Set(epics)].sort((a, b) => a - b); });
   if (!(await setIndex([...(record.epicStalls ?? []), ...dueNow]))) { log.warn("Could not record the due epics' stall index; their stalls are not tracked this scan"); return; }

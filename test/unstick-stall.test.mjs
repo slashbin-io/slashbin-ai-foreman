@@ -9,7 +9,7 @@ import { tryUnstick, resetDecomposeThrottle, heldEpics } from "../dist/phases/un
 import { dropIssueSnapshot } from "../dist/github/cache.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
-import { releaseGateReason } from "../dist/unstick.js";
+import { releaseGateReason, decomposeTag } from "../dist/unstick.js";
 import { report as reportStall } from "../dist/stall-clock.js";
 import { memoryRecords, seed, recordOf, repoRecordOf, breakRecords } from "./issue-records.mjs";
 import { existsSync, readFileSync } from "node:fs";
@@ -29,7 +29,7 @@ const iso = (ms) => new Date(ms).toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const APPROVED = iso(Date.now() - 200 * 60_000), CLOSED = iso(Date.now() - 120 * 60_000);
 
-function world({ flag = true, due = [] } = {}) {
+function world({ flag = true, due = [], asked = due } = {}) {
   if (flag) process.env.FOREMAN_STALL_CLOCK = "1"; else delete process.env.FOREMAN_STALL_CLOCK;
   setStateDir(mkTmp("stall-state-"));
   memoryRecords();
@@ -45,11 +45,18 @@ console.log("[]");`);
   const repo = { name: "host", githubRepo: "o/host", repoPath: em, lifecycleLabels: { prApproved: "pr approved", readyForProd: "ready for prod release" }, epicRefLabel: "epic", epicRepo: "o/epics", github: { shippedDarkLabel: "shipped dark" } };
   const config = { emRepoPath: em, sessionEnv: [], repos: [repo], epicRepo: "o/epics", unstickEscalationOwner: "owner-login", backoff: { verifyRetry: { maxAttempts: 3 }, handoff: { baseMs: 1, capMs: 1, factor: 1, maxRecalls: 1 } } };
   let rt = new ForemanRuntime();
+  // The breakdown questions already asked: only an asked epic can be stalled (EM#1414). Invoked, so none is in flight.
+  const ask = (cs) => rt.records.updateRepoRecord(repo, (d) => {
+    d.unstick ??= {};
+    for (const c of cs) d.unstick[`0:epic-decompose:${decomposeTag(c)}`] = { kind: "epic-decompose", issue: 0, tag: decomposeTag(c), reason: "r", status: "invoked", attempts: 1 };
+  });
+  const seeded = asked.length ? ask(asked) : Promise.resolve();
   return {
+    seeded, ask,
     repo, em, get rt() { return rt; },
     restart() { rt = new ForemanRuntime(); resetDecomposeThrottle(); },
     setDue(d) { writeFileSync(join(em, "due.json"), JSON.stringify(d)); },
-    pass: async (i) => { dropIssueSnapshot("o/host"); await sleep(5); resetDecomposeThrottle(); return tryUnstick(rt, repo, config, logger, i, { comment: () => {} }); },
+    pass: async (i) => { await seeded; dropIssueSnapshot("o/host"); await sleep(5); resetDecomposeThrottle(); return tryUnstick(rt, repo, config, logger, i, { comment: () => {} }); },
     epicStall: async (n) => (await recordOf(rt, { ...repo, githubRepo: "o/epics" }, n)).stalls?.["epic-unanswered"],
     stall: async (n, cause) => (await recordOf(rt, repo, n)).stalls?.[cause],
     /** The EM calls about the `stalled` question of (issue, cause) so far. */
@@ -70,7 +77,7 @@ test("a due epic's stall starts at afterClosedAt, else approvedAt, and a repeat 
 
 test("a stalled card's stall opens only when the EM's call is spent, and clears when the card moves", async () => {
   const card = { epic: 14, approvedAt: APPROVED, after: "o/svc#40, untouched since x: build or finish it", afterClosedAt: CLOSED, stalled: true };
-  const w = world({ due: [card] });
+  const w = world({ due: [card], asked: [] });
   await w.pass(1); // asked; the call fails with attempts left
   await w.pass(2);
   assert.equal(await w.epicStall(14), undefined, "queued or in flight is not stalled");
@@ -117,6 +124,26 @@ test("an epic's stall lives under the epic's repo and number, survives a restart
   const q = Object.values((await recordOf(w.rt, { ...w.repo, githubRepo: "o/epics" }, 900)).unstick ?? {});
   assert.deepEqual(q.map((e) => e.kind), ["stalled"]);
   assert.equal((await recordOf(w.rt, w.repo, 900)).unstick, undefined);
+});
+
+test("a due epic whose breakdown was never asked is queued, not stalled, and its stall opens once it is asked", async () => {
+  const queued = { epic: 1414, approvedAt: APPROVED, after: "o/svc#230", afterClosedAt: CLOSED };
+  const w = world({ due: [queued], asked: [] });
+  await w.pass(1);
+  assert.equal(await w.epicStall(1414), undefined, "unasked: no stall, so no stalled session that cannot file the child");
+  w.restart();
+  await w.ask([queued]); // its breakdown was asked and answered (invoked), and it is still due
+  await w.pass(2);
+  assert.equal((await w.epicStall(1414)).startedAt, CLOSED, "asked and still due: the stall is tracked from the boundary");
+});
+
+test("the epic whose breakdown is in flight is stalled from the next scan, also after a restart; the queued one is not", async () => {
+  const w = world({ due: [{ epic: 21, approvedAt: APPROVED, after: "o/svc#3", afterClosedAt: CLOSED }, { epic: 22, approvedAt: iso(Date.now() - 100 * 60_000) }], asked: [] });
+  await w.pass(1); // asks #21; the call fails with attempts left
+  w.restart();
+  await w.pass(2);
+  assert.equal((await w.epicStall(21))?.startedAt, CLOSED);
+  assert.equal(await w.epicStall(22), undefined, "queued behind #21");
 });
 
 test("a give-up opens one handoff-gave-up stall that resolves when the hold clears", async () => {
