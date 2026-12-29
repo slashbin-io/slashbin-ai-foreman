@@ -311,7 +311,7 @@ async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, conf
     buildOccupied,
     held,
     waiting,
-    new Set([...loaded.records].filter(([n, r]) => gateAnswered(n, r.unstick)).map(([n]) => n)),
+    new Set([...loaded.records].filter(([n, r]) => gateAnswered(n, r.unstick, repoConfig.github.shippedDarkLabel)).map(([n]) => n)),
   );
   const now = new Date().toISOString();
   const index = new Set(plan.index);

@@ -42,7 +42,7 @@ const a = process.argv.slice(2);
 if (a[0] === "decompose-candidates") { console.log(fs.readFileSync(${JSON.stringify(join(em, "due.json"))}, "utf8")); process.exit(0); }
 if (a[0] === "unstick") { fs.appendFileSync(${JSON.stringify(join(em, "calls.log"))}, a.join(" ") + "\\n"); process.exit(1); }
 console.log("[]");`);
-  const repo = { name: "host", githubRepo: "o/host", repoPath: em, lifecycleLabels: { prApproved: "pr approved", readyForProd: "ready for prod release" }, epicRefLabel: "epic", epicRepo: "o/epics" };
+  const repo = { name: "host", githubRepo: "o/host", repoPath: em, lifecycleLabels: { prApproved: "pr approved", readyForProd: "ready for prod release" }, epicRefLabel: "epic", epicRepo: "o/epics", github: { shippedDarkLabel: "shipped dark" } };
   const config = { emRepoPath: em, sessionEnv: [], repos: [repo], epicRepo: "o/epics", unstickEscalationOwner: "owner-login", backoff: { verifyRetry: { maxAttempts: 3 }, handoff: { baseMs: 1, capMs: 1, factor: 1, maxRecalls: 1 } } };
   let rt = new ForemanRuntime();
   return {
@@ -548,10 +548,10 @@ test("releaseWaits: only a merged release with a time still ahead, and not a car
 // The outcome gate already has an owner's answer: a card on hold is not "waiting on the EM to run the gate".
 test("a card whose release gate the EM answered opens no outcome-gate stall, and a live one resolves; any other gate state still stalls", () => {
   const entry = (status) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: "r", status, attempts: 1, since: APPROVED } });
-  for (const status of ["escalated", "declined"]) assert.equal(gateAnswered(7, entry(status)), true, status);
-  for (const status of ["pending", "invoked", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status)), false, status);
-  assert.equal(gateAnswered(7, undefined), false, "never asked");
-  assert.equal(gateAnswered(8, entry("declined")), false, "another card's answer");
+  for (const status of ["escalated", "declined"]) assert.equal(gateAnswered(7, entry(status), "shipped dark"), true, status);
+  for (const status of ["pending", "invoked", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status), "shipped dark"), false, status);
+  assert.equal(gateAnswered(7, undefined, "shipped dark"), false, "never asked");
+  assert.equal(gateAnswered(8, entry("declined"), "shipped dark"), false, "another card's answer");
   const live = { "stage-pending-verification": { state: "escalated", cause: "stage-pending-verification", affected: [] } };
   const plan = planStageStalls(new Map([[1, "pendingVerification"], [2, "pendingVerification"], [3, "pendingVerification"], [4, "awaitingSignoff"]]),
     new Map([[1, undefined], [2, live], [3, undefined], [4, undefined]]), new Map(), [], "o/host", false, new Set(), new Set(), new Set([1, 2, 4]));
@@ -562,11 +562,22 @@ test("a card whose release gate the EM answered opens no outcome-gate stall, and
 test("a taken gate counts as answered only while the grant state holds the whole repo out of production", () => {
   const entry = (status, grant) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: releaseGateReason(["pr approved"], grant), status, attempts: 1, since: APPROVED } });
   const held = JSON.stringify({ granted: false, missing: ["o/r#7 carries no grant"], repoHold: '2026-12-28: "not to production yet [dev only]"', ungrantedEpics: [] });
-  assert.equal(gateAnswered(7, entry("invoked", held)), true);
-  for (const status of ["pending", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status, held)), false, status);
-  assert.equal(gateAnswered(7, entry("invoked", JSON.stringify({ granted: true, repoHold: "held" }))), false, "the card has its own grant: the gate must run");
-  assert.equal(gateAnswered(7, entry("invoked", JSON.stringify({ granted: false }))), false, "no repo hold");
-  assert.equal(gateAnswered(7, entry("invoked", "{not json}")), false, "unreadable grant state");
+  assert.equal(gateAnswered(7, entry("invoked", held), "shipped dark"), true);
+  for (const status of ["pending", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status, held), "shipped dark"), false, status);
+  assert.equal(gateAnswered(7, entry("invoked", JSON.stringify({ granted: true, repoHold: "held" })), "shipped dark"), false, "the card has its own grant: the gate must run");
+  assert.equal(gateAnswered(7, entry("invoked", JSON.stringify({ granted: false })), "shipped dark"), false, "no repo hold");
+  assert.equal(gateAnswered(7, entry("invoked", "{not json}"), "shipped dark"), false, "unreadable grant state");
+});
+
+test("a taken gate counts as answered when it was asked with the shipped-dark label on the card, a granted card included", () => {
+  const grant = JSON.stringify({ granted: true, missing: [] });
+  const entry = (status, labels) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: releaseGateReason(labels, grant), status, attempts: 1, since: APPROVED } });
+  const dark = ["pr approved", "deliver-to-prod", "shipped dark"];
+  assert.equal(gateAnswered(7, entry("invoked", dark), "shipped dark"), true);
+  for (const status of ["pending", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status, dark), "shipped dark"), false, status);
+  assert.equal(gateAnswered(7, entry("invoked", ["pr approved", "deliver-to-prod"]), "shipped dark"), false, "asked before it shipped dark: the gate must run again");
+  assert.equal(gateAnswered(7, entry("invoked", ["not shipped dark"]), "shipped dark"), false, "a whole label, not a part of one");
+  assert.equal(gateAnswered(7, entry("invoked", dark), "dark launch"), false, "the configured label decides");
 });
 
 test("the pass reads the gate's answer off the card's record: a declined gate resolves the stall, a gate asked again stalls", async () => {
@@ -584,5 +595,20 @@ test("the pass reads the gate's answer off the card's record: a declined gate re
     await answer("pending");
     await w.pass(3);
     assert.equal((await w.stall(7, "stage-pending-verification")).state, "open");
+  });
+});
+
+test("a granted card the EM took after it shipped dark resolves its stage stall through the pass", async () => {
+  const w = world();
+  writeFileSync(openFile, '[{"number":7,"title":"t","labels":[{"name":"pr approved"},{"name":"shipped dark"}]}]');
+  await withStages(() => ({ 7: "pendingVerification" }), async () => {
+    await w.pass(1);
+    assert.equal((await w.stall(7, "stage-pending-verification")).state, "open", "nobody has answered yet");
+    const reason = releaseGateReason(["pr approved", "shipped dark"], JSON.stringify({ granted: true }));
+    await w.rt.records.updateIssueRecord(w.repo, 7, (d) => {
+      d.unstick = { ...d.unstick, "7:release-gate": { issue: 7, kind: "release-gate", reason, status: "invoked", attempts: 1, since: APPROVED } };
+    });
+    await w.pass(2);
+    assert.equal((await w.stall(7, "stage-pending-verification")).state, "resolved");
   });
 });

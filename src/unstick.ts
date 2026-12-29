@@ -250,6 +250,11 @@ export function releaseGateCandidateReason(labels: readonly string[], grantState
   return notBefore === undefined && priorReason !== undefined ? base + (NOT_BEFORE_SUFFIX.exec(priorReason)?.[0] ?? "") : base;
 }
 
+/** The labels the card carried when a release-gate reason was written (`releaseGateReason`); none when it lists none. Pure. */
+export function reasonLabels(reason: string): readonly string[] {
+  return /\[labels: ([^\]]*)\]/.exec(reason)?.[1].split(", ") ?? [];
+}
+
 /** The EM's `grant-state` answer a release-gate reason carries, or null when it has none or it is not JSON. Pure. */
 export function grantAnswer(reason: string): { readonly granted?: unknown; readonly repoHold?: unknown } | null {
   const grant = /\[grant: (\{.*\})\]/.exec(reason)?.[1];
