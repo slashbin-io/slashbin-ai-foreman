@@ -314,7 +314,7 @@ class WorkBoardObserver implements WorkObserver {
   private standing(repo: string, card: Sourced): { stage: string; hold: Card["hold"]; agent: Agent | null } {
     const { hold: held, wait } = this.notes.get(`${repo}#${card.number}`) ?? {};
     const run = [...this.runs.values()].filter((r) => r.repo === repo && r.items.has(card.number)).at(-1);
-    const unannounced = held || wait ? undefined : card.heldReason;
+    const unannounced = run || held || wait ? undefined : card.heldReason;
     const action = held?.action ?? wait?.text ?? unannounced;
     return {
       stage: run?.stage ?? held?.stage ?? wait?.stage ?? (unannounced ? "blocked" : card.stage),

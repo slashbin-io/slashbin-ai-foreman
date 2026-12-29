@@ -299,6 +299,27 @@ test("a dev verification's wait is on the card, redacted and cut, until it resum
   got.forEach((g) => assertValid(g.m));
 });
 
+for (const [form, record] of [
+  ["a deferral for an unavailable verifier, which keeps no record", {}],
+  ["a scheduled wait, whose held record stays until the verdict", { verifyHeld: true, heldReason: `${KEY} ${"x".repeat(600)}` }],
+]) {
+  test(`a resumed dev verification is shown running, with no expired reason: ${form}`, async () => {
+    start();
+    const waiting = snap([card(1, "merged")], [{ item: item(1), stage: "merged", detail: "", ...record }]);
+    await send(waiting, { kind: "verifyWaiting", item: item(1), reason: `${KEY} ${"x".repeat(600)}` }, waiting);
+    const reason = latest(1).hold.action;
+    assert.ok(reason.length <= 500 && reason.includes("xxx") && !reason.includes(KEY));
+    const running = () => assert.deepEqual([latest(1).stage, latest(1).agent?.seat, latest(1).hold], ["verifying", "SRE", null]);
+    await send(session("verify", "started", [1]));
+    running();
+    await send(waiting, snap([card(1, "merged"), card(2, "approved")], waiting.items));
+    running();
+    await send(session("verify", "completed", [1]), snap([card(1, "pendingVerification")]));
+    assert.deepEqual([latest(1).stage, latest(1).agent, latest(1).hold], ["pendingVerification", null, null]);
+    got.forEach((g) => assertValid(g.m));
+  });
+}
+
 test("a stage move is written once, whether a snapshot, an event or both show it", async () => {
   start();
   await send(snap([card(1, "approved"), card(2, "approved")]));
@@ -333,6 +354,11 @@ test("a held dev verification found at startup, with no event, is blocked and sa
   await send(snap([card(1, "merged"), card(2, "merged")], [held, { ...held, item: item(2), heldReason: undefined }]));
   assert.deepEqual([latest(1).stage, latest(1).hold.action], ["blocked", "the check failed twice"]);
   assert.equal(latest(2).hold.action, "Dev verification is held");
+  restart();
+  await send(snap([card(1, "merged"), card(2, "merged")], [held]));
+  assert.deepEqual([latest(1).stage, latest(1).hold.action], ["blocked", "the check failed twice"], "after a restart");
+  await send(session("verify", "started", [1]), session("verify", "failed", [1]));
+  assert.deepEqual([latest(1).stage, latest(1).hold.action], ["blocked", "the check failed twice"], "still held after a run");
   await send(snap([card(1, "merged")]));
   assert.deepEqual([latest(1).stage, latest(1).hold], ["merged", null]);
 });
