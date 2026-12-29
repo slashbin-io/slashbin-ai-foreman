@@ -474,6 +474,26 @@ export async function tryBatchImplementation(
   cycleNumber: number,
   events?: CycleEvent[]
 ): Promise<ImplementationResult | null> {
+  // What this pass found holding the repo's one build, published when the pass ends. The stage-stall pass runs in
+  // another lane, beside this one: clearing the last answer at the start would read as free while this pass is still reading.
+  const held: { by?: string } = {};
+  try {
+    return await buildPass(rt, repoConfig, config, logger, cycleNumber, held, events);
+  } finally {
+    if (held.by) rt.memory.buildHeldBy.set(repoConfig.name, held.by);
+    else rt.memory.buildHeldBy.delete(repoConfig.name);
+  }
+}
+
+async function buildPass(
+  rt: ForemanRuntime,
+  repoConfig: RepoConfig,
+  config: AgentConfig,
+  logger: Logger,
+  cycleNumber: number,
+  held: { by?: string },
+  events?: CycleEvent[]
+): Promise<ImplementationResult | null> {
   const repoName = repoConfig.name;
   const { skip, repoFailure } = config.backoff;
   const repoLogger = logger.child({ cycle: cycleNumber, repo: repoName, phase: "implement" });
@@ -781,6 +801,7 @@ export async function tryBatchImplementation(
   const prHolder = featurePr ? `open Foreman PR #${featurePr.number}` : null;
   const verifyHolder = verifying !== null && fixes.length === 0 ? `#${verifying}'s dev verification` : null;
   const holder = prHolder ?? verifyHolder;
+  if (holder) held.by = holder;
   const queued = featurePr ? actionableIssues.filter((n) => !featurePr!.issueNumbers.includes(n)) : verifyHolder ? actionableIssues : [];
   for (const n of [...repoQueue.keys()]) if (!queued.includes(n)) repoQueue.delete(n);
   if (holder && queued.length > 0) {

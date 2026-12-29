@@ -211,7 +211,7 @@ or the operator-hold label (each means a person must act; the EM's `NOT_DUE` lis
 releases itself when it closes), and either has no child or is at a feature boundary: every filed child closed while the epic's
 numbered `**Decomposition plan` comment still lists unfiled features (the close gate's rule, EM#1074). Both tests are the EM's own (`epic-coverage.mjs`, `scripts/lib/epic-children.mjs`, `scripts/lib/epic-plan.mjs`, `scripts/lib/epic-decompose.mjs`),
 never copied here: the Foreman asks `bin/em.mjs decompose-candidates --json` (a board scan, so at most every 30 minutes,
-and not at all while a call is open) and gets `[{epic, approvedAt, after?, requeue?, stalled?}]` (`after` is the last-filed child at a boundary). A `stalled`
+and while a call is open only with the stall clock on) and gets `[{epic, approvedAt, after?, requeue?, stalled?}]` (`after` is the last-filed child at a boundary). A `stalled`
 entry is a third trigger: an open card under the epic, in a repo the EM builds, that nobody has touched for 2 business days.
 Its `after` is that card and when it was last touched, and the call asks the EM to move that card, not to break the epic
 down. Stalled entries are asked after all the others, each group oldest approval first. An epic whose Paperclip card is `blocked` is left out of that list (the EM reads the card, `scripts/paperclip/blocked-epic-cards.mjs`; the Foreman cannot, its card index is per configured repo), so a blocked card is never dispatched and nothing retries it. An EM escalation or timeout leaves the epic's card blocked on its owner; the card leaving `blocked` is the only re-queue, shown as `requeue: n` (the EM's count of its own escalation markers) which makes a new question, not a timer or attempt counter. It raises the first one that has
@@ -347,10 +347,11 @@ reads the unresolved stalls: each escalation delay, the count open past the boun
 The unstick pass reports two causes. `handoff-gave-up` opens when a handoff gives up (the spent-question path or the
 handoff watch), started at the question's `since`, and resolves when no question stands on the issue. `epic-unanswered`
 opens for each epic the EM lists as due (`afterClosedAt`, else `approvedAt`) on the host repo's record under the epic's
-number, and resolves when the epic is no longer in a scan's list. A `stalled` entry (§3) opens one only once the
+number, and resolves when the epic is no longer in a scan's list. An epic whose current breakdown question was never
+asked is queued, not stalled: it opens none, and one it already holds is resolved. A `stalled` entry (§3) opens one only once the
 EM's call for it has spent its attempts and the card is still listed (queued behind the breakdowns is not stalled). The repo record's `epicStalls` index names the epics
-with an open stall, so a restart resolves them without remembering the previous scan. A scan runs while an
-`epic-decompose` call is open only if that index is non-empty.
+with an open stall, so a restart resolves them without remembering the previous scan. A scan also runs while an
+`epic-decompose` call is open, so the epic just asked gets its stall while the call is pending, refused or retrying.
 
 It also reports stage stalls (`src/stage-stalls.ts`) for a card that waits where no phase fails, read from the work
 source's snapshot, owned per the process map: `stage-approved` and `stage-prod-verify-held` (resolver `Foreman`: it
@@ -358,7 +359,8 @@ builds and re-verifies those itself, so a stall there is a Foreman fault and the
 seat), and `stage-pending-verification`, `stage-awaiting-release`, `stage-releasing` and `stage-awaiting-signoff`
 (resolver `unstickEscalationOwner`: the outcome gate and the release are the EM's). Each starts on the first pass that
 sees the card at the stage and resolves on the first that sees it elsewhere or closed; the repo record's `stageStalls`
-index finds a closed card's stall. None opens on a card another unresolved stall already covers (its own record, or
+index finds a closed card's stall. An `approved` card queued behind the repo's one build opens none: a card being built
+or reviewed, a build session in flight, an open feature PR, or a merge awaiting dev verification. None opens on a card another unresolved stall already covers (its own record, or
 named in a release stall's `affected`), nor on a `releasing` card whose merged release waits on a time the SRE named that
 is still ahead (`wait-until-…`: it is live and re-verified then; past that time it stalls as before), nor on a card at
 the outcome gate whose `release-gate` question the EM answered `escalated` or `declined`, or took while `grant-state`
