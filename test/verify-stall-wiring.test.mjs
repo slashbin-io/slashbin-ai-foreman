@@ -19,6 +19,7 @@ import {
   tryVerify, devVerifyHolding, pickVerifyTarget,
 } from "../dist/phases/verify.js";
 import { tryBatchImplementation } from "../dist/phases/implement.js";
+import { tryUnstick } from "../dist/phases/unstick.js";
 import { seed, recordOf } from "./issue-records.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -53,8 +54,10 @@ async function harness() {
     record: async (e) => { log.push(e.kind === "transition" ? { kind: "transition", move: e.move, n: e.item.issueNumber } : { kind: e.kind, n: e.item?.issueNumber, reason: e.reason }); return true; },
     loadRecord: (k, rc) => store.loadRecord(k, rc),
     saveRecord: (k, r, rc) => store.saveRecord(k, r, rc),
+    snapshot: async () => [1, 2].map((n) => ({ item: { issueNumber: n, repo: "o/r" }, stage: h.merged.some((m) => m.issueNumber === n) ? "merged" : "approved" })),
     selectWork: async () => (h.merged.some((m) => m.issueNumber === 2) ? [] : [{ issueNumber: 2 }]),
   });
+  registerPlugin({ id: "fake-em", roles: ["unstick"], enabled: () => true, fills: (role) => role === "unstick", unstick: { unstick: async () => ({ kind: "refused" }), decomposeCandidates: async () => [] } });
   registerPlugin({
     id: "fake-sre", roles: ["verifier"], enabled: () => true, fills: (role) => role === "verifier",
     verifier: { verifyDev: async (_r, _c, pr) => { asked.push(pr); return h.verdict; } },
@@ -76,6 +79,7 @@ async function harness() {
       discoveryBatch: async (_rc, handOff) => handOff.slice(0, 1),
       hasPendingRevisions: async () => false,
       relationsOf: async () => new Map(),
+      hasLabel: (issue, label) => issue.labels.some((l) => l.name === label),
       canonicalRepoOf: async () => "o/r",
       correctivesOf: async () => h.correctives ?? [],
       darkIssues: async () => h.dark ?? new Map(),
@@ -94,9 +98,13 @@ async function verify(h) {
 /** One build pass: "queued" (issue 2 waited behind a hold), "built" (it was picked up), or "idle". */
 async function build(h) {
   const before = h.log.length;
+  const last = h.rt.memory.buildHeldBy.get(REPO.name);
   const events = { push: (e) => { if (/^Picked up/.test(e.message)) throw PICKED; } };
   try {
-    await tryBatchImplementation(h.rt, REPO, CONFIG, logger, 1, events);
+    const running = tryBatchImplementation(h.rt, REPO, CONFIG, logger, 1, events);
+    // The unstick lane runs beside this one: mid-pass it still reads the last pass's answer.
+    assert.equal(h.rt.memory.buildHeldBy.get(REPO.name), last, "a pass in progress leaves the hold readable");
+    await running;
   } catch (err) {
     if (err === PICKED) {
       assert.equal(h.rt.memory.buildHeldBy.has(REPO.name), false, "a build that starts leaves no hold for the stage stalls");
@@ -109,6 +117,22 @@ async function build(h) {
   if (queued) assert.ok(h.rt.memory.buildHeldBy.get(REPO.name), "the picker names what holds the build");
   return queued ? "queued" : "idle";
 }
+
+test("an approved card queued behind a dev verification opens no stage stall, and opens one once the build is free", async () => {
+  const h = await harness();
+  try {
+    await verify(h);
+    assert.equal(await build(h), "queued");
+    await tryUnstick(h.rt, REPO, CONFIG, logger, 1, { comment: () => {} });
+    assert.equal((await recordOf(h.rt, REPO, 2)).stalls?.["stage-approved"], undefined, "queued, not a Foreman fault");
+    h.verdict = PASS;
+    await verify(h);
+    h.merged = [];
+    assert.equal(await build(h), "built");
+    await tryUnstick(h.rt, REPO, CONFIG, logger, 2, { comment: () => {} });
+    assert.equal((await recordOf(h.rt, REPO, 2)).stalls?.["stage-approved"]?.state, "open", "build free and still approved");
+  } finally { done(); }
+});
 
 const blocked = (h) => h.log.filter((e) => e.kind === "blocked" && e.n === 1);
 const done = () => { resetRegistryForTests(); registerWorkSource(null); setCodeHost(null); };
