@@ -164,7 +164,7 @@ retried on `backoff.releaseRetry` (5 min → 2 h) — wait.
 
 - **`predeploy-stop` re-checks itself.** The Foreman records the stop on the release PR
   (`predeployStop`: time, issues, head, the SRE's reason). No sooner than
-  `backoff.predeployStopRecheckMs` (default 24 h) after the last STOP, or as soon as the SRE checkout moves to new code when the STOP's gap class is `tooling-gap` (once per change), it asks the SRE to run the
+  `backoff.predeployStopRecheckMs` (default 24 h) after the last STOP, or as soon as the SRE checkout moves to new code when the STOP's gap class is `tooling-gap` or `spec-defect` (once per change), it asks the SRE to run the
   pre-deploy check again (read-only; the SRE's deploy returns `owner-hold` without validating while an issue is `blocked`, so the Foreman lifts its own `blocked` first and puts it back on anything but a merge). A **PROMOTE** merges the release, and the Foreman lifts `blocked` from
   those issues itself and goes on as usual. A **repeat STOP** keeps `blocked`, restarts the 24 h clock and posts
   **no** comment when the SRE's diagnosis (verdict text and gap class, never the evidence URL) is the same as the last one; it comments only when the reason changed. You
