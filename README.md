@@ -265,6 +265,7 @@ that names one. The core never imports GitHub or Paperclip code and never runs `
 | Paperclip | `observer` | [`src/plugins/paperclip.ts`](src/plugins/paperclip.ts) | `paperclip.enabled`, with `companyId` and `agentId` |
 | Metrics | `observer` | [`src/plugins/metrics.ts`](src/plugins/metrics.ts) | `metrics.enabled` ([docs](docs/metrics.md)) |
 | OpenTelemetry | `observer` | [`src/plugins/otel.ts`](src/plugins/otel.ts) | `otel.enabled` ([docs](docs/otel.md)) |
+| Work board | `observer` | [`src/plugins/work-board.ts`](src/plugins/work-board.ts) | `workBoard.enabled` ([docs](docs/work-board.md)) |
 | Tech Lead | `reviewer` | [`src/plugins/tech-lead.ts`](src/plugins/tech-lead.ts) | `techLeadPath` is set |
 | SRE | `verifier`, `deployer` | [`src/plugins/sre.ts`](src/plugins/sre.ts) | `srePath` is set |
 | QA | `qa` | [`src/plugins/qa.ts`](src/plugins/qa.ts) | `qaPath` is set (covers `qaRepos`) |

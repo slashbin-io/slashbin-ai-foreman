@@ -1,7 +1,8 @@
 // comments.ts: the pure renderers behind a card's thread (Foreman issue 74).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseReviewBody, redactComment, capComment, agentText } from "../dist/paperclip/comments.js";
+import { parseReviewBody, capComment, agentText } from "../dist/paperclip/comments.js";
+import { redactText } from "../dist/redact.js";
 
 // The shape the Tech Lead posts (slashbin-cli PR 143, 2026-10-03).
 const BODY = [
@@ -30,8 +31,8 @@ test("parseReviewBody: the opening paragraph and every finding with severity and
   assert.deepEqual(parseReviewBody(null), { findings: [] });
 });
 
-test("redactComment: token shapes and secret-named assignments, plain prose untouched", () => {
-  const out = redactComment(
+test("redactText: token shapes and secret-named assignments, plain prose untouched", () => {
+  const out = redactText(
     "ghp_0123456789abcdefghij0123456789abcdef sk-ant-api03-abcdefghijklmnopqrstuv AKIAABCDEFGHIJKLMNOP " +
     "Bearer abcdefghijklmnop1234 postgres://u:hunter2pass@db:5432/x DATABASE_PASSWORD=supersecret1 tokens counted: 12",
     [],

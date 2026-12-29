@@ -51,6 +51,7 @@ its own section contents and links back here.
 | [Session security](security.md) | Which credentials and files can a session access? What do the secret gate and log redaction cover? |
 | [Architecture](architecture.md) | Which plugin fills which role, how the core reaches GitHub and Paperclip, and what can I import? |
 | [Metrics](metrics.md) | How do I record and read how long work spends in each stage? |
+| [Work board](work-board.md) | How do I show the Foreman's live cards, holds and history on a board I host? |
 | [Cache self-heal design](implemented-cache-self-heal.md) | Why was the implemented-work cache changed? This is a historical design note. |
 
 For contributor context, see [CLAUDE.md](../CLAUDE.md). For the included execution

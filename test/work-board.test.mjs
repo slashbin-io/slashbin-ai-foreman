@@ -1,0 +1,258 @@
+import { test, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createHmac } from "node:crypto";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WorkBoardPlugin, workBoardMissingEnv } from "../dist/plugins/work-board.js";
+import { BASE_URL_ENV, keyEnv } from "../dist/signed-post.js";
+import { STAGES } from "../dist/lifecycle.js";
+import { setStateDir, stateDir } from "../dist/state-dir.js";
+
+const R = "o/r";
+const KEY_ENV = keyEnv("foreman-board");
+const KEY = "test-signing-key-123";
+const item = (n) => ({ issueNumber: n, repo: R });
+const card = (n, stage, extra = {}) => ({ item: item(n), title: `Card ${n}`, url: `https://github.com/${R}/issues/${n}`, state: "open", stage, labels: ["approved"], ...extra });
+const snap = (cards, items = cards.map((c) => ({ item: c.item, stage: c.stage, detail: "" }))) => ({ kind: "snapshot", repo: R, cards, items });
+const session = (phase, status, numbers, extra = {}) => ({ kind: "session", session: { phase, status, repo: R, items: numbers.map(item), runId: `run-${phase}`, at: "2026-01-02T03:04:05.000Z", ...extra } });
+const cfg = (extra = {}) => ({ workBoard: { enabled: true }, sessionEnv: [], repos: [{ githubRepo: R }, { githubRepo: "o/quiet" }], ...extra });
+
+// The receiver's validation, rule by rule: a message that fails it is stored there as malformed.
+const text = (v) => typeof v === "string" && v.length > 0;
+const textOrNull = (v) => v === null || text(v);
+const num = (v) => Number.isInteger(v) && v > 0 && v <= 2147483647;
+const instant = (v) => typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v);
+const repo = (v) => /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(v);
+function assertValid(m) {
+  const ok = (cond, what) => assert.ok(cond, `${what}: ${JSON.stringify(m).slice(0, 400)}`);
+  ok(m.v === 1 && /^[A-Za-z0-9._:-]{1,200}$/.test(m.eventId) && instant(m.at), "envelope");
+  if (m.kind === "snapshot") {
+    ok(repo(m.repo) && m.cards.length <= 1000 && new Set(m.cards.map((c) => c.number)).size === m.cards.length, "snapshot");
+    for (const c of m.cards) {
+      assert.deepEqual(Object.keys(c).sort(), ["agent", "hold", "labels", "number", "pr", "signoff", "stage", "title", "url", "waitReason"]);
+      ok(num(c.number) && text(c.title) && text(c.url) && text(c.stage) && c.labels.every(text), "card");
+      ok(textOrNull(c.waitReason) && (c.pr === null || num(c.pr)), "card optional fields");
+      ok(c.hold === null || (text(c.hold.action) && textOrNull(c.hold.commentUrl)), "hold");
+      ok(c.signoff === null || (num(c.signoff.pr) && text(c.signoff.url) && c.signoff.unsigned.every(num)), "signoff");
+      ok(c.agent === null || (text(c.agent.seat) && text(c.agent.phase) && instant(c.agent.startedAt)), "agent");
+    }
+  } else if (m.kind === "change") {
+    ok(repo(m.repo) && num(m.number) && ["stage", "session", "hold", "unhold", "pr", "merged", "promoted", "release"].includes(m.type), "change");
+    for (const k of ["stage", "agent", "detail", "url"]) ok(textOrNull(m[k] ?? null), k);
+    ok((m.detail ?? "").length <= 500, "detail length");
+  } else {
+    ok(m.kind === "heartbeat" && m.repos.every(repo) && m.stages.length > 0, "heartbeat");
+    for (const s of m.stages) ok(text(s.id) && text(s.name) && text(s.meaning) && textOrNull(s.owner), "stage");
+  }
+}
+
+let srv, got, status, plugin, dir, savedDir, savedEnv, warns, logger;
+beforeEach(async () => {
+  got = []; status = 202; warns = [];
+  logger = { info() {}, debug() {}, error() {}, warn: (m) => warns.push(m), child() { return logger; } };
+  srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks);
+      if (status === 202) got.push({ url: req.url, headers: req.headers, raw, m: JSON.parse(raw) });
+      res.writeHead(status).end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  dir = mkdtempSync(join(tmpdir(), "work-board-"));
+  savedDir = stateDir(); setStateDir(dir);
+  savedEnv = [BASE_URL_ENV, KEY_ENV].map((k) => [k, process.env[k]]);
+  process.env[BASE_URL_ENV] = `http://127.0.0.1:${srv.address().port}`;
+  process.env[KEY_ENV] = KEY;
+});
+afterEach(async () => {
+  plugin?.stop(); plugin = null;
+  for (const [k, v] of savedEnv) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  setStateDir(savedDir);
+  srv.closeAllConnections();
+  await new Promise((r) => srv.close(r));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const start = (config = cfg()) => { plugin = new WorkBoardPlugin(); plugin.start(config, { logger, configText: () => null }); };
+const send = async (...events) => {
+  for (const e of events) await plugin.observer.onEvent(e, logger);
+  await settle();
+};
+// A pass already in flight ends first; the second flush sends what arrived during it.
+const settle = async () => { await plugin.observer.flush(); await plugin.observer.flush(); };
+const of = (kind) => got.map((g) => g.m).filter((m) => m.kind === kind);
+const latest = (n) => of("snapshot").at(-1).cards.find((c) => c.number === n);
+const queued = () => readFileSync(join(dir, "work-board", "changes.jsonl"), "utf8").split("\n").filter(Boolean);
+
+test("off, or on without its environment: nothing is sent and the missing names are said once", async () => {
+  const off = new WorkBoardPlugin();
+  assert.equal(off.enabled({ workBoard: { enabled: false } }), false);
+  assert.equal(off.observer, undefined);
+  delete process.env[KEY_ENV];
+  assert.deepEqual(workBoardMissingEnv(), [KEY_ENV]);
+  start();
+  assert.equal(plugin.observer, undefined);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], new RegExp(KEY_ENV));
+  assert.equal(got.length, 0);
+});
+
+test("the heartbeat lists every repo and every stage in lifecycle order", async () => {
+  start(); await settle();
+  const [beat, ...more] = of("heartbeat");
+  assert.equal(more.length, 0, "one is sent until the next is due");
+  assertValid(beat);
+  assert.deepEqual(beat.repos, [R, "o/quiet"]);
+  assert.deepEqual(beat.stages.map((s) => s.id), [...STAGES]);
+});
+
+test("each body is signed, and carries its event id as the job id", async () => {
+  start(); await settle();
+  const { url, headers, raw, m } = got[0];
+  assert.equal(url, "/slashbin/foreman-board/events");
+  assert.equal(headers["x-slashbin-job-id"], m.eventId);
+  assert.equal(headers["x-slashbin-signature"], `sha256=${createHmac("sha256", KEY).update(raw).digest("hex")}`);
+});
+
+test("a snapshot carries every key, only open staged cards, and is not sent again unchanged", async () => {
+  start();
+  const cards = [
+    card(3, "awaitingSignoff", { signoff: { pr: 9, url: "https://github.com/o/r/pull/9", unsigned: [3], extra: 1 } }),
+    card(1, "pendingVerification"),
+    card(2, "blocked", { hold: { action: "Pick a name", comment: "long", commentUrl: "" }, labels: ["approved", "", "urgent"] }),
+    card(4, null), card(5, "done"), card(6, null, { state: "completed" }),
+  ];
+  const items = [{ item: item(1), stage: "pendingVerification", detail: "", waitReason: "grant" }];
+  await send(snap(cards, items), snap(cards, items));
+  const sent = of("snapshot");
+  assert.equal(sent.length, 1);
+  assertValid(sent[0]);
+  assert.deepEqual(sent[0].cards.map((c) => c.number), [1, 2, 3]);
+  assert.equal(latest(1).waitReason, "grant");
+  assert.deepEqual(latest(2).hold, { action: "Pick a name", commentUrl: null });
+  assert.deepEqual(latest(2).labels, ["approved", "urgent"]);
+  assert.deepEqual(latest(3).signoff, { pr: 9, url: "https://github.com/o/r/pull/9", unsigned: [3] });
+  await send(snap(cards.slice(0, 1)));
+  assert.deepEqual(of("snapshot").at(-1).cards.map((c) => c.number), [3]);
+  assert.ok(of("snapshot").at(-1).at > sent[0].at);
+});
+
+test("a running session places its cards and names the agent; a card it may not place stays put", async () => {
+  start();
+  await send(snap([card(1, "approved"), card(2, "approved")]), session("implement", "started", [1, 2], { cardHeld: [2] }));
+  assert.equal(latest(1).stage, "implementing");
+  assert.deepEqual(latest(1).agent, { seat: "Foreman", phase: "implement", startedAt: "2026-01-02T03:04:05.000Z" });
+  assert.equal(latest(2).stage, "approved");
+  assert.equal(latest(2).agent, null);
+  await send(session("implement", "finished", [1, 2], { workedItems: [item(1)], outcome: "completed", detail: "built" }));
+  assert.equal(latest(1).agent, null);
+  assert.deepEqual(of("change").slice(-2).map((c) => c.detail), ["implement finished: built", "implement finished: not worked in this run"]);
+  got.forEach((g) => assertValid(g.m));
+});
+
+test("a hold shows with its reason until it is lifted, worked again, or the card moves on", async () => {
+  const hold = { kind: "blocked", item: item(1), reason: "no PR came out" };
+  start();
+  await send(snap([card(1, "approved")]), hold, hold);
+  assert.equal(latest(1).stage, "blocked");
+  assert.deepEqual(latest(1).hold, { action: "no PR came out", commentUrl: null });
+  assert.equal(of("change").filter((c) => c.type === "hold").length, 1, "a repeated hold is one history line");
+
+  await send({ kind: "unblocked", item: item(1), reason: "ready again" });
+  assert.equal(latest(1).stage, "approved");
+  assert.equal(latest(1).hold, null);
+
+  await send(hold, session("implement", "started", [1]), session("implement", "failed", [1]));
+  assert.equal(latest(1).stage, "approved");
+  assert.equal(latest(1).hold, null);
+
+  await send(hold, { kind: "transition", item: item(1), from: "approved", to: "inReview", stage: "inReview" });
+  assert.equal(latest(1).stage, "inReview");
+  assert.equal(of("change").filter((c) => c.type === "hold").length, 3);
+
+  await send({ kind: "escalated", item: item(1), reason: "which one?" }, snap([card(1, "changesRequested")]));
+  assert.equal(latest(1).stage, "needsRuling", "a ruling is owed whatever the labels say");
+  got.forEach((g) => assertValid(g.m));
+});
+
+test("moves, links and releases are history lines; a finished card leaves the board", async () => {
+  start();
+  const release = { kind: "release", release: { repo: R, state: "waiting", pr: 8, url: "https://github.com/o/r/pull/8", issues: [item(1), item(2)], productionBranch: "main", waitReason: "its window opens at 3" } };
+  await send(
+    snap([card(1, "implementing"), card(2, "releasing")]),
+    { kind: "prLink", item: item(1), prUrl: "https://github.com/o/r/pull/7" },
+    { kind: "merged", item: item(1) }, { kind: "promoted", item: item(1) }, release, release,
+    { kind: "verifyWaiting", item: item(1), reason: "deploy pending" }, { kind: "verifyWaiting", item: item(1), reason: "deploy pending" },
+    { kind: "transition", item: item(2), from: "releasing", to: "released", stage: "done" },
+  );
+  assert.equal(latest(1).pr, 7);
+  assert.equal(latest(2), undefined);
+  assert.deepEqual(of("change").map((c) => [c.number, c.type, c.detail]), [
+    [1, "pr", null], [1, "merged", null], [1, "promoted", null],
+    [1, "release", "Release waiting: its window opens at 3"], [2, "release", "Release waiting: its window opens at 3"],
+    [1, "session", "Dev verification is waiting: deploy pending"],
+    [2, "stage", "releasing → released"],
+  ]);
+  got.forEach((g) => assertValid(g.m));
+});
+
+test("an outage: history is resent in order after a restart, snapshots only at their newest, and it is said once", async () => {
+  status = 503;
+  start();
+  await send(snap([card(1, "approved")]), { kind: "prLink", item: item(1), prUrl: "https://github.com/o/r/pull/7" }, { kind: "merged", item: item(1) });
+  await send(snap([card(1, "merged")]));
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /send failed: HTTP 503/);
+  const ids = queued().map((l) => JSON.parse(l).eventId);
+  assert.equal(ids.length, 2);
+
+  plugin.stop();
+  appendFileSync(join(dir, "work-board", "changes.jsonl"), '{"v":1,"kind":"chan'); // torn by a crash
+  start();
+  await send({ kind: "promoted", item: item(1) });
+  status = 202;
+  await send(snap([card(1, "merged")]));
+  assert.deepEqual(of("change").map((c) => c.type), ["pr", "merged", "promoted"]);
+  assert.deepEqual(of("change").slice(0, 2).map((c) => c.eventId), ids, "a resend keeps its event id");
+  assert.equal(of("snapshot").length, 1);
+  assert.equal(latest(1).pr, 7, "the PR is remembered across the restart");
+  assert.deepEqual(queued(), []);
+  assert.match(warns.at(-1), /recovered/);
+});
+
+test("a receiver that never answers does not hold the event queue", async () => {
+  srv.removeAllListeners("request");
+  srv.on("request", () => {});
+  start();
+  const t = Date.now();
+  await plugin.observer.onEvent({ kind: "merged", item: item(1) }, logger);
+  assert.ok(Date.now() - t < 1000);
+  assert.equal(queued().length, 1, "already on disk");
+});
+
+test("text is redacted before it is cut, and never ends in half a character", async () => {
+  process.env.BOARD_TEST_SECRET = "hunter2hunter2";
+  try {
+    start(cfg({ sessionEnv: ["BOARD_TEST_SECRET"] }));
+    await send(
+      snap([card(1, "approved", { title: `Leak hunter2hunter2 ${KEY}` })]),
+      { kind: "blocked", item: item(1), reason: `${"x".repeat(495)}hunter2hunter2` },
+      { kind: "unblocked", item: item(1), reason: `${"y".repeat(499)}😀` },
+    );
+  } finally { delete process.env.BOARD_TEST_SECRET; }
+  const wire = got.map((g) => g.raw.toString()).join("\n");
+  assert.ok(!wire.includes("hunter2") && !wire.includes(KEY));
+  assert.equal(of("change").at(-1).detail, "y".repeat(499));
+  got.forEach((g) => assertValid(g.m));
+});
+
+test("a changed config is picked up without losing the queue", async () => {
+  start(); await settle();
+  const before = plugin.observer;
+  plugin.reconfigure(cfg({ repos: [{ githubRepo: "o/new" }] }), { logger, configText: () => null });
+  assert.equal(plugin.observer, before);
+});

@@ -131,7 +131,7 @@ const MIN_SECRET_LENGTH = 8;
  */
 export function secretValues(sessionEnv: readonly string[]): Array<{ name: string; value: string }> {
   const out: Array<{ name: string; value: string }> = [];
-  const shipperKeys = ["watermark", "foreman-session", "tech-lead-review", "sre-verification"].map((r) => shipperEnvNames(r)[2]);
+  const shipperKeys = ["watermark", "foreman-session", "tech-lead-review", "sre-verification", "foreman-board"].map((r) => shipperEnvNames(r)[2]);
   for (const name of ["FOREMAN_GITHUB_TOKEN", "EM_GITHUB_TOKEN", "TECHLEAD_GITHUB_KEY", "SRE_GITHUB_KEY", ...shipperKeys, ...sessionEnv]) {
     const value = process.env[name];
     if (value !== undefined && value.length >= MIN_SECRET_LENGTH && !out.some((s) => s.value === value)) {

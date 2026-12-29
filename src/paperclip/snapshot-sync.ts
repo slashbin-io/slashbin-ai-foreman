@@ -11,7 +11,7 @@ import type { ItemState, SignoffHold, SnapshotCard, SnapshotItem, WorkItem } fro
 import type { Logger } from "../logger.js";
 import { assigneeFor, BACKLOG_STATUS, HOLD_PREFIX, isHoldComment, stageTarget } from "./board.js";
 import { handoffNextLine } from "./handoff.js";
-import { redactComment } from "./comments.js";
+import { redactText } from "../redact.js";
 import type { PaperclipStage } from "./config.js";
 import type { PaperclipEnv } from "./env.js";
 import type { IndexPort, NotesPort, PlacementPort } from "./ports.js";
@@ -441,7 +441,7 @@ export class SnapshotSync {
       const r = await this.env.safeCall("read comments", () => this.env.client.getIssueComments(id), id);
       if (r.ok && (Array.isArray(r.value) ? r.value : []).some((x) => isHoldComment(x.body, { comment: hold.comment!, url: hold.commentUrl! }))) this.holdCommented.add(seen);
       else if (r.ok) {
-        body.comment = redactComment(hold.comment, this.env.secrets);
+        body.comment = redactText(hold.comment, this.env.secrets);
         // A board user's comment on a blocked card reopens it unless the same request restates the status.
         body.status ??= status;
       }

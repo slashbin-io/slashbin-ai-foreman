@@ -8,7 +8,7 @@
 // plus anything shaped like a token) and capped before it leaves.
 
 import type { SessionEvent, SessionReview, WorkItem } from "../adapters.js";
-import { redactAll } from "../redact.js";
+import { redactText } from "../redact.js";
 import { centralStamp, milestoneChecklist, type ReviewMilestone } from "../review-progress.js";
 import type { PaperclipCommentEvent, PaperclipConfig } from "./config.js";
 
@@ -39,35 +39,6 @@ export function sessionCommentEvent(event: Pick<SessionEvent, "phase" | "status"
   return end ? "reviewEnd" : "reviewStart";
 }
 
-/**
- * Token shapes redacted from every comment, on top of the secret values the
- * Foreman knows. A session's closing message is the agent's own words, and an
- * agent that echoed a credential it read would otherwise publish it.
- */
-const TOKEN_PATTERNS: ReadonlyArray<[RegExp, string]> = [
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]"],
-  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g, "[REDACTED]"],
-  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, "[REDACTED]"],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/gi, "$1 [REDACTED]"],
-  // scheme://user:password@host
-  [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+@/gi, "$1[REDACTED]@"],
-  // NAME_TOKEN=value, "apiKey": "value", password: value
-  [
-    /\b([A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)[A-Za-z0-9_-]*)(["']?\s*[=:]\s*["']?)([^\s"'`,;)]{8,})/gi,
-    "$1$2[REDACTED]",
-  ],
-];
-
-/** `text` with known secrets and token-shaped strings replaced. */
-export function redactComment(text: string, secrets: ReadonlyArray<{ name: string; value: string }>): string {
-  let out = redactAll(String(text), secrets);
-  for (const [re, sub] of TOKEN_PATTERNS) out = out.replace(re, sub);
-  return out;
-}
-
 const TRUNCATED = "\n\n… (truncated)";
 
 /** `text` cut to `max` characters, marked when cut. */
@@ -78,7 +49,7 @@ export function capComment(text: string, max: number): string {
 
 /** What is actually sent: redacted, then capped. */
 export function finishComment(text: string, c: CommentsConfig, secrets: ReadonlyArray<{ name: string; value: string }>): string {
-  return capComment(redactComment(text, secrets).trim(), c.maxLength);
+  return capComment(redactText(text, secrets).trim(), c.maxLength);
 }
 
 /** An agent's closing message, fit for a card: machine trailers removed, blank runs collapsed. */
