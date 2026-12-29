@@ -889,6 +889,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
             item: { issueNumber: issue, repo },
             reason: `covered only by PR #${prNumber}, whose head is not a Foreman branch, so nothing will review or merge it. Owner: the EM — close it or re-home it onto a \`${config.branchPrefix ?? "foreman/"}\` branch`,
             skipped: true,
+            sideBranchPr: prNumber,
           });
         }
         this.acceptanceHeld.set(repo, held);

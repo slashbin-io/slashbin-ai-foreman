@@ -8,6 +8,7 @@ import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { PrCommitAuthor, UnlinkedPr, UnlinkedPrHandoff } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
+import type { WaitingItem } from "../adapters.js";
 import { codeHost, roleFor } from "../plugins/registry.js";
 import { HandoffNotSaved, UNSTICK_MAX_ATTEMPTS, unstickKey } from "../unstick.js";
 
@@ -21,6 +22,14 @@ export const unlinkedPrDedupeKey = (repo: string, pr: number): string => `unlink
 export function personCommits(commits: readonly PrCommitAuthor[], agents: readonly string[]): PrCommitAuthor[] {
   const known = new Set(agents.map((a) => a.toLowerCase()));
   return commits.filter((c) => !(c.login && known.has(c.login.toLowerCase())));
+}
+
+/** The commits of an open PR that a person wrote. Throws when they, or the Foreman's own login, cannot be read. */
+async function personCommitsOf(repoConfig: RepoConfig, config: AgentConfig, pr: number): Promise<PrCommitAuthor[]> {
+  const self = await codeHost().foremanLogin(repoConfig.repoPath);
+  if (!self) throw new Error("the Foreman's own login is unknown");
+  const agents = [self, ...(repoConfig.trustedActors ?? []), ...config.backoff.skip.agentLogins];
+  return personCommits(await codeHost().prCommitAuthors(repoConfig, pr), agents);
 }
 
 /** Text from a commit or a file name goes into the EM's prompt: one line, bounded. */
@@ -60,10 +69,7 @@ export function unlinkedPrHandoff(rt: ForemanRuntime, repoConfig: RepoConfig, co
 
     let people: PrCommitAuthor[];
     try {
-      const self = await codeHost().foremanLogin(repoConfig.repoPath);
-      if (!self) throw new Error("the Foreman's own login is unknown");
-      const agents = [self, ...(repoConfig.trustedActors ?? []), ...config.backoff.skip.agentLogins];
-      people = personCommits(await codeHost().prCommitAuthors(repoConfig, u.prNumber), agents);
+      people = await personCommitsOf(repoConfig, config, u.prNumber);
     } catch (err) {
       logger.warn(`${repo}: PR #${u.prNumber}: commit authors not read (${err instanceof Error ? err.message.split("\n")[0] : String(err)}); nothing handed to the EM`);
       return "review";
@@ -81,4 +87,40 @@ export function unlinkedPrHandoff(rt: ForemanRuntime, repoConfig: RepoConfig, co
     }
     return "hold";
   };
+}
+
+/** One question per side-branch PR for its whole life, apart from the no-issue question on the same PR. */
+export const sideBranchDedupeKey = (repo: string, pr: number): string => `side-branch:${repo}#${pr}`;
+
+/**
+ * A person's PR that names an approved issue, on a branch the Foreman does not own, is reviewed and merged by nothing
+ * (foreman#45). The hold was only a log line, so nobody moved it (2026-12-28: two such PRs sat approved and
+ * unreviewed). Each such PR is handed to the EM once, as an `unlinked-pr` notice whose reason says SIDE BRANCH. An
+ * agent's own side branch stays with the session that pushed it. A failed read or write raises nothing and is tried next pass.
+ */
+export async function raiseSideBranchHolds(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, held: readonly WaitingItem[], logger: Logger): Promise<void> {
+  const issuesByPr = new Map<number, number[]>();
+  for (const h of held) {
+    if (h.sideBranchPr === undefined) continue;
+    issuesByPr.set(h.sideBranchPr, [...(issuesByPr.get(h.sideBranchPr) ?? []), h.item.issueNumber]);
+  }
+  if (issuesByPr.size === 0 || !roleFor("unstick", config)) return;
+  const repo = repoConfig.githubRepo;
+  const record = await rt.records.loadRepoRecord(repoConfig);
+  if (!record) return;
+  for (const [pr, issues] of issuesByPr) {
+    const dedupeKey = sideBranchDedupeKey(repo, pr);
+    const key = unstickKey(0, "unlinked-pr", dedupeKey);
+    if (record.receipts?.[key] || record.unstick?.[key]) continue;
+    try {
+      const people = await personCommitsOf(repoConfig, config, pr);
+      if (people.length === 0) continue;
+      const why = `SIDE BRANCH: covers approved ${issues.map((n) => `#${n}`).join(", ")} from a branch that does not start \`${repoConfig.branchPrefix ?? "foreman/"}\`, so nothing reviews or merges it`;
+      const files = await codeHost().prChangedFiles(repo, pr, repoConfig.repoPath, logger).catch(() => null);
+      await rt.handoffs.raise(repoConfig, { kind: "unlinked-pr", subject: 0, dedupeKey, reason: unlinkedPrReason(repo, { prNumber: pr, why }, people, files) });
+      logger.info(`${repo}: PR #${pr} covers ${issues.map((n) => `#${n}`).join(", ")} from a side branch — handed to the EM to re-home`);
+    } catch (err) {
+      logger.warn(`${repo}: PR #${pr}: side-branch hand-off not raised (${err instanceof Error ? err.message.split("\n")[0] : String(err)}); tried again next pass`);
+    }
+  }
 }
