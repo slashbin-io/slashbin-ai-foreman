@@ -396,6 +396,7 @@ export function buildDependencyBatchIssue(
     ``,
     `- **It serves HTTP on develop:** the application boots and a real request to its health route answers.`,
     `- **It deploys but serves no HTTP (a cron or a worker):** the develop deploy of the merge succeeds, and in a scratch copy of the merge commit, installed from the lockfile, each landed package resolves at its landed version and loads. Never start the app entry and never trigger a run.`,
+    `- **It serves HTTP but has no develop deploy (production only):** in a scratch copy of the merge commit, the lockfile install and build succeed, the automated checks above that apply to this repo pass, each landed package resolves at its landed version, and the app, started on loopback with no secret and no datastore, answers its health path. When it stops only because a secret or datastore is missing, each landed package loading is the check instead. A missing dev service or project id is not a failure.`,
     `- **It has no develop deploy (a published library):** in a scratch copy of the merge commit, the lockfile install and build succeed, the automated checks above that apply to this repo pass, and each package the repo publishes, packed and installed into an empty project, loads. Publish nothing.`,
     ``,
     `### Human validation`,

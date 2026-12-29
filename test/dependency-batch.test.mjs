@@ -207,13 +207,17 @@ test("a repo with no health route or no test script still has checks it can pass
   const { body } = buildDependencyBatchIssue("develop", changes);
   const dev = body.slice(body.indexOf("### Dev verification"), body.indexOf("### Human validation"));
   const lines = dev.split("\n").filter((l) => l.startsWith("- "));
-  assert.equal(lines.length, 3, "one line per way a repo runs");
+  assert.equal(lines.length, 4, "one line per way a repo runs");
   assert.match(dev, /one line that matches how the registry says/);
   assert.match(lines[0], /serves HTTP.*health route/);
   assert.match(lines[1], /cron or a worker/);
   assert.match(lines[1], /never trigger a run/);
-  assert.match(lines[2], /published library/);
-  assert.match(lines[2], /Publish nothing/);
+  assert.match(lines[2], /serves HTTP but has no develop deploy/); // a scaffolded service with a prod deploy only
+  assert.match(lines[2], /scratch copy of the merge commit/);
+  assert.match(lines[2], /loopback with no secret and no datastore/);
+  assert.match(lines[2], /missing dev service or project id is not a failure/);
+  assert.match(lines[3], /published library/);
+  assert.match(lines[3], /Publish nothing/);
   for (const line of lines.slice(1)) assert.doesNotMatch(line, /health route/);
   assert.equal(body.split("health route").length - 1, 1, "the health route is asked for only where one exists");
 });
