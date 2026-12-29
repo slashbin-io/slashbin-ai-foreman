@@ -137,6 +137,15 @@ test("a due epic whose breakdown was never asked is queued, not stalled, and its
   assert.equal((await w.epicStall(1414)).startedAt, CLOSED, "asked and still due: the stall is tracked from the boundary");
 });
 
+test("the epic whose breakdown is in flight is stalled from the next scan, also after a restart; the queued one is not", async () => {
+  const w = world({ due: [{ epic: 21, approvedAt: APPROVED, after: "o/svc#3", afterClosedAt: CLOSED }, { epic: 22, approvedAt: iso(Date.now() - 100 * 60_000) }], asked: [] });
+  await w.pass(1); // asks #21; the call fails with attempts left
+  w.restart();
+  await w.pass(2);
+  assert.equal((await w.epicStall(21))?.startedAt, CLOSED);
+  assert.equal(await w.epicStall(22), undefined, "queued behind #21");
+});
+
 test("a give-up opens one handoff-gave-up stall that resolves when the hold clears", async () => {
   const w = world();
   await seed(w.rt, w.repo, 7, { verifyHeld: { heldAt: "t", prNumber: 5, reason: "r", attempts: 3 } });

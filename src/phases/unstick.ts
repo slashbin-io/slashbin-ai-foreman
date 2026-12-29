@@ -181,11 +181,10 @@ async function raiseDecompose(rt: ForemanRuntime, repoConfig: RepoConfig, config
     const record = await rt.records.loadRepoRecord(repoConfig);
     if (record === null) return;
     const table = record?.unstick ?? {};
-    // One at a time: while a call is open, nothing is asked. No scan is paid for either, unless a due epic's stall is
-    // open: its clearing event is the epic leaving the list, which only a scan can see.
+    // One at a time: while a call is open, nothing is asked. With the stall clock on the scan is still paid: the epic
+    // just asked has no stall until a scan opens one, and an open stall clears only when a scan drops its epic.
     const inFlight = decomposeInFlight(table);
-    const tracking = stallClockEnabled() && (record.epicStalls?.length ?? 0) > 0;
-    if (inFlight && !tracking) return;
+    if (inFlight && !stallClockEnabled()) return;
     lastDecomposeCheck = Date.now();
     const due = await unsticker.epicDecompose(config, log);
     if (!due) return;
