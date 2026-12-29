@@ -31,7 +31,7 @@ import type { UnstickOutcome, Unsticker } from "../plugins/contract.js";
 import { fieldTable, type IssueRecord, type IssueRecords, type RepoRecord } from "../issue-records.js";
 import { EM_UPSTREAM, isUpstreamBlocked, reportRunResult, tryAcquire } from "../upstream-backoff.js";
 import { backoffDelay } from "../backoff.js";
-import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, decomposeTag, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
+import { EVENT_KINDS, lifecycleOf, outcomeAsReceipt, storedAsReceipt, answeredDecomposeTags, RECEIPT_KEEP_MS, nextDecompose, decomposeInFlight, decomposeTag, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
 import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
 import { report as reportStall, resolve as resolveStall, nameAffected, sweep as sweepStalls, unresolvedStalls, stallClockEnabled } from "../stall-clock.js";
 import { isDeployFailureHold, devVerifyHolding } from "./verify.js";
@@ -59,7 +59,7 @@ async function mutate(rt: ForemanRuntime, repoConfig: RepoConfig, issue: number,
       const receipts = { ...(d.receipts ?? {}) };
       fn(table, receipts);
       d.unstick = table;
-      if (Object.keys(receipts).length) d.receipts = receipts;
+      d.receipts = Object.keys(receipts).length ? receipts : undefined;
     });
   }
   return rt.records.updateIssueRecord(repoConfig, issue, (d) => {
@@ -190,7 +190,7 @@ async function raiseDecompose(rt: ForemanRuntime, repoConfig: RepoConfig, config
     if (!due) return;
     await trackDueEpics(rt, repoConfig, config, due, record, log);
     if (inFlight) return;
-    const alert = nextDecompose(due, table, label);
+    const alert = nextDecompose(due, table, label, UNSTICK_MAX_ATTEMPTS, record.receipts);
     if (alert && await rt.handoffs.raise(repoConfig, alert)) log.info(`Asking the EM about approved ${label} #${alert.dedupeKey.split("-")[0]} (epic-decompose)`);
   } catch (err) {
     log.warn(`Could not check for approved epics with no child: ${err instanceof Error ? err.message : String(err)}`);
@@ -213,7 +213,8 @@ const tagEpic = (e: UnstickEntry): number => Number.parseInt(e.tag ?? "", 10);
  */
 export function heldEpics(record: RepoRecord | null): number[] {
   const tagged = Object.values(record?.unstick ?? {}).filter((e) => e.kind === "epic-decompose").map(tagEpic);
-  return [...new Set([...(record?.epicStalls ?? []), ...tagged])].filter((n) => Number.isInteger(n) && n >= 1);
+  const answered = answeredDecomposeTags(record?.receipts).map((tag) => Number.parseInt(tag, 10));
+  return [...new Set([...(record?.epicStalls ?? []), ...tagged, ...answered])].filter((n) => Number.isInteger(n) && n >= 1);
 }
 
 /**
@@ -231,7 +232,7 @@ async function trackDueEpics(rt: ForemanRuntime, repoConfig: RepoConfig, config:
   // (EM#1414, 2026-11-29). A stalled card is tracked only once the EM's call for it is spent with the card still
   // listed, else every queued card raises its own `stalled` call at once.
   const questions = Object.values(record.unstick ?? {}).filter((e) => e.kind === "epic-decompose");
-  const asked = new Set(questions.map((e) => e.tag));
+  const asked = new Set([...questions.map((e) => e.tag), ...answeredDecomposeTags(record.receipts)]);
   const spent = new Set(questions.filter((e) => e.status === "failed" && e.attempts >= UNSTICK_MAX_ATTEMPTS).map((e) => e.tag));
   due = due.filter((d) => (d.stalled ? spent : asked).has(decomposeTag(d)));
   const dueNow = new Set(due.map((d) => d.epic));
@@ -614,7 +615,7 @@ export async function tryUnstick(
     // Event-kind entries are candidates for as long as they stand.
     const standingQuestions = [...loaded.records.values()].flatMap((r) => Object.values(r.unstick ?? {})).concat(Object.values(repoRecord?.unstick ?? {}));
     for (const e of standingQuestions) {
-      if (EVENT_KINDS.has(e.kind) && !noticeTaken(e)) candidates.push({ issue: e.issue, kind: e.kind, reason: e.reason, ...(e.tag ? { tag: e.tag } : {}) });
+      if (EVENT_KINDS.has(e.kind) && !storedAsReceipt(e)) candidates.push({ issue: e.issue, kind: e.kind, reason: e.reason, ...(e.tag ? { tag: e.tag } : {}) });
     }
 
     const live = new Set(candidates.map((c) => unstickKey(c.issue, c.kind, c.tag)));
@@ -629,11 +630,12 @@ export async function tryUnstick(
       if (n === 0 ? repoRecord === null : loaded.unavailable.has(n)) continue;
       const mine = byIssue.get(n) ?? [];
       await mutate(rt, repoConfig, n, (table, receipts) => {
-        // A notice already taken is a receipt, not a standing question: this is also the one-time move of the entries
-        // stored before receipts existed (EM#2501).
+        // A notice already taken, or an answered breakdown question, is a receipt and not a standing question: this
+        // is also the move of the entries stored before receipts held them (EM#2501).
         for (const [key, e] of Object.entries(table)) {
-          if (noticeTaken(e)) { receipts[key] ||= e.lastCallAt ?? now; delete table[key]; }
+          if (storedAsReceipt(e)) { receipts[key] ||= e.lastCallAt ?? now; delete table[key]; }
         }
+        for (const [key, at] of Object.entries(receipts)) if (Date.parse(now) - Date.parse(at) > RECEIPT_KEEP_MS) delete receipts[key];
         for (const [key, e] of Object.entries(table)) if (!EVENT_KINDS.has(e.kind) && !live.has(key)) delete table[key];
         for (const c of mine) {
           const key = unstickKey(c.issue, c.kind, c.tag);
@@ -745,8 +747,8 @@ export async function tryUnstick(
         // The reason changed while the call ran: it is a new question, answered next pass.
         if (!cur || cur.reason !== c.reason) return;
         table[key] = applyOutcome(cur, outcome, Date.now(), config.backoff.upstream);
-        // A notice the EM took leaves a receipt and no entry (EM#2501).
-        if (noticeHandled(table[key]!)) {
+        // A notice the EM took, or an answered breakdown question, leaves a receipt and no entry (EM#2501).
+        if (outcomeAsReceipt(table[key]!)) {
           receipts[key] = table[key]!.lastCallAt ?? new Date().toISOString();
           delete table[key];
           return;

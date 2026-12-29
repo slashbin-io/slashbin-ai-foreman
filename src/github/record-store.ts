@@ -12,7 +12,9 @@
 
 import type { ItemRecord, RecordKey, RecordLoad } from "../adapters.js";
 import type { RepoConfig } from "../config.js";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { canonicalJson, isItemRecord, recordId } from "../record-store.js";
 import { formatGhError } from "./cache.js";
 
@@ -35,6 +37,9 @@ export const RECORD_MARKER = "<!-- foreman:record v1 -->";
 const DATA_PREFIX = "<!-- foreman:record-data ";
 const DATA_SUFFIX = " -->";
 
+/** GitHub's documented comment limit, in characters. A larger body is still sent: GitHub decides. */
+export const COMMENT_LIMIT = 65_536;
+
 /**
  * What the store runs: gh with the Foreman's token, and the login that token acts as. Injectable for tests.
  * The daemon's runs are async so a hung GitHub never blocks the event loop; a test's may answer synchronously.
@@ -50,6 +55,15 @@ export interface RecordStoreIo {
 export function recordBody(record: ItemRecord): string {
   const json = JSON.stringify(record).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
   return [RECORD_MARKER, "Foreman bookkeeping — do not edit.", `${DATA_PREFIX}${json}${DATA_SUFFIX}`].join("\n");
+}
+
+/** For a record over `COMMENT_LIMIT`: its size and largest field; empty otherwise. */
+function oversize(record: ItemRecord): string {
+  const length = recordBody(record).length;
+  if (length <= COMMENT_LIMIT) return "";
+  const sizes = Object.entries(record).map(([field, value]) => [field, JSON.stringify(value)?.length ?? 0] as const);
+  const [field, size] = sizes.sort((a, b) => b[1] - a[1])[0]!;
+  return `record is ${length} characters, over the ${COMMENT_LIMIT} limit; largest field "${field}" is ${size}`;
 }
 
 /** The record in a comment body; undefined when the body carries none or it is not a JSON object. */
@@ -254,6 +268,8 @@ export class GitHubRecordStore {
       const body = recordBody(record);
       const number = key.kind === "repo" ? await this.anchorFor(key.repo, cwd, true) : key.number;
       if (number === null) return false;
+      const large = oversize(record);
+      if (large) this.io.warn?.(`${recordId(key)}: ${large}`);
       const written = await this.write(key.repo, entry.commentId, number, body, cwd);
       if (!written || !Number.isFinite(written.commentId)) return false;
       // Keep the write's own ETag: a restart then revalidates this comment with a free 304, not a 200 that re-learns it.
@@ -264,17 +280,27 @@ export class GitHubRecordStore {
     } catch (err) {
       // A swallowed reason hid a renamed repo for six hours (2026-11-18): every hand-off failed as "could not be saved".
       const { message, stderr } = formatGhError(err);
-      this.io.warn?.(`record save failed for ${recordId(key)}: ${stderr.split("\n")[0] || message.split("\n")[0]}`);
+      const large = oversize(record);
+      this.io.warn?.(`record save failed for ${recordId(key)}: ${stderr.split("\n")[0] || message.split("\n")[0]}${large ? ` (${large})` : ""}`);
       return false;
     }
   }
 
   /** POST the record comment (no `commentId`) or PATCH it in place; returns its id and the ETag GitHub gave it. */
   private async write(repo: string, commentId: number | null, number: number, body: string, cwd: string): Promise<{ commentId: number; etag?: string } | undefined> {
-    const args = commentId === null
-      ? ["api", "-i", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${body}`]
-      : ["api", "-i", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${body}`];
-    const r = parseInclude(String(await this.io.run(args, cwd)));
+    // The body goes by file: one argument is capped at 128 KiB, and a larger record failed with `spawn E2BIG`.
+    const dir = mkdtempSync(join(tmpdir(), "foreman-record-"));
+    let r: ReturnType<typeof parseInclude>;
+    try {
+      const file = join(dir, "body");
+      writeFileSync(file, body);
+      const args = commentId === null
+        ? ["api", "-i", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "-F", `body=@${file}`]
+        : ["api", "-i", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-F", `body=@${file}`];
+      r = parseInclude(String(await this.io.run(args, cwd)));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     if (r.status < 200 || r.status >= 300) return undefined;
     const id = commentId ?? Number((JSON.parse(r.body) as { id?: number }).id);
     const etag = r.headers.get("etag");

@@ -32,7 +32,9 @@ function setup(exitCode = 0) {
   const config = { emRepoPath: em, sessionEnv: [], backoff: { verifyRetry: { maxAttempts: 3 } }, unstickEscalationOwner: "owner-login" };
   return { rt, repo, config };
 }
-const entry = (issue, kind, status, extra = {}) => ({ issue, kind, reason: `r-${kind}`, status, attempts: 1, since: "2026-11-01T00:00:00.000Z", lastCallAt: "2026-11-02T00:00:00.000Z", ...extra });
+// A day old, so no receipt made from it has expired.
+const CALLED = new Date(Date.now() - 86_400_000).toISOString();
+const entry = (issue, kind, status, extra = {}) => ({ issue, kind, reason: `r-${kind}`, status, attempts: 1, since: "2026-11-01T00:00:00.000Z", lastCallAt: CALLED, ...extra });
 const noticeAlert = { kind: "unrelated-error", subject: 0, dedupeKey: "o/lc#5:sig", reason: "an unrelated failure" };
 
 test("every kind declares exactly one lifecycle, and the table names no other kind", () => {
@@ -94,12 +96,12 @@ test("handled notices stored before receipts existed become receipts in one pass
   });
   await tryUnstick(rt, repo, config, logger, 1, {});
   const rec = await repoRecordOf(rt, repo);
-  assert.deepEqual(Object.keys(rec.receipts).sort(), [dec, inv].sort());
-  assert.equal(rec.receipts[inv], "2026-11-02T00:00:00.000Z");
+  assert.deepEqual(Object.keys(rec.receipts).sort(), [blocker, dec, inv].sort());
+  assert.equal(rec.receipts[inv], CALLED);
   assert.equal(rec.unstick[inv], undefined);
   assert.equal(rec.unstick[dec], undefined);
   assert.ok(rec.unstick[pend], "undelivered notice kept");
-  assert.equal(rec.unstick[blocker].status, "invoked", "blocker kind keeps its entry");
+  assert.equal(rec.unstick[blocker], undefined, "an answered breakdown question is a receipt too");
   assert.ok(rec.unstick[loop], "blocker kind keeps its entry");
   // A stored escalation is a control for the escalation chain: it keeps its payload and is never receipted by the move (#384).
   for (const [k, t] of [[escU, "f"], [escE, "g"]]) {
@@ -119,7 +121,7 @@ test("handled notices stored before receipts existed become receipts in one pass
 test("a receipt stops raiseAll for its key only", async () => {
   const { rt, repo } = setup();
   const done = unstickKey(0, "unrelated-error", "o/lc#5:sig");
-  await rt.records.updateRepoRecord(repo, (d) => { d.receipts = { [done]: "2026-11-02T00:00:00.000Z" }; });
+  await rt.records.updateRepoRecord(repo, (d) => { d.receipts = { [done]: CALLED }; });
   const other = { ...noticeAlert, dedupeKey: "o/lc#6:other" };
   assert.equal(await new EmHandoffs(rt.records).raiseAll(repo, [noticeAlert, other]), 1);
   const rec = await repoRecordOf(rt, repo);
