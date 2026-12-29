@@ -250,6 +250,14 @@ export function releaseGateCandidateReason(labels: readonly string[], grantState
   return notBefore === undefined && priorReason !== undefined ? base + (NOT_BEFORE_SUFFIX.exec(priorReason)?.[0] ?? "") : base;
 }
 
+/** The EM's `grant-state` answer a release-gate reason carries, or null when it has none or it is not JSON. Pure. */
+export function grantAnswer(reason: string): { readonly granted?: unknown; readonly repoHold?: unknown } | null {
+  const grant = /\[grant: (\{.*\})\]/.exec(reason)?.[1];
+  if (!grant) return null;
+  try { return JSON.parse(grant) as { granted?: unknown; repoHold?: unknown }; }
+  catch { return null; } // an answer that is not JSON says nothing about the grant
+}
+
 /**
  * Why a card waits on the EM seat's release gate, from what the Foreman already holds: the issue's `release-gate`
  * unstick entry (its reason carries the EM's own `grant-state` answer, `{"granted": bool, ...}`, and its status says how
@@ -278,12 +286,7 @@ export function gateWaitReason(
 ): WaitReason {
   if (stage === "awaitingSignoff") return unsigned?.has(issue) ? "gate-failed" : "other";
   if (!entry) return "other";
-  const grant = /\[grant: (\{.*\})\]/.exec(entry.reason)?.[1];
-  if (grant) {
-    try {
-      if ((JSON.parse(grant) as { granted?: unknown }).granted === false) return "grant";
-    } catch { /* an answer that is not JSON says nothing about the grant */ }
-  }
+  if (grantAnswer(entry.reason)?.granted === false) return "grant";
   switch (entry.status) {
     case "failed":
     case "refused": return "seat-failed";

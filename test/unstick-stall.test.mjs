@@ -559,6 +559,16 @@ test("a card whose release gate the EM answered opens no outcome-gate stall, and
   assert.deepEqual(plan.resolve, [{ issue: 2, cause: "stage-pending-verification" }]);
 });
 
+test("a taken gate counts as answered only while the grant state holds the whole repo out of production", () => {
+  const entry = (status, grant) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: releaseGateReason(["pr approved"], grant), status, attempts: 1, since: APPROVED } });
+  const held = JSON.stringify({ granted: false, missing: ["o/r#7 carries no grant"], repoHold: '2026-12-28: "not to production yet [dev only]"', ungrantedEpics: [] });
+  assert.equal(gateAnswered(7, entry("invoked", held)), true);
+  for (const status of ["pending", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status, held)), false, status);
+  assert.equal(gateAnswered(7, entry("invoked", JSON.stringify({ granted: true, repoHold: "held" }))), false, "the card has its own grant: the gate must run");
+  assert.equal(gateAnswered(7, entry("invoked", JSON.stringify({ granted: false }))), false, "no repo hold");
+  assert.equal(gateAnswered(7, entry("invoked", "{not json}")), false, "unreadable grant state");
+});
+
 test("the pass reads the gate's answer off the card's record: a declined gate resolves the stall, a gate asked again stalls", async () => {
   const w = world();
   writeFileSync(openFile, '[{"number":7,"title":"t","labels":[]}]');

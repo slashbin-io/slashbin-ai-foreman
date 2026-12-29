@@ -41,7 +41,8 @@
 // A card at the outcome gate whose `release-gate` question the EM answered without signing (`gateAnswered`) is not
 // stalled: the gate ran, and it waits on what the answer named (a grant, a hold). That question is asked again when the
 // card's labels or grant change. A gate never asked, still pending, taken without an answer, or whose call failed is
-// not answered, so it still stalls (2026-12-28: a card its owner held until a dev test was raised as "run the outcome gate").
+// not answered, so it still stalls. One taken answer does count: the EM's grant state says the whole repo is held out of
+// production and the card has no grant of its own, so there is nothing to run until that state changes (2026-12-28: a card its owner held until a dev test was raised as "run the outcome gate").
 //
 // Read from the work source's own snapshot, the stage the board shows. A stall starts when the unstick pass
 // first sees the card at the stage (the record keeps that start; nothing earlier is known), and resolves on
@@ -50,7 +51,7 @@
 import type { StageOrDone } from "./lifecycle.js";
 import type { ProdRelease } from "./issue-records.js";
 import type { StallCause, StallRecord } from "./stall-clock.js";
-import { unstickKey, type UnstickEntry } from "./unstick.js";
+import { grantAnswer, unstickKey, type UnstickEntry } from "./unstick.js";
 
 export interface StageStallRule {
   readonly cause: StallCause;
@@ -125,13 +126,21 @@ export function releaseWaits(releases: readonly ProdRelease[], now: number): Set
   return waiting;
 }
 
+/** True when the EM's grant state, carried in a release-gate reason, holds the card's repo out of production ungranted. */
+function repoHeld(reason: string): boolean {
+  const grant = grantAnswer(reason);
+  return grant?.granted === false && typeof grant.repoHold === "string" && grant.repoHold !== "";
+}
+
 /**
- * True when the EM answered the card's `release-gate` question without signing it: `escalated` or `declined`. `invoked`
- * is a gate the EM took and may have dropped, and `held`, `refused` and `failed` are calls it never answered. Pure.
+ * True when the EM answered the card's `release-gate` question without signing it: `escalated`, `declined`, or `invoked`
+ * on a card whose repo is held out of production (`repoHeld`). Any other `invoked` is a gate the EM took and may have
+ * dropped, and `held`, `refused` and `failed` are calls it never answered. Pure.
  */
 export function gateAnswered(issue: number, unstick: Readonly<Record<string, UnstickEntry>> | undefined): boolean {
-  const status = unstick?.[unstickKey(issue, "release-gate")]?.status;
-  return status === "escalated" || status === "declined";
+  const entry = unstick?.[unstickKey(issue, "release-gate")];
+  if (!entry) return false;
+  return entry.status === "escalated" || entry.status === "declined" || (entry.status === "invoked" && repoHeld(entry.reason));
 }
 
 /**

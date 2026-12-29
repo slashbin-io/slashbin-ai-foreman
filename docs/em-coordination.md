@@ -357,7 +357,8 @@ sees the card at the stage and resolves on the first that sees it elsewhere or c
 index finds a closed card's stall. None opens on a card another unresolved stall already covers (its own record, or
 named in a release stall's `affected`), nor on a `releasing` card whose merged release waits on a time the SRE named that
 is still ahead (`wait-until-…`: it is live and re-verified then; past that time it stalls as before), nor on a card at
-the outcome gate whose `release-gate` question the EM answered `escalated` or `declined` (it waits on what that answer
+the outcome gate whose `release-gate` question the EM answered `escalated` or `declined`, or took while `grant-state`
+reports the repo held out of production (`repoHold`) and the card ungranted (it waits on what that answer
 named, and a label or grant change asks the gate again). A pass that cannot read the open issues or the stages opens and resolves
 none of them; a stall already open keeps aging, and the sweep still raises it past the bound, since its card was last
 seen waiting. Resolving a stall drops its `stalled` question, and the pass re-reads that card before it delivers anything.
