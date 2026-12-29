@@ -17,7 +17,9 @@ action you are about to take is not one of these seven, you are doing someone el
 Dependency-batch issues (Dependabot version and security updates) on a `dependencyPreApproved` repo are **filed by the Foreman
 with both `approved` and `deliver-to-prod`** (owner, 2026-11-06: standing production grant for dependency upgrades and security
 patches). The release gate therefore finds the grant on the issue itself (check 0 passes); you still run checks 1-6 and sign
-`ready for prod release` per issue, and the SRE verifies dev and prod. A batch on a repo that is not pre-approved is filed bare.
+`ready for prod release` per issue, and the SRE verifies dev and prod. A batch on a repo set to
+`"develop-only"` is filed with `approved` and `dev-only`: it builds, and stays out of production until `dev-only` is removed.
+A batch on a repo that is not pre-approved is filed bare.
 The Foreman only files with the label; it never decides a release.
 
 `deliver-to-prod` on an epic is **not** an input the Foreman acts on: it never decides a release

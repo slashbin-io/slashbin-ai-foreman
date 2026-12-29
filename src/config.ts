@@ -89,11 +89,12 @@ const repoEntrySchema = z.object({
   reviewEnabled: z.boolean().optional(),
   // Per-repo reviewer identity; falls back to the global value.
   reviewerLogin: z.string().optional(),
-  // Owner standing authorization: file this repo's dependency batch issue
-  // already carrying the trigger label and the production grant label
-  // (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files
-  // the batch unapproved, and nothing builds until a person approves it.
-  dependencyPreApproved: z.boolean().optional(),
+  // Owner standing authorization for this repo's dependency batch issue. true: file it
+  // already carrying the trigger label and the production grant label (`prodGrantLabel`).
+  // "develop-only": file it with the trigger label and `dev-only`, so it builds and stays
+  // out of production. Opt-in per repo, default OFF: the batch is filed unapproved, and
+  // nothing builds until a person approves it.
+  dependencyPreApproved: z.union([z.boolean(), z.literal("develop-only")]).optional(),
   // GitHub logins (case-insensitive) whose `approved` label counts on this repo. Unset or empty: any actor's does.
   trustedActors: z.array(z.string().min(1)).optional(),
   // The skills this repo's copy follows when skillSync is on, in place of
@@ -569,6 +570,12 @@ export function defaultLifecycleLabels(): LifecycleLabels {
   return Object.freeze(lifecycleLabelsSchema.parse({}));
 }
 
+/** The label that keeps an issue's work out of production, whatever grant it also carries. */
+export const DEV_ONLY_LABEL = "dev-only";
+
+/** What a repo's dependency batches are authorized to do: build and release, build only, or neither. */
+export type DependencyPreApproval = boolean | "develop-only";
+
 /**
  * Fully resolved per-repo config. Contains both repo-specific settings and
  * global settings, so downstream functions only need this one type.
@@ -610,7 +617,7 @@ export interface RepoConfig {
   /** Reviewer login for the freshness guard (per-repo, else global). */
   reviewerLogin?: string;
   // File the dependency batch issue pre-approved. Per-repo opt-in, default false.
-  dependencyPreApproved: boolean;
+  dependencyPreApproved: DependencyPreApproval;
   /** Logins whose `approved` label counts here (case-insensitive); undefined or empty: any actor's. */
   trustedActors?: readonly string[];
   /** The fleet-wide Dependabot selection — the global value. */
@@ -794,11 +801,13 @@ function inferGithubRepo(repoPath: string): string | undefined {
  * label. The one selection rule — onboarding, `npm run labels:install` and
  * `npm run doctor` all read it from here.
  */
-export function requiredLabels(repo: Pick<RepoConfig, "triggerLabel" | "lifecycleLabels" | "github" | "prodGrantLabel"> & { dependencyPreApproved?: boolean }): string[] {
+export function requiredLabels(repo: Pick<RepoConfig, "triggerLabel" | "lifecycleLabels" | "github" | "prodGrantLabel"> & { dependencyPreApproved?: DependencyPreApproval }): string[] {
   // The production grant label is not a lifecycle label (lifecycle labels get stripped as an issue moves);
   // a pre-approved repo files its dependency batches carrying it, and gh refuses a label that does not exist.
-  const grant = repo.dependencyPreApproved ? [repo.prodGrantLabel] : [];
-  return [...new Set([repo.triggerLabel, ...Object.values(repo.lifecycleLabels), repo.github.blockedLabel, ...grant])];
+  // A develop-only repo files them carrying the hold label instead.
+  const batch = repo.dependencyPreApproved === true ? [repo.prodGrantLabel]
+    : repo.dependencyPreApproved === "develop-only" ? [DEV_ONLY_LABEL] : [];
+  return [...new Set([repo.triggerLabel, ...Object.values(repo.lifecycleLabels), repo.github.blockedLabel, ...batch])];
 }
 
 /** True when the unstick stage can run: an enabled unstick plugin (the EM: `emRepoPath`). Independent of `paperclip.enabled`. */
