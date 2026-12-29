@@ -121,3 +121,28 @@ test("an escalated epic whose card was cleared is a new question (requeue), neve
   assert.equal(nextDecompose([R], t(tagged(A, "escalated")), LABEL).dedupeKey, decomposeTag(R));
   assert.equal(nextDecompose([R], t(tagged(A, "escalated"), tagged(R, "invoked")), LABEL), null);
 });
+
+const STALE = { epic: 9, approvedAt: "2026-10-01T00:00:00Z", after: "o/svc#40, untouched since 2026-11-25T10:00:00Z: build or finish it", afterClosedAt: "2026-11-27T10:00:00Z", stalled: true };
+
+test("a stalled card is asked about as that card, in the words the EM parses", () => {
+  const { reason } = epicDecomposeAlert("engineering-manager", STALE);
+  assert.ok(reason.includes(`last filed child: ${STALE.after}`));
+  // the EM's own two parses (bin/em.mjs EPIC_REF and AFTER_REF) and its kind test
+  assert.equal(/\bengineering-manager #(\d+)/i.exec(reason)[1], "9");
+  assert.equal(/last filed child: ([\w.-]+\/[\w.-]+#\d+)/i.exec(reason)[1], "o/svc#40");
+  assert.ok(reason.includes(", untouched since "));
+  assert.match(reason, /Move that card; do not break the epic down/);
+  assert.doesNotMatch(reason, /every child it has is closed|\/decompose-epic/);
+});
+
+test("stalled cards come after every breakdown, each group oldest approval first", () => {
+  const old = { ...STALE, epic: 8, approvedAt: "2026-09-01T00:00:00Z" };
+  const due = [STALE, B, old, A];
+  const table = {};
+  const order = [];
+  for (let alert; (alert = nextDecompose(due, table, LABEL)); ) {
+    order.push(Number(alert.dedupeKey.split("-")[0]));
+    table[`0:epic-decompose:${alert.dedupeKey}`] = { issue: 0, kind: "epic-decompose", status: "invoked", attempts: 1, tag: alert.dedupeKey };
+  }
+  assert.deepEqual(order, [11, 12, 8, 9]);
+});

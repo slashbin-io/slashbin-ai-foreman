@@ -211,7 +211,10 @@ or the operator-hold label (each means a person must act; the EM's `NOT_DUE` lis
 releases itself when it closes), and either has no child or is at a feature boundary: every filed child closed while the epic's
 numbered `**Decomposition plan` comment still lists unfiled features (the close gate's rule, EM#1074). Both tests are the EM's own (`epic-coverage.mjs`, `scripts/lib/epic-children.mjs`, `scripts/lib/epic-plan.mjs`, `scripts/lib/epic-decompose.mjs`),
 never copied here: the Foreman asks `bin/em.mjs decompose-candidates --json` (a board scan, so at most every 30 minutes,
-and not at all while a call is open) and gets `[{epic, approvedAt, after?, requeue?}]`, oldest approval first (`after` is the last-filed child at a boundary). An epic whose Paperclip card is `blocked` is left out of that list (the EM reads the card, `scripts/paperclip/blocked-epic-cards.mjs`; the Foreman cannot, its card index is per configured repo), so a blocked card is never dispatched and nothing retries it. An EM escalation or timeout leaves the epic's card blocked on its owner; the card leaving `blocked` is the only re-queue, shown as `requeue: n` (the EM's count of its own escalation markers) which makes a new question, not a timer or attempt counter. It raises the oldest epic that has
+and not at all while a call is open) and gets `[{epic, approvedAt, after?, requeue?, stalled?}]` (`after` is the last-filed child at a boundary). A `stalled`
+entry is a third trigger: an open card under the epic, in a repo the EM builds, that nobody has touched for 2 business days.
+Its `after` is that card and when it was last touched, and the call asks the EM to move that card, not to break the epic
+down. Stalled entries are asked after all the others, each group oldest approval first. An epic whose Paperclip card is `blocked` is left out of that list (the EM reads the card, `scripts/paperclip/blocked-epic-cards.mjs`; the Foreman cannot, its card index is per configured repo), so a blocked card is never dispatched and nothing retries it. An EM escalation or timeout leaves the epic's card blocked on its owner; the card leaving `blocked` is the only re-queue, shown as `requeue: n` (the EM's count of its own escalation markers) which makes a new question, not a timer or attempt counter. It raises the first one that has
 no question yet, one at a time, repo-level (issue 0) on the first repo that runs stages; `dedupeKey` is the epic, the time of its
 last `labeled approved` event and, at a boundary, the last-filed child, so a re-approval or the next boundary is a new question and a standing one is never asked twice. One call is open across all epics (`decomposeInFlight`, read from the repo record, so a restart never starts a second); the next starts only after the EM's verdict is recorded. The EM runs
 `/decompose-epic <N>` under its one-feature-at-a-time rule and answers on the epic: acted only if a child exists afterwards (at a boundary: a child newer than `after`),
@@ -344,7 +347,8 @@ reads the unresolved stalls: each escalation delay, the count open past the boun
 The unstick pass reports two causes. `handoff-gave-up` opens when a handoff gives up (the spent-question path or the
 handoff watch), started at the question's `since`, and resolves when no question stands on the issue. `epic-unanswered`
 opens for each epic the EM lists as due (`afterClosedAt`, else `approvedAt`) on the host repo's record under the epic's
-number, and resolves when the epic is no longer in a scan's list. The repo record's `epicStalls` index names the epics
+number, and resolves when the epic is no longer in a scan's list. A `stalled` entry (§3) opens one only once the
+EM's call for it has spent its attempts and the card is still listed (queued behind the breakdowns is not stalled). The repo record's `epicStalls` index names the epics
 with an open stall, so a restart resolves them without remembering the previous scan. A scan runs while an
 `epic-decompose` call is open only if that index is non-empty.
 
