@@ -58,7 +58,7 @@ const w = JSON.parse(fs.readFileSync(${JSON.stringify(F.world)}, "utf8"));
 const has = (s) => args.join(" ").includes(s);
 const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringify(v));
 if (args[0] === "issue" && args[1] === "list") out([{ number: ${ISSUE}, title: "the issue", labels: w.labels.map((name) => ({ name })) }]);
-else if (args[0] === "pr" && args[1] === "list") out([{ number: ${PR}, url: "https://github.com/${REPO}/pull/${PR}", title: "Build #${ISSUE}", body: "Closes #${ISSUE}", headRefName: "foreman/${ISSUE}-build", baseRefName: "develop" }]);
+else if (args[0] === "pr" && args[1] === "list") out([{ number: ${PR}, url: "https://github.com/${REPO}/pull/${PR}", title: "Build #${ISSUE}", body: "Closes #${ISSUE}", headRefName: "foreman/${ISSUE}-build", baseRefName: "develop", headRefOid: w.head }]);
 else if (args[0] === "pr" && args[1] === "view" && has("headRefOid")) out({ headRefOid: w.head });
 else if (args[0] === "pr" && args[1] === "view" && has("--json state")) out({ state: "OPEN" });
 else if (args[0] === "pr" && args[1] === "view" && has("--json files")) out({ files: [{ path: "a.ts" }] });
@@ -72,6 +72,7 @@ else out("[]");
 `);
   writeFileSync(join(bin, "claude"), `#!/usr/bin/env node
 require("node:fs").appendFileSync(${JSON.stringify(F.claudeLog)}, "run\\n");
+if (JSON.parse(require("node:fs").readFileSync(${JSON.stringify(F.world)}, "utf8")).claudeFails) { process.stderr.write("the session crashed\\n"); process.exit(1); }
 process.stdout.write("Read QA's report; the branch already does this.\\nFOREMAN_REVISION no-commit reason=the branch is already correct\\n");
 `);
   chmodSync(join(bin, "gh"), 0o755);
@@ -220,6 +221,51 @@ test("a legacy streak with no timestamp is released by a ruling newer than the n
   world({ comments: [ruling("2026-11-05T12:15:47Z")] });
   assert.ok(await tryRevision(rt, repo, config, logger, 4, []), "released");
   assert.equal(claudeRuns(), 3);
+});
+
+// EM#3983: the EM's unstick delivers its ruling for a revision-exhausted hold to the PR, but the release read the
+// ruling only for a stalemate and the exhausted-retry gate returned before any later read, so the hold stood on the
+// unchanged head forever. Exhaust it through real failed sessions, then post the ruling.
+async function exhaust(repo, config) {
+  world({ claudeFails: true });
+  const { maxFailures } = config.backoff.repoFailure;
+  labelIssue(LABELS.pending);
+  // A failed session leaves its marker unconfirmed; the next pass settles it for free, so failures land every other pass.
+  for (let i = 1; i <= 2 * maxFailures && (rt.memory.revisionFailureCount.get(repo.name) ?? 0) < maxFailures; i++) {
+    assert.equal(await tryRevision(rt, repo, config, logger, i, []), null);
+  }
+  world({ claudeFails: false });
+  assert.equal(rt.memory.revisionFailureCount.get(repo.name), maxFailures, "retries exhausted");
+  assert.ok(rt.memory.revisionEscalated.has(repo.name), "escalated");
+  assert.equal(rt.memory.revisionStoppedHead.get(repo.name), SHA, "stopped on the head");
+  assert.equal(await tryRevision(rt, repo, config, logger, 9, []), null, "no ruling yet: the hold stands");
+  assert.equal(await tryRevision(rt, repo, config, logger, 10, []), null, "and keeps standing");
+  assert.equal(claudeRuns(), maxFailures, "no session while exhausted");
+  return maxFailures;
+}
+
+test("EM#3983: an EM scope ruling newer than exhausted retries releases revision-exhausted on the unchanged head", async () => {
+  const config = load();
+  const repo = config.repos[0];
+  const spent = await exhaust(repo, config);
+  world({ comments: [ruling(new Date(Date.now() + 60_000).toISOString())] });
+  assert.ok(await tryRevision(rt, repo, config, logger, 11, []), "the ruling releases the hold and the revise goes back to review");
+  assert.equal(claudeRuns(), spent + 1, "one revise session ran against the ruling");
+  assert.equal(rt.memory.revisionFailureCount.get(repo.name), 0, "failure count cleared");
+  assert.equal(rt.memory.revisionEscalated.has(repo.name), false, "escalated state cleared");
+  assert.equal(rt.memory.revisionStoppedHead.has(repo.name), false, "stopped state cleared");
+  assert.equal(rt.memory.revisionExhaustedAt.has(repo.name), false, "exhaustion time cleared");
+  assert.ok(readFileSync(F.ghLog, "utf8").includes(LABELS.review), "relabelled for review");
+});
+
+test("EM#3983: a ruling older than the exhaustion does not release it (no loop)", async () => {
+  const config = load();
+  const repo = config.repos[0];
+  world({ comments: [ruling("2020-01-01T00:00:00Z")] });
+  const spent = await exhaust(repo, config);
+  assert.equal(await tryRevision(rt, repo, config, logger, 11, []), null);
+  assert.equal(claudeRuns(), spent, "no session on a ruling the exhaustion already answered");
+  assert.equal(rt.memory.revisionFailureCount.get(repo.name), spent);
 });
 
 test("a QA FAIL that stands on the same head is a review round: the third goes to needsRuling", () => {

@@ -3,10 +3,15 @@
 // src/github/*, which only the plugin imports. The core reaches it through
 // codeHost() in src/plugins/registry.ts.
 
+import type { OpenSecurityAlertRow, SecurityAlertGroup } from "./dependency-batch/alerts.js";
 import type { LifecycleLabels, RepoConfig } from "./config.js";
 import type { GithubConventions } from "./config-schema/github.js";
 import type { Relation } from "./adapters.js";
 import type { Logger } from "./logger.js";
+import type { OwnershipConfig } from "./foreman-branch.js";
+
+/** The Tech Lead's composed review bar for one repo, with its content hash and the commit it was read at. */
+export interface ReviewBar { text: string; hash: string; commit: string }
 
 // ---------------------------------------------------------------------------
 // What the code host returns
@@ -127,19 +132,6 @@ export interface DependencyChange {
 
 // From github/review-queue.ts.
 
-/** One open PR and the full SHA of its head. */
-export interface OpenPrHead {
-  number: number;
-  sha: string;
-}
-
-/** A commit status as the review intake reads it. `updatedAt` is ISO UTC. */
-export interface HeadStatus {
-  state: string;
-  description: string;
-  updatedAt: string;
-}
-
 export interface PendingRevisionPR {
   number: number;
   url: string;
@@ -151,6 +143,23 @@ export interface PendingRevisionPR {
 export interface PendingRevisionInfo {
   issueNumbers: number[];
   pr: PendingRevisionPR;
+}
+
+/** An open feature PR that no approved issue covers, and why, as a clause that follows "PR #N". */
+export interface UnlinkedPr {
+  prNumber: number;
+  why: string;
+}
+
+/** Asked before such a PR is reviewed with no issue. "hold": not this pass. "review": review it with no issue. */
+export type UnlinkedPrHandoff = (u: UnlinkedPr) => Promise<"hold" | "review">;
+
+/** Who wrote one commit of a PR: its primary author, never a co-author trailer. */
+export interface PrCommitAuthor {
+  sha: string;
+  /** Empty when GitHub ties the commit to no account. */
+  login: string;
+  name: string;
 }
 
 export interface ReviewCandidate {
@@ -389,6 +398,8 @@ export interface CodeHostStateOptions {
   refreshGate?: (repos: string[]) => Promise<string[]>;
   /** Whether a repo changed since release carry last listed its merges (a change signal); omitted, every call reads. */
   carryGate?: (repo: string) => Promise<boolean>;
+  /** Whether the repo changed since its merged PRs were last read for the carry; its own consumer, apart from `carryGate`. */
+  carryViewsGate?: (repo: string) => Promise<boolean>;
   /** Whether a branch-drift compare must re-read: one of these branches moved. Unset: every compare reads. */
   driftGate?: (repo: string, branches: readonly string[]) => Promise<boolean>;
   /** Whether the open-PR merge-state sweep must re-read: the base branch moved. Unset: every sweep with open PRs reads. */
@@ -466,14 +477,19 @@ export interface CodeHost {
   createSyncPR(repo: string, productionBranch: string, baseBranch: string, behindBy: number, cwd: string, logger?: Logger, conventions?: GithubConventions): Promise<string | null>;
   findOpenSyncPR(repo: string, productionBranch: string, baseBranch: string, cwd: string, logger?: Logger): Promise<OpenPromotionPR | null>;
   getRemoteBranchSha(repo: string, branch: string, cwd: string, logger: Logger): Promise<string | null>;
+  /** The review bar the Tech Lead applies to `repo`, read at one published commit. Throws on any failure (EM#1718 wave 3b). */
+  readReviewBar(repo: string): Promise<ReviewBar>;
   /** The first-line subjects of the commits in `base..head`, oldest first. Throws on a failed read. */
   commitSubjects(repo: string, base: string, head: string, cwd: string): Promise<string[]>;
   productionDriftFiles(drift: BranchDrift): number;
-  sweepOpenPrStates(repo: string, baseBranch: string, productionBranch: string, cwd: string, logger?: Logger): Promise<number[]>;
+  /** Updates only non-draft BEHIND Foreman-owned feature heads (`ownership`); never a person's branch. */
+  sweepOpenPrStates(repo: string, baseBranch: string, productionBranch: string, cwd: string, logger: Logger | undefined, ownership: OwnershipConfig): Promise<number[]>;
   tryMergeSyncPR(repo: string, prNumber: number, cwd: string, logger?: Logger, productionBranch?: string): Promise<boolean>;
 
   // Open issues and PRs, labels, errors.
   forgetOpenPrs(repo: string): void;
+  /** Drop the cached open-issue snapshot, so the next `getOpenIssues` reads GitHub: for labels a foreign process just wrote. */
+  dropIssueSnapshot(repo: string): void;
   formatGhError(err: unknown): GhFailure;
   getOpenIssues(repo: string, cwd: string, logger: Logger): Promise<IssueSnapshot[]>;
   hasLabel(issue: IssueSnapshot, name: string): boolean;
@@ -517,7 +533,7 @@ export interface CodeHost {
   isDeadBlockerReason(reason: string): boolean;
 
   // Dependency PRs and their batch issue.
-  buildDependencyBatchIssue(landingBranch: string, changes: readonly DependencyChange[], conventions?: GithubConventions, baseBranch?: string): {
+  buildDependencyBatchIssue(landingBranch: string, changes: readonly DependencyChange[], conventions?: GithubConventions, baseBranch?: string, alerts?: readonly SecurityAlertGroup[]): {
     title: string;
     body: string;
 };
@@ -525,6 +541,8 @@ export interface CodeHost {
   dependencyBatchBases(baseBranch: string | undefined, productionBranch: string, legacyFeatureBranch?: string): string[];
   describeDependencyPR(number: number, title: string, body?: string): DependencyChange;
   fetchOpenAlertPackages(repo: string, cwd: string): Promise<Set<string>>;
+  /** Open critical/high alerts that have a patched version. Throws when the alert list cannot be read. */
+  fetchOpenSecurityAlerts(repo: string, cwd: string): Promise<OpenSecurityAlertRow[]>;
   findDependencyPRs(repo: string, cwd: string, bases: readonly string[], logger?: Logger, conventions?: GithubConventions): Promise<PrSnapshot[]>;
   findOpenDependencyBatchIssue(repo: string, cwd: string, logger: Logger, conventions?: GithubConventions): Promise<IssueSnapshot | undefined>;
   selectSecurityPRs<T extends Pick<PrSnapshot, "title" | "body">>(prs: readonly T[], alertPackages: ReadonlySet<string>): T[];
@@ -547,6 +565,8 @@ export interface CodeHost {
   // Issue and PR comments.
   commentBodies(config: RepoConfig, num: number): Promise<string[]>;
   commentOnPr(config: RepoConfig, pr: number, body: string): Promise<void>;
+  /** Publish `files` (PNG names in `dir`) where the PR's readers can see them; each file's image URL. They expire. Throws when it cannot. */
+  publishQaPictures(config: RepoConfig, pr: number, sha: string, dir: string, files: readonly string[], logger: Logger): Promise<Map<string, string>>;
   /** Rewrite a PR's description: `rewrite` gets the current body and returns the new one or null for no change. True when written. Throws on a failed read or write. */
   editPrBody(config: RepoConfig, pr: number, rewrite: (current: string) => string | null): Promise<boolean>;
   commentsWithTimes(config: RepoConfig, num: number): Promise<Array<{
@@ -643,6 +663,8 @@ export interface CodeHost {
   readPredeployDiagnosis(config: RepoConfig, pr: number, evidenceUrl: string | undefined): Promise<string | null>;
   /** True unless issue `num`'s `blocked` label is provably the release stage's own (a person's block is never retried). Throws on a failed read. */
   blockedByPerson(config: RepoConfig, num: number): Promise<boolean>;
+  /** Whether a `blocked` release hold is fixed forward, from the held issues' "blocked by" links (EM#4646). Throws on a failed read. */
+  fixForwardOf(config: RepoConfig, held: readonly number[]): Promise<FixForward>;
   addReleasePrIssues(config: RepoConfig, pr: ReleasePrView, issues: {
     number: number;
     title: string;
@@ -674,6 +696,7 @@ export interface CodeHost {
 } | null;
   recentMergedReleasePrs(config: RepoConfig, sinceIso?: string, limit?: number): Promise<ReleasePrView[]>;
   removeBlockedLabel(config: RepoConfig, num: number): Promise<void>;
+  closedNotPlannedBefore(config: RepoConfig, num: number, beforeMs: number): Promise<boolean>;
   viewIssue(config: RepoConfig, num: number): Promise<IssueView | null>;
   viewReleasePr(config: RepoConfig, pr: number): Promise<ReleasePrView>;
 
@@ -692,24 +715,24 @@ export interface CodeHost {
   readRulingState(repo: string, pr: number, cwd: string, logger: Logger): Promise<RulingState>;
 
   // Review and revision queues.
-  findPRsNeedingReview(config: RepoConfig, reviewerLogin: string | undefined, logger: Logger): Promise<ReviewCandidate | null>;
+  findPRsNeedingReview(config: RepoConfig, reviewerLogin: string | undefined, logger: Logger, onUnlinked?: UnlinkedPrHandoff): Promise<ReviewCandidate | null>;
   findPendingRevisions(config: RepoConfig, logger: Logger): Promise<PendingRevisionInfo | null>;
   findQaPendingPr(config: RepoConfig, reviewerLogin: string | undefined, logger: Logger): Promise<QaPendingPr | null>;
   /** The issues among `issueNumbers` that carry `github.blockedLabel` (the EM's hold). */
   blockedAmong(config: RepoConfig, issueNumbers: ReadonlyArray<number>, logger: Logger): Promise<number[]>;
+  /** The issues among `issueNumbers` that `trustedActors` does not allow to start a session (unlisted author or approver, or unreadable). Empty when the repo sets no list. */
+  untrustedAmong(config: RepoConfig, issueNumbers: ReadonlyArray<number>): Promise<number[]>;
+  /** The numbers among `numbers` that are issues, not pull requests. Throws when any cannot be read. */
+  issuesAmong(config: RepoConfig, numbers: ReadonlyArray<number>): Promise<number[]>;
   /** The PR's current head SHA. Throws when it cannot be read (EM#1244 f5). */
   readPrHeadSha(config: RepoConfig, prNumber: number, logger: Logger): Promise<string>;
   /** Who opened the PR, and whether the reviewer's current verdict on it requests changes (foreman#135). Throws when it cannot be read. */
   readPrStanding(config: RepoConfig, prNumber: number, reviewerLogin: string | undefined, logger: Logger): Promise<{ requestsChanges: boolean; author: string }>;
+  /** The author of every commit on the PR. Throws when GitHub cannot say. */
+  prCommitAuthors(config: RepoConfig, prNumber: number): Promise<PrCommitAuthor[]>;
   /** The PR's state read live. Throws when GitHub cannot say (EM#1244 f5). */
   readPrState(config: RepoConfig, prNumber: number, logger: Logger): Promise<"OPEN" | "MERGED" | "CLOSED">;
   hasPendingRevisions(config: RepoConfig, logger: Logger): Promise<boolean>;
-  /** Every open PR's number and full head SHA, read live. Throws when it cannot be read. */
-  listOpenPrHeads(config: RepoConfig, logger: Logger): Promise<OpenPrHead[]>;
-  /** The newest commit status for `context` on `sha`, or null when the sha has none. Throws when it cannot be read. */
-  readHeadStatus(config: RepoConfig, sha: string, context: string, logger: Logger): Promise<HeadStatus | null>;
-  /** Whether an active ruleset on the repo requires the status check `context`. Throws when it cannot be read. */
-  requiresStatusCheck(config: RepoConfig, context: string, logger: Logger): Promise<boolean>;
 
   // Skip holds.
   escalatedReason(reason: string, attempts: number): string;
@@ -721,3 +744,12 @@ export interface CodeHost {
   skipGate(entry: HeldEntry, repo: string, maxAttempts: number, reads: HoldReads, transientCleared: () => boolean | Promise<boolean>, onError?: (what: string, err: unknown) => void): Promise<SkipGate>;
   waitingOnLabel(ref: WaitingOn, repo: string): string;
 }
+
+/** What a `blocked` release hold is, from the held issues' "blocked by" links (EM#4646). */
+export type FixForward =
+  /** A held issue has no blocked-by link: not a fix-forward, the hold reads as before (revert, or a person). */
+  | { kind: "none" }
+  /** Every held issue has fix cards and at least one is not merged yet: the release waits on them, no one is asked. */
+  | { kind: "waiting"; on: string[] }
+  /** Every held issue has fix cards and all of them merged: what is left is re-judging the release. */
+  | { kind: "fixed"; via: string[] };

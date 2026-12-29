@@ -471,4 +471,9 @@ export interface WaitingItem {
    * owner, not a Foreman-held wait (EM #417, slashbin-cli#142).
    */
   readonly skipped?: boolean;
+  /** The open PR that covers the item from a branch the Foreman does not own, when that is why it is held (foreman#45). */
+  readonly sideBranchPr?: number;
 }
+
+/** The GitHub label that gives an issue to a named person, not the Foreman; the Foreman never builds an issue that also carries its trigger label. */
+export const HUMAN_LANE_LABEL = "approved-for-human";

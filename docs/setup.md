@@ -26,6 +26,7 @@ and runs setup. This page is the same thing by hand.
 | Node.js 22.12 or newer (the handoff-contract client is an ES module loaded with `require`). The optional metrics log also needs `node:sqlite`, which Node 22.12 ships only behind a flag; without it the daemon still starts and logs a warning ([metrics.md](metrics.md#requirements)) | `node --version` |
 | Claude Code, logged in | `claude --version` |
 | GitHub CLI | `gh --version` |
+| bubblewrap (`bwrap`), while `confineSessions` is on, its default: sessions run inside it, and the daemon refuses to start without it (exit 78) | `bwrap --version` |
 
 **A checkout of every repo the Foreman will work on**, on the same machine. The
 Foreman edits code in that checkout and pushes from it.
@@ -48,6 +49,8 @@ token into a chat or into the config file.
 | `TECHLEAD_GITHUB_KEY` | Review is on, or you want sync PRs merged automatically | A second account that reviews and merges, so the Foreman never approves its own work. |
 | `SRE_GITHUB_KEY` | `srePath` is set | The account that verifies merged work in dev. |
 | `EM_GITHUB_TOKEN` | The `unstick` stage runs (see [pipeline.md](pipeline.md)) | The Engineering Manager's account, handed to the unstick session. Also needs `emRepoPath` (the EM checkout). Required once `emRepoPath` is set: unset or rejected, the daemon refuses to start. |
+
+With `metrics.enabled` the daemon also needs the company-record shipper's three variables (receiver base URL, key, watermark key; `src/metrics/ship.ts`) and refuses to start (exit 78) without them.
 
 The Foreman's token also writes its records: one comment per issue or PR, and one closed
 bookkeeping issue per repo, created on first use. It needs permission to comment on and

@@ -6,6 +6,8 @@ import { fleetState } from "../github-state.js";
 import { ghAsync } from "./gh.js";
 import { isForemanFeatureHead } from "../foreman-branch.js";
 import { clearReadMemo } from "../read-memo.js";
+import { apiEndpoint } from "../gh-usage.js";
+import { dropSweepSnapshot } from "./sweep-snapshot.js";
 import type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 export type { IssueSnapshot, PrSnapshot, GhFailure } from "../code-host.js";
 
@@ -68,7 +70,7 @@ class ReadCache {
    * cycle re-read the reviews of every open feature PR waiting on a human.
    */
   readonly freshReviews = new Map<string, { key: string; fresh: boolean }>();
-  /** `sweepOpenPrStates` results per repo and base branch, replayed while nothing they depend on moved. Cleared by any write to the repo. */
+  /** `sweepOpenPrStates` results per repo and base branch, replayed while nothing they depend on moved. Cleared by a write to the repo that can change PR state (`sweepEvictionFor`). */
   readonly sweeps = new Map<string, { key: string; at: number; prs: { number: number; headRefName: string; isDraft: boolean; mergeStateStatus: string }[] }>();
 }
 export const reads = new ReadCache();
@@ -100,13 +102,70 @@ export function isGhRead(args: string[]): boolean {
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (a === "-X" || a === "--method") method = args[i + 1];
-    else if (a.startsWith("-X") && a.length > 2) method = a.slice(2);
+    else if (a.startsWith("-X") && a.length > 2) method = a.slice(a[2] === "=" ? 3 : 2);
     else if (a.startsWith("--method=")) method = a.slice(9);
-    else if (["-f", "-F", "--field", "--raw-field", "--input"].includes(a)) fields = true;
+    // A payload flag in every spelling gh accepts: `-f x`, `-fx`, `-f=x`, `--field x`, `--field=x` (and -F, --raw-field,
+    // --input). Any of them makes a method-less `gh api` a POST.
+    else if (/^-[fF]/.test(a) || /^--(?:field|raw-field|input)(?:=|$)/.test(a)) fields = true;
   }
   if (method !== undefined) return method.toUpperCase() === "GET";
   if (args[1] === "graphql") return !args.some((a) => /\bmutation\b/.test(a));
   return !fields;
+}
+
+/**
+ * `gh pr`/`gh issue` options whose value is free text, so it may itself start with `-R` or read `--repo`. Only flags
+ * that take a value on every subcommand that has them (`gh help pr merge`: `-m` is the boolean `--merge`, so it is out).
+ */
+const GH_TEXT_VALUE_FLAGS = new Set(["--title", "-t", "--body", "-b", "--subject", "--body-file", "-F", "--jq", "-q", "--template", "-T", "--search", "-S"]);
+/** `--comment`/`-c` is a closing comment's text on `pr close` and `issue close`, but the boolean "comment" verdict on `pr review`. */
+const takesValue = (args: string[], flag: string): boolean =>
+  GH_TEXT_VALUE_FLAGS.has(flag) || ((flag === "--comment" || flag === "-c") && !(args[0] === "pr" && args[1] === "review"));
+
+/**
+ * The repo a `gh` subcommand targets, in every spelling gh accepts: `--repo o/r`, `--repo=o/r`, `-R o/r`, `-Ro/r`,
+ * `-R=o/r`. `undefined` when none is given (gh then uses the current directory's repo, which this process cannot name).
+ * The value of a free-text option is skipped, and an attached `-R` must be `owner/name`: `--title "-Release fixes"`
+ * is not a selector.
+ */
+export function ghRepoArg(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (takesValue(args, a)) { i++; continue; }
+    if (a === "--repo" || a === "-R") return args[i + 1];
+    if (a.startsWith("--repo=")) return a.slice(7);
+    const attached = /^-R=?([^\s/=-][^\s/]*\/[^\s/]+)$/.exec(a);
+    if (attached) return attached[1];
+  }
+  return undefined;
+}
+
+/**
+ * REST writes that cannot change an open PR's merge state, its base or the open-PR set: comments (the record
+ * store's marker comments are most of them), a new issue, a label definition. Anything else under `repos/:repo/`
+ * may (a merge, a ref, a status, an issue PATCH that closes a PR by number, a label a CI workflow keys on).
+ */
+const SWEEP_NEUTRAL_REST = /^repos\/[^/]+\/[^/]+\/(?:issues\/\d+\/comments|issues\/comments\/\d+|issues|labels(?:\/[^/]+)?)$/;
+/** `gh` subcommands that write only a comment, an issue or a label definition. */
+const SWEEP_NEUTRAL_CLI = new Set(["issue comment", "issue create", "pr comment", "label create", "label edit"]);
+
+/**
+ * Which replayable sweep results (`sweepOpenPrStates`) a gh write can make stale: none (`null`, a read or a
+ * comment-only write), one repo's, or every repo's when the write names no repo (a GraphQL mutation).
+ * 2026-11-29: every explicit-method `gh api` write cleared every repo's sweep, so ~146 record-comment PATCHes an
+ * hour kept the replay cold fleet-wide and `pr list` from the sweep stayed the top GraphQL caller (681/h). What the
+ * fleet state and the base gate already watch (a PR's update time, the base head) still re-reads on its own.
+ */
+export function sweepEvictionFor(args: string[]): string | "all" | null {
+  if (isGhRead(args)) return null;
+  if (args[0] === "api") {
+    const path = apiEndpoint(args.slice(1))?.replace(/^\//, "").split("?")[0] ?? "";
+    if (SWEEP_NEUTRAL_REST.test(path)) return null;
+    const m = /^repos\/([^/]+\/[^/]+)(?:\/|$)/.exec(path);
+    return m ? m[1] : "all";
+  }
+  if (SWEEP_NEUTRAL_CLI.has(`${args[0]} ${args[1]}`)) return null;
+  return ghRepoArg(args) ?? "all";
 }
 
 /**
@@ -117,31 +176,35 @@ export function isGhRead(args: string[]): boolean {
 export function invalidateSnapshotIfMutating(args: string[]): void {
   // The short read memo (src/read-memo.ts) never outlives a write; reads leave it alone.
   if (!isGhRead(args)) clearReadMemo();
-  const repoIdx = args.indexOf("--repo");
-  const repo = repoIdx >= 0 ? args[repoIdx + 1] : undefined;
+  const repo = ghRepoArg(args);
 
   // `gh api --method POST/PATCH/PUT/DELETE` can label, merge, or retarget
   // anything, and the URL shape varies too much to attribute reliably. Clear
-  // everything — conservative, and a cache miss only costs one request.
-  const methodIdx = args.findIndex((a) => a === "--method" || a === "-X");
-  if (args[0] === "api" && methodIdx >= 0 && args[methodIdx + 1]?.toUpperCase() !== "GET") {
+  // the issue and PR snapshots everywhere — conservative, and a cache miss only
+  // costs one request. The sweep replay is scoped (`sweepEvictionFor`): it is
+  // the expensive read, and the record store PATCHes a comment ~150 times an hour.
+  if (args[0] === "api" && !isGhRead(args)) {
     reads.issues.clear();
     reads.prs.clear();
-    reads.sweeps.clear();
-    const m = /^repos\/([^/]+\/[^/]+)\//.exec(args.find((a) => a.startsWith("repos/")) ?? "");
+    const target = sweepEvictionFor(args);
+    if (target === "all") { reads.sweeps.clear(); dropSweepSnapshot(); }
+    else if (target) dropSweeps(target);
+    const m = /^repos\/([^/]+\/[^/]+)\//.exec(apiEndpoint(args.slice(1))?.replace(/^\//, "") ?? "");
     if (m) fleetState.markRepoDirty(m[1]);
     else fleetState.markAllDirty();
     return;
   }
 
+  // Read-only subcommands leave state alone; everything else may change it.
+  if (isGhRead(args)) return;
+
+  // The sweep replay is evicted before the repo check: a write that names no repo may have changed any repo's PRs.
+  const target = sweepEvictionFor(args);
+  if (target === "all") { reads.sweeps.clear(); dropSweepSnapshot(); }
+  else if (target) dropSweeps(target);
   if (!repo) return;
 
-  // Read-only subcommands leave state alone; everything else may change it.
-  const READ_ONLY = new Set(["list", "view", "diff", "checks", "status"]);
-  if (READ_ONLY.has(args[1])) return;
-
   fleetState.markRepoDirty(repo);
-  dropSweeps(repo);
   if (args[0] === "issue") reads.issues.delete(repo);
   // A PR merge closes the PR *and* moves the issue labels that track it, so a
   // `pr` mutation has to drop both — otherwise a later phase this cycle reads a
@@ -251,6 +314,7 @@ export function forgetOpenPrs(repo: string): void {
 /** Forget a repo's replayable sweep results (every base branch). */
 export function dropSweeps(repo: string): void {
   for (const k of [...reads.sweeps.keys()]) if (k.startsWith(`${repo}\u0000`)) reads.sweeps.delete(k);
+  dropSweepSnapshot(repo);
 }
 
 /** Every open PR in the repo, from cache when warm. */

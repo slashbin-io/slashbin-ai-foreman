@@ -105,6 +105,7 @@ export {
   dependencyBatchBases,
   findDependencyPRs,
   fetchOpenAlertPackages,
+  fetchOpenSecurityAlerts,
   dependencyPackagesOf,
   selectSecurityPRs,
   DEPENDENCY_BATCH_TITLE_PREFIX,
@@ -126,6 +127,7 @@ export {
 export {
   type IssueView,
   viewIssue,
+  closedNotPlannedBefore,
   type ReleasePrView,
   viewReleasePr,
   latestMergedReleasePr,

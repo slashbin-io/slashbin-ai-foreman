@@ -60,3 +60,8 @@ test("the map carries the `awaiting evidence` expiry row, on the hold's own max-
   assert.ok(map.includes("`awaitingEvidence`"));
   assert.match(map, /same maximum age as a hold\*\* \(`backoff.holdMaxAgeMs`/);
 });
+
+test("docs/em-coordination.md names the approver hold", async () => {
+  const { TRUST_HOLD } = await import("../dist/github/readiness.js");
+  assert.ok(map.includes(`\`${TRUST_HOLD}\``));
+});

@@ -6,6 +6,9 @@ import { pickEnv, SESSION_ENV_ESSENTIALS } from "../session/env.js";
 import { cliTail, lastLine, runAgentCli, type CliRun } from "./agent-cli.js";
 import { isWorkedCard } from "../metrics/runs.js";
 import { detectRefusal } from "../refusal.js";
+import { recordEmUnstick } from "../gh-usage.js";
+import { readEmQuotaReset } from "../github/gh.js";
+import { EM_UPSTREAM, reportRefusal, holdUpstreamUntil, upstreamHeldUntil, clearUpstreamHold } from "../upstream-backoff.js";
 import type { ForemanPlugin, Unsticker, UnstickOutcome, PluginCatalogEntry, VerifyFollowUpInput, VerifyFollowUpOutcome, FollowUpOrigin } from "./contract.js";
 
 /**
@@ -94,7 +97,7 @@ export function parseEmResult(stdout: string): EmResult | null {
  * failed: the unknown-kind refusal, a failure, a refusal, a timeout, no result line, or an unreadable answer.
  */
 export function emRunEnd(outcome: UnstickOutcome, result: EmResult | null): SessionEnd & { workedItems: readonly WorkItem[] } {
-  const detail = `${outcome.kind}${result ? `: ${result.verdict}` : ""}`;
+  const detail = outcome.kind === "held" ? `held: ${outcome.detail}` : `${outcome.kind}${result ? `: ${result.verdict}` : ""}`;
   const workedItems = result?.worked ?? [];
   const read = result?.readable === true;
   const completed = read && ((outcome.kind === "invoked" && result.verdict === "acted") || (outcome.kind === "escalated" && result.verdict === "escalated"));
@@ -124,6 +127,9 @@ export async function unstickViaEm(
   const em = agentConfig.emRepoPath;
   if (!em) return { kind: "failed", detail: "emRepoPath not configured" };
   if (!process.env.EM_GITHUB_TOKEN) return { kind: "failed", detail: "EM_GITHUB_TOKEN not set" };
+  // The EM's GitHub account is rate-limited: no ask, no run, no attempt spent (`refused`), until its reset.
+  const heldUntil = upstreamHeldUntil(EM_UPSTREAM);
+  if (heldUntil !== null) return { kind: "refused", detail: "GitHub rate limit on the EM account", resetAtMs: heldUntil };
   logger.info(`Asking the EM to unstick ${repoConfig.githubRepo}#${issue} (${kind})`);
   const keyed: WorkItem = { repo: repoConfig.githubRepo, issueNumber: issue };
   const { outcome } = await recordRun(
@@ -133,11 +139,39 @@ export async function unstickViaEm(
       const r = await runAgentCli(em, "bin/em.mjs",
         ["unstick", "--repo", repoConfig.githubRepo, "--issue", String(issue), "--kind", kind, "--reason", reason],
         buildEmEnv(agentConfig), agentConfig, emUnstickMaxDurationMs(kind), abortSignal, transcriptPath);
-      return { outcome: classifyUnstick(r, kind), result: parseEmResult(r.stdout) };
+      const outcome = await asRateLimitBackoff(classifyUnstick(r, kind), r, logger);
+      recordEmUnstick(isGhRateLimit(r));
+      return { outcome, result: parseEmResult(r.stdout) };
     },
     ({ outcome, result }) => emRunEnd(outcome, result),
   );
   return outcome;
+}
+
+/** Back off this long when the EM account's reset cannot be read. */
+export const EM_GH_RATE_LIMIT_FALLBACK_MS = 15 * 60_000;
+
+
+/** Clear the GitHub rate-limit pause (tests). */
+export function resetEmGhBackoff(): void { clearUpstreamHold(EM_UPSTREAM); }
+
+/** A failed `em.mjs unstick` run whose output says GitHub rate-limited the EM's account. */
+function isGhRateLimit(r: CliRun): boolean {
+  return !r.timedOut && r.code !== 0 && r.code !== 2 && r.code !== 3 && /rate limit exceeded|API rate limit/i.test(`${r.stdout}\n${r.stderr}`);
+}
+
+/**
+ * 2026-11-29: the EM's GitHub account was rate-limited and every ask failed within seconds, three asks per card, then
+ * an escalation. A rate-limited run becomes `refused`: no attempt spent, and the phase pauses every EM call until the
+ * account's reset (`reportRunResult`), or 15 minutes when the reset cannot be read. An already-`refused` run (the runner
+ * banner detector also knows "You've hit your GitHub API rate limit") gets the same reset or fallback.
+ */
+async function asRateLimitBackoff(outcome: UnstickOutcome, r: CliRun, logger: Logger): Promise<UnstickOutcome> {
+  if ((outcome.kind !== "failed" && outcome.kind !== "refused") || !isGhRateLimit(r)) return outcome;
+  const resetAtMs = (await readEmQuotaReset()) ?? Date.now() + EM_GH_RATE_LIMIT_FALLBACK_MS;
+  holdUpstreamUntil(EM_UPSTREAM, resetAtMs);
+  logger.warn(`EM GitHub account is rate-limited: no EM unstick calls until ${new Date(resetAtMs).toISOString()}`);
+  return { kind: "refused", detail: `GitHub rate limit on the EM account: ${lastLine(r)}`, resetAtMs };
 }
 
 /** The unstick outcome of one finished `em.mjs unstick` run. */
@@ -152,6 +186,12 @@ function classifyUnstick(r: CliRun, kind: string): UnstickOutcome {
       : { kind: "declined", detail: last };
   }
   const refusal = detectRefusal({ stdout: r.stdout, stderr: r.stderr, exitCode: r.code });
+  if (refusal?.kind === "policy_block") {
+    // A policy block is not a runner limit: no shared pause (unless a burst trips it), and the same request is never
+    // retried. Final for this card, so the owner decides.
+    reportRefusal(EM_UPSTREAM, refusal);
+    return { kind: "held", detail: `stopped: Claude policy block (${refusal.reason})` };
+  }
   if (refusal) return { kind: "refused", detail: refusal.reason, ...(refusal.resetAtMs !== undefined ? { resetAtMs: refusal.resetAtMs } : {}) };
   if (r.timedOut) return { kind: "failed", detail: "EM unstick timed out" };
   if (r.code === 0) return { kind: "invoked", detail: last };
@@ -214,16 +254,16 @@ export async function publishedKindsViaEm(agentConfig: AgentConfig, logger: Logg
 export const EM_DECOMPOSE_CANDIDATES_MAX_DURATION_MS = 15 * 60_000;
 
 /**
- * The epics due for a breakdown (`em.mjs decompose-candidates --json`: `[{epic, approvedAt, after?, afterClosedAt?, requeue?}]`, oldest first). Null on any
+ * The epics due for a breakdown (`em.mjs decompose-candidates --json`: `[{epic, approvedAt, after?, afterClosedAt?, requeue?, stalled?}]`, oldest first). Null on any
  * failure, a missing `emRepoPath` or `EM_GITHUB_TOKEN`, or an EM too old to have the subcommand. Never throws.
  */
-export async function epicDecomposeViaEm(agentConfig: AgentConfig, logger: Logger): Promise<readonly { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number }[] | null> {
+export async function epicDecomposeViaEm(agentConfig: AgentConfig, logger: Logger): Promise<readonly { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number; stalled?: boolean }[] | null> {
   const em = agentConfig.emRepoPath;
   if (!em || !process.env.EM_GITHUB_TOKEN) return null;
   try {
     const r = await runAgentCli(em, "bin/em.mjs", ["decompose-candidates", "--json"], buildEmEnv(agentConfig), agentConfig, EM_DECOMPOSE_CANDIDATES_MAX_DURATION_MS);
     const due: unknown = r.timedOut || r.code !== 0 ? null : JSON.parse(r.stdout);
-    if (Array.isArray(due) && due.every((d) => Number.isInteger(d?.epic) && typeof d?.approvedAt === "string" && (d.after === undefined || typeof d.after === "string") && (d.afterClosedAt == null || typeof d.afterClosedAt === "string") && (d.requeue === undefined || Number.isInteger(d.requeue)))) return due;
+    if (Array.isArray(due) && due.every((d) => Number.isInteger(d?.epic) && typeof d?.approvedAt === "string" && (d.after === undefined || typeof d.after === "string") && (d.afterClosedAt == null || typeof d.afterClosedAt === "string") && (d.requeue === undefined || Number.isInteger(d.requeue)) && (d.stalled === undefined || typeof d.stalled === "boolean"))) return due;
     logger.warn(`EM decompose-candidates unreadable (${r.timedOut ? "timed out" : r.code !== 0 ? `exit ${r.code}: ${cliTail(r)}` : "not a JSON array of {epic, approvedAt}"})`);
   } catch (err) {
     logger.warn(`EM decompose-candidates failed: ${err instanceof Error ? err.message : String(err)}`);

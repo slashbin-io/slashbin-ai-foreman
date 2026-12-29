@@ -42,7 +42,7 @@ export interface BlockFacts {
   correctionMerged?: boolean;
   /** Someone pushed to the PR after the Foreman stopped on it. */
   prHeadMoved?: boolean;
-  /** The EM posted a scope ruling on the PR after the stalemate's last no-commit round. */
+  /** The EM posted a scope ruling on the PR after the hold: the stalemate's last no-commit round, or the revision retries running out. */
   rulingPosted?: boolean;
   /** An exhausted verify hold's reason is now a tooling hold, which charges no attempt. */
   holdNoLongerCharged?: boolean;
@@ -60,7 +60,7 @@ export const UNBLOCK_CHECKS: Readonly<Record<BlockKind, readonly UnblockCheck[]>
   "verify-no-pr": ["mergedPrFound"],
   "verify-held": ["specEdited", "correctionMerged"],
   "verify-exhausted": ["specEdited", "correctionMerged", "baseAdvanced", "holdNoLongerCharged", "srePassedSince", "deployRepaired"],
-  "revision-exhausted": ["prHeadMoved"],
+  "revision-exhausted": ["prHeadMoved", "rulingPosted"],
   "revision-stalemate": ["prHeadMoved", "rulingPosted"],
 };
 
@@ -74,7 +74,7 @@ export const CHECK_WORDS: Readonly<Record<UnblockCheck, string>> = {
   specEdited: "the issue's spec was edited since the hold — verifying again against it, with a fresh attempt count",
   correctionMerged: "an issue that corrects this one merged to the base branch since the hold — verifying again with a fresh attempt count",
   prHeadMoved: "the PR received new commits since the Foreman stopped — resuming",
-  rulingPosted: "the EM posted a scope ruling since the stalemate — revising once more against it",
+  rulingPosted: "the EM posted a scope ruling since the hold — revising once more against it",
   deployRepaired: "the merge has a dev deploy that succeeded or restarted after the hold — the SRE verifies again with a fresh attempt count",
   srePassedSince: "the SRE posted a passing dev verification for the merge since the hold — verifying it",
   holdNoLongerCharged: "the hold's reason means the checker could not run, which no longer spends an attempt — verifying again with a fresh attempt count",

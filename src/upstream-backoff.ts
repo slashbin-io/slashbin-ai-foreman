@@ -36,6 +36,13 @@ import { backoffDelay, backoffSettings } from "./backoff.js";
  * to a retry counter, so nothing is lost. Persisting it would put the limit
  * tracker behind GitHub, itself an upstream that can be the one limited.
  *
+ * 2026-12-09: a launch was refused with a spend limit stating a 9 pm reset; the limit was lifted within the hour,
+ * but the back-off waited on the stated reset with no earlier probe and every build and revise lane sat idle
+ * for hours until a manual restart. A stated reset is only the runner's claim, and a refused launch spends no
+ * tokens and is never charged to a retry counter, so a runner back-off waits on a stated reset at most
+ * `backoff.upstream.statedResetCapMs` (30 min) from when it was entered or extended, then goes half-open and
+ * lets one launch probe. The probe still clears or extends as above; an extend honors the same cap.
+ *
  * One Discord message per transition per upstream (enter, extend, clear) —
  * never per repo or per refused call. Work observers (EM#417) get the two real
  * transitions only: pause on enter, resume on clear. An extend is the same
@@ -44,6 +51,9 @@ import { backoffDelay, backoffSettings } from "./backoff.js";
 
 /** `"github"`, or a runner's configured name. */
 export type Upstream = string;
+
+/** The EM's own runner as an upstream. */
+export const EM_UPSTREAM: Upstream = "EM";
 
 /** Thrown by `runGhAsync` while GitHub is backing off — no `gh` process was spawned. */
 export class UpstreamBackoffError extends Error {
@@ -65,6 +75,8 @@ interface UpstreamState {
   lastWindowMs: number;
   /** A stated reset (a runner's "resets 12:10pm (...)") not yet reached. */
   resetAtMs?: number;
+  /** runners only: when this block was entered or last extended; the stated-reset cap counts from here. */
+  blockedAt: number;
   /** runners only: the single half-open launch has been handed out. */
   probeOut: boolean;
   /** github only: the token and bucket of the call that tripped this episode. */
@@ -102,7 +114,7 @@ function stateOf(u: Upstream): UpstreamState {
 function freshState(): UpstreamState {
   return {
     state: "clear", consecutive: 0, until: 0, lastClearedAt: 0, lastWindowMs: 0,
-    probeOut: false, timer: null, waiters: [],
+    probeOut: false, blockedAt: 0, timer: null, waiters: [],
   };
 }
 
@@ -138,6 +150,9 @@ function notify(text: string, level: Level): void {
 function windowFor(consecutive: number): number {
   return backoffDelay(consecutive, backoffSettings().upstream);
 }
+
+/** The longest a runner back-off waits on a stated reset before one launch probes (`backoff.upstream.statedResetCapMs`). */
+const statedResetCap = (): number => backoffSettings().upstream.statedResetCapMs;
 
 function formatDuration(ms: number): string {
   const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
@@ -182,8 +197,11 @@ function enter(u: Upstream, reason: string, resetAtMs?: number): void {
   s.consecutive = s.lastClearedAt > 0 && now - s.lastClearedAt < s.lastWindowMs ? s.consecutive + 1 : 1;
   s.state = "blocked";
   s.probeOut = false;
+  s.blockedAt = now;
   s.resetAtMs = resetAtMs !== undefined && resetAtMs > now ? resetAtMs : undefined;
-  const windowMs = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
+  let windowMs = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
+  // A runner's stated reset is a claim: even the first wait is capped (2026-12-09).
+  if (u !== "github" && s.resetAtMs !== undefined) windowMs = Math.min(windowMs, statedResetCap());
   schedule(u, windowMs);
   notify(`Foreman backing off ${nameOf(u)} for ${formatDuration(windowMs)} — ${reason}`, "warn");
   // Not awaited: the state machine is synchronous and must not wait on an
@@ -198,10 +216,13 @@ function extend(u: Upstream, resetAtMs?: number): void {
   s.consecutive++;
   s.state = "blocked";
   s.probeOut = false;
+  s.blockedAt = now;
   const stated = resetAtMs !== undefined && resetAtMs > now ? resetAtMs : undefined;
   s.resetAtMs = u !== "github" ? stated : undefined;
   const base = searchTrip(u) ? searchWindow(s.consecutive) : windowFor(s.consecutive);
-  const windowMs = Math.max(base, stated !== undefined ? stated - now : 0);
+  let windowMs = Math.max(base, stated !== undefined ? stated - now : 0);
+  // A runner's stated reset is a claim, not a probe: the re-block waits at most the cap on it.
+  if (u !== "github" && stated !== undefined) windowMs = Math.min(windowMs, statedResetCap());
   schedule(u, windowMs);
   notify(
     `Foreman still limited by ${nameOf(u)} — backing off ${formatDuration(windowMs)} (until ${formatClock(now + windowMs)})`,
@@ -246,11 +267,14 @@ function onWindowEnd(u: Upstream): void {
   }
   const s = stateOf(u);
   const now = Date.now();
-  if (s.resetAtMs !== undefined && s.resetAtMs > now) {
-    // The runner said when it resets; probing before then only spends a launch.
-    const windowMs = s.resetAtMs - now;
-    schedule(u, windowMs);
-    notify(`Foreman still limited by ${nameOf(u)} — backing off until ${formatClock(s.resetAtMs)}`, "warn");
+  // The runner said when it resets, but only that: probe at the reset or at the cap on waiting for it, whichever
+  // is first (2026-12-09). A refused probe spends no tokens.
+  const probeAt = s.resetAtMs !== undefined && s.resetAtMs > now ? Math.min(s.resetAtMs, s.blockedAt + statedResetCap()) : 0;
+  // A timer can fire a millisecond before its time by Date.now(): a window that already ran to `probeAt` is over,
+  // and must not be rescheduled (and announced again) for the remainder.
+  if (probeAt > now && probeAt > s.until) {
+    schedule(u, probeAt - now);
+    notify(`Foreman still limited by ${nameOf(u)} — backing off until ${formatClock(probeAt)}`, "warn");
     return;
   }
   s.state = "half-open";
@@ -353,3 +377,49 @@ export function reportRunResult(u: Upstream, limited: boolean, reason?: string, 
   if (limited) extend(u, resetAtMs);
   else clear(u);
 }
+
+/** Epoch ms of each recent policy block, per runner, across cards: the burst counter. */
+const policyBlocks = new Map<Upstream, number[]>();
+
+/** Test hook: forget every counted policy block. */
+export function resetPolicyBlocks(): void { policyBlocks.clear(); }
+
+/**
+ * Report a finished launch on runner `u` with what `detectRefusal` found (or nothing). An account limit is
+ * `reportRunResult(limited)`. A policy block is NOT a runner limit: it never pauses the runner by itself (the caller
+ * holds the one card), but `backoff.policyBlock.threshold` of them within `windowMs` escalate to the shared back-off,
+ * because a burst of blocks is the pattern that got a customer's model rate-limited. Returns true when that burst tripped.
+ */
+export function reportRefusal(u: Upstream, refusal: { kind?: "policy_block"; reason: string; resetAtMs?: number } | undefined, now = Date.now()): boolean {
+  if (refusal?.kind !== "policy_block") {
+    reportRunResult(u, !!refusal, refusal?.reason, refusal?.resetAtMs);
+    return false;
+  }
+  const { windowMs, threshold } = backoffSettings().policyBlock;
+  const recent = [...(policyBlocks.get(u) ?? []).filter((t) => now - t < windowMs), now];
+  const tripped = recent.length >= threshold;
+  policyBlocks.set(u, tripped ? [] : recent);
+  if (tripped) reportRunResult(u, true, `${nameOf(u)} policy blocks: ${recent.length} within ${Math.round(windowMs / 60_000)} min`);
+  else reportRunResult(u, false);
+  return tripped;
+}
+
+/**
+ * A hard hold on `u` until `atMs` (epoch ms): no admission whatever the half-open probe says. For a limit that is
+ * keyed to an account rather than a runner window (the EM's GitHub account: its reset is known, a probe before it fails).
+ */
+const holds = new Map<Upstream, number>();
+
+/** Hold `u` until `atMs`; a later deadline replaces an earlier one, an earlier one never shortens it. */
+export function holdUpstreamUntil(u: Upstream, atMs: number): void {
+  holds.set(u, Math.max(atMs, holds.get(u) ?? 0));
+}
+
+/** The hold deadline on `u` (epoch ms) while it is in force, otherwise null. */
+export function upstreamHeldUntil(u: Upstream): number | null {
+  const at = holds.get(u) ?? 0;
+  return at > Date.now() ? at : null;
+}
+
+/** Drop the hold on `u` (tests). */
+export function clearUpstreamHold(u: Upstream): void { holds.delete(u); }

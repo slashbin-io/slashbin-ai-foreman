@@ -7,14 +7,15 @@ import type { Logger } from "../logger.js";
 import type { SessionEvent, SessionReport } from "../adapters.js";
 import { emit, advance, wantsSessionReports, workSourceFor } from "../work-source.js";
 import type { ReviewTrailer } from "../session/protocol.js";
-import { runReviewIntake } from "../review-intake.js";
 import { roleFor } from "../plugins/registry.js";
 import { REVIEW_MILESTONES, ReviewProgressRelay } from "../review-progress.js";
-import { isUpstreamBlocked } from "../upstream-backoff.js";
+import { isUpstreamBlocked, reportRefusal } from "../upstream-backoff.js";
+import { runnerName } from "../refusal.js";
 import { BackoffTracker, formatWait } from "../backoff.js";
 import { prepareReviewCheckout, releaseReviewCheckout } from "../review-checkout.js";
-import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason } from "./common.js";
+import { CycleEvent, activeRuns, isShutdownRequested, itemOf, notifyOnce, pausedByBlockedLabel, reportReviewOutcomes, reviewReport, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { reconcileReviewOutcomeLabels } from "./reconcile.js";
+import { unlinkedPrHandoff } from "./unlinked-pr.js";
 import { tryQaBeforeMerge } from "./qa-before-merge.js";
 import { qaBeforeMergeApplies } from "../qa-report.js";
 import { MAX_REVIEW_ATTEMPTS_PER_HEAD, reviewAttemptStep } from "../step-attempts.js";
@@ -31,8 +32,6 @@ export async function tryReview(
   cycleNumber: number,
   events?: CycleEvent[],
 ): Promise<boolean> {
-  // A sync-only repo is never built or merged by the Foreman; the review lane runs only the intake there.
-  if (repoConfig.syncOnly) return await runReviewIntake(rt, repoConfig, config, logger.child({ cycle: cycleNumber, repo: repoConfig.name, phase: "review-intake" }), events);
   // QA before the merge (config.qaBeforeMerge): the Tech Lead approves without merging, QA runs on the
   // approved head, and only a PASS merges. An approved PR waiting on QA is QA's, never offered to the
   // Tech Lead again; and the QA that follows an approval runs in the same pass.
@@ -98,7 +97,8 @@ async function reviewPass(
   }
 
   // Gate: is there an open feature PR awaiting EM review?
-  const candidate = await codeHost().findPRsNeedingReview(repoConfig, repoConfig.reviewerLogin, reviewLogger);
+  // A person's PR with no approved issue waits here for the EM to write one (foreman#533).
+  const candidate = await codeHost().findPRsNeedingReview(repoConfig, repoConfig.reviewerLogin, reviewLogger, unlinkedPrHandoff(rt, repoConfig, config, reviewLogger));
   if (!candidate) {
     if (failures > 0) rt.memory.reviewFailureCount.set(repoName, 0);
     return false;
@@ -303,6 +303,7 @@ async function reviewPass(
       await codeHost().findIssuesStillUnderReview(repoConfig, candidate.issueNumbers, reviewLogger),
     );
 
+    if (result.upstreamLimit?.kind === "policy_block") reportRefusal(runnerName(), result.upstreamLimit); // counts toward the burst
     ended = { status: "failed", outcome: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
     if (plan.workLanded) {
       // The merge landed but the run did not come back with a verdict: finished for the card, not a delivered review.
@@ -345,6 +346,7 @@ async function reviewPass(
     if (result.upstreamLimit || isUpstreamBlocked("github")) {
       await refund(); // a limit refused the run: nothing was reviewed
       const why = stoppedReason(`Review of PR #${candidate.prNumber}`, result, isUpstreamBlocked("github"));
+      await holdPolicyBlocked(repoConfig, candidate.issueNumbers, result.upstreamLimit, reviewLogger);
       for (const n of candidate.issueNumbers) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why, at: "inReview" }, repoConfig, reviewLogger);
       return false;
     }

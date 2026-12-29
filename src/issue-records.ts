@@ -579,11 +579,16 @@ export class IssueRecordStore {
 
   /** The repo record of `repoConfig`; null when it cannot be read (never an empty record in its place). */
   async loadRepoRecord(repoConfig: RepoConfig): Promise<RepoRecord | null> {
+    return (await this.loadRepoRecordRead(repoConfig)).record;
+  }
+
+  /** Like `loadRepoRecord`, keeping the store's reason when the read was unavailable (none when the record is withheld or no source is set). */
+  async loadRepoRecordRead(repoConfig: RepoConfig): Promise<{ record: RepoRecord | null; reason?: string }> {
     const source = activeWorkSource();
-    if (!source || this.repoRecordWithheld(repoConfig)) return null;
+    if (!source || this.repoRecordWithheld(repoConfig)) return { record: null };
     const load = await source.loadRecord(keyOf(repoConfig, REPO_RECORD_NUMBER, "repo"), repoConfig);
-    if (load.status === "unavailable") return null;
-    return load.status === "found" ? (load.record as RepoRecord) : {};
+    if (load.status === "unavailable") return { record: null, reason: load.reason };
+    return { record: load.status === "found" ? (load.record as RepoRecord) : {} };
   }
 
   /** Change the repo's record: `change` edits a copy; the result is saved when it differs. Resolves `false` when it could not be read or saved, in which case nothing changed. */

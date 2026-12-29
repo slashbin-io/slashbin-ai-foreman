@@ -77,3 +77,21 @@ test("configureGhUsage: REST calls are attributed to the code that made them", a
   assert.ok(key.startsWith("GET repos/:repo/issues/:n/comments <- ") && key.includes(":hotReader"), key);
   configureGhUsage({ intervalMs: 3_600_000, logger: { info() {} } });
 });
+
+test("configureGhUsage: an async extra (the measured GraphQL points) lands on the line, a failing one never drops it", async () => {
+  const lines = [];
+  const logger = { debug() {}, warn() {}, error() {}, info: (msg, data) => lines.push(data), child() { return this; } };
+  let fail = false;
+  configureGhUsage({ intervalMs: 100, logger, extra: async () => { if (fail) throw new Error("rate_limit down"); return { statePoints: 5, stateQueries: 1, graphqlPoints: 9 }; } });
+  recordGhCall(["api", "graphql", "-f", "query={}"]);
+  recordGhCall(["pr", "list"]);
+  recordGhCall(["pr", "view"]);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(lines[0].graphqlPoints, 9);
+  assert.equal(lines[0].graphqlPointsBeyondDaemonCalls, 9 - 5 - 2);
+  fail = true;
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(lines.at(-1).extraError, "rate_limit down");
+  assert.equal(typeof lines.at(-1).total, "number");
+  configureGhUsage({ intervalMs: 3_600_000, logger: { info() {} } });
+});

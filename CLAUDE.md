@@ -63,7 +63,7 @@ reports `blocked` or no verdict stops the later stages for that repo's pass.
    priority, while the Foreman's own per-issue bookkeeping uses a capped ascending batch
    (`discoveryBatch`); on success label the issue `pr under review`.
 8. **Branch Sync** — merge `main → develop` to clear post-promotion drift.
-9. **Dependabot** — file one issue for the open Dependabot PRs (pre-approved per repo
+9. **Dependabot** — file one issue for the open Dependabot PRs and the critical/high alerts with a published fix (pre-approved per repo
    with `dependencyPreApproved`: filed with `approved` and `deliver-to-prod`; owner authorization covers every Foreman-managed repo for
    slashbin.io, a customer and a second customer as of 2026-10-24; opt-in per repo, default off).
 10. **Unstick** (`src/phases/unstick.ts`, `src/unstick.ts`, no Claude session; runs only with
@@ -117,11 +117,11 @@ marker comment per issue and per PR, and one on a closed Foreman-owned anchor is
 never read as absent, so the caller leaves the item alone (fail closed). There is no
 `.agent-state.json`; `src/legacy-records.ts` moves a leftover one in once and deletes it.
 
-- Issue record: `failed`, `skipped` (back-off for declined issues, cleared on success or after
-  `backoff.skip`), `held`, `verifyHeld` (re-verified per `backoff.verifyRetry`), `unstick`,
-  `prodVerified`, `promotionStallNoted`, `divergenceTold`.
-- PR record: release stage, tracked, no-commit streak, rejected head.
-- Repo record: `unstick` questions naming no issue, `divergenceRuled`, `cardBlocks`, `dependencyBatches` (the outcome of each dependency batch by PRs + head SHAs).
+- Issue record: `failed`, `skipped` (cleared on success or after `backoff.skip`), `held`,
+  `verifyHeld` (re-verified per `backoff.verifyRetry`), `releaseReadHeld`, `unstick`, `stalls`,
+  `prodVerified`, `noopClosed`, `promotionStallNoted`, `divergenceTold`.
+- PR record: release, tracked, `predeployStop`, no-commit streak, rejected head, `attempts`.
+- Repo record: `unstick` (no issue), `divergenceRuled`, `cardBlocks`, `dependencyBatches`, `checkDefects`, `epicStalls`, `handoffStalls`, `stageStalls`, `receipts`, `landedHead`.
 - Derived, never stored: `implemented` (labels and `selectWork`).
 
 Local files are caches or logs only: `.github-state.json` (rebuildable snapshot), the metrics

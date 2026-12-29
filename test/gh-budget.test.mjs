@@ -2,7 +2,8 @@
 // the memo makes callers in one pass share one read.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pollSlowdown, BudgetGuard, setBudgetReader, DEFAULT_BUDGET } from "../dist/gh-budget.js";
+import { pollSlowdown, BudgetGuard, setBudgetReader, DEFAULT_BUDGET, GraphqlPointMeter } from "../dist/gh-budget.js";
+import { pointsBeyondDaemonCalls } from "../dist/gh-usage.js";
 import { configureReadMemo, clearReadMemo, memoRead } from "../dist/read-memo.js";
 
 const b = (remaining, limit = 5000) => ({ remaining, limit });
@@ -98,4 +99,47 @@ test("a gh write clears the memo, a gh read does not", async () => {
   await memoRead("k", read);
   assert.equal(n, 2, "a write clears it");
   configureReadMemo(0);
+});
+
+// 2026-11-29: the hourly line counted gh commands, not GraphQL points, so a lockout could not be attributed.
+test("the point meter sums drops within a window and the new window's used across a roll", () => {
+  const m = new GraphqlPointMeter();
+  assert.equal(m.take().graphqlPoints, null, "no reading: unmeasured, not zero");
+  m.observe({ remaining: 4000, limit: 5000, reset: 1000 });
+  m.observe({ remaining: 3700, limit: 5000, reset: 1000 });
+  m.observe({ remaining: 3500, limit: 5000, reset: 1001 }); // jitter is not a roll
+  let u = m.take();
+  assert.equal(u.graphqlPoints, 500);
+  assert.equal(u.graphqlWindowRolls, 0);
+  assert.equal(u.graphqlSamples, 3);
+  assert.equal(u.graphqlRemaining, 3500);
+  assert.equal(u.graphqlResetAt, new Date(1001 * 1000).toISOString());
+  m.observe({ remaining: 3000, limit: 5000, reset: 1001 }); // 500 more in the old window
+  m.observe({ remaining: 4800, limit: 5000, reset: 4600 }); // new window, 200 used in it
+  u = m.take();
+  assert.equal(u.graphqlPoints, 700);
+  assert.equal(u.graphqlWindowRolls, 1);
+  assert.equal(m.take().graphqlPoints, null, "an interval with no reading is unmeasured");
+});
+
+test("the guard meters every reading and takes a fresh one at the interval's end", async () => {
+  let remaining = 5000;
+  setBudgetReader(async () => ({ graphql: { remaining, limit: 5000, reset: 99 }, core: b(5000) }));
+  let t = 0;
+  const g = new BudgetGuard(logger(), DEFAULT_BUDGET, () => t);
+  await g.factor();
+  remaining = 4900; t += DEFAULT_BUDGET.refreshMs;
+  await g.factor();
+  remaining = 4750;
+  const u = await g.takeGraphqlUsage();
+  assert.equal(u.graphqlPoints, 250, "the closing reading counts, inside the refresh window too");
+  assert.equal(u.graphqlRemaining, 4750);
+  setBudgetReader(async () => { throw new Error("down"); });
+  assert.equal((await g.takeGraphqlUsage()).graphqlPoints, null, "an unreadable quota is unmeasured, never throws");
+  setBudgetReader(undefined);
+});
+
+test("points beyond the daemon's calls: measured points less state cost and one per other GraphQL spawn", () => {
+  assert.deepEqual(pointsBeyondDaemonCalls(1870, { graphqlPoints: 4000, statePoints: 365, stateQueries: 60 }), { graphqlPointsBeyondDaemonCalls: 4000 - 365 - 1810 });
+  assert.deepEqual(pointsBeyondDaemonCalls(10, { graphqlPoints: null }), {}, "unmeasured: absent");
 });

@@ -70,7 +70,7 @@ const agent = (techLeadPath) => ({ ...loadConfig(), techLeadPath });
 
 async function flag(on, fn) {
   const was = { F: process.env.FOREMAN_LANDED_REVIEW, K: process.env.TECHLEAD_GITHUB_KEY };
-  if (on) process.env.FOREMAN_LANDED_REVIEW = "1"; else delete process.env.FOREMAN_LANDED_REVIEW;
+  if (on) delete process.env.FOREMAN_LANDED_REVIEW; else process.env.FOREMAN_LANDED_REVIEW = "0";
   process.env.TECHLEAD_GITHUB_KEY = "test-key";
   try { return await fn(); } finally {
     if (was.F === undefined) delete process.env.FOREMAN_LANDED_REVIEW; else process.env.FOREMAN_LANDED_REVIEW = was.F;
@@ -86,12 +86,12 @@ test("the kind is the EM's, a notice, and an event kind", () => {
   assert.ok(EVENT_KINDS.has("landed-changes-requested"));
 });
 
-test("the dark flag: unset, empty and the off words are off", () => {
-  for (const v of [undefined, "", "0", "false", "off", "no", " OFF "]) assert.equal(landedReviewEnabled(v === undefined ? {} : { FOREMAN_LANDED_REVIEW: v }), false, String(v));
-  for (const v of ["1", "true", "on", "yes"]) assert.equal(landedReviewEnabled({ FOREMAN_LANDED_REVIEW: v }), true, v);
+test("the flag: on by default (EM#4646); only the off words turn it off", () => {
+  for (const v of ["0", "false", "off", "no", " OFF "]) assert.equal(landedReviewEnabled({ FOREMAN_LANDED_REVIEW: v }), false, v);
+  for (const v of [undefined, "", "1", "true", "on", "yes"]) assert.equal(landedReviewEnabled(v === undefined ? {} : { FOREMAN_LANDED_REVIEW: v }), true, String(v));
 });
 
-test("flag unset: no read, no call, no write", () => flag(false, async () => {
+test("flag off: no read, no call, no write", () => flag(false, async () => {
   const h = harness({ record: { landedHead: A } });
   const tl = fakeTechLead();
   assert.equal(await pass(h, tl, B), "skipped");

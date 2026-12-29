@@ -1,6 +1,7 @@
 import type { CodeHost } from "../code-host.js";
 import type { AgentConfig } from "../config.js";
 import * as branch from "../github/branch.js";
+import * as reviewBar from "../github/review-bar.js";
 import { dirname, join } from "node:path";
 import { setRecordCachePath } from "../github/record-store.js";
 import * as cache from "../github/cache.js";
@@ -9,8 +10,10 @@ import * as deadBlocker from "../github/dead-blocker.js";
 import * as dependencies from "../github/dependencies.js";
 import * as discovery from "../github/discovery.js";
 import * as evidence from "../github/evidence.js";
+import * as fixForward from "../github/fix-forward.js";
 import * as lifecycleScan from "../github/lifecycle-scan.js";
 import * as prComments from "../github/pr-comments.js";
+import * as qaPictures from "../github/qa-pictures.js";
 import * as prBody from "../github/pr-body.js";
 import * as prs from "../github/pr.js";
 import * as promotion from "../github/promotion.js";
@@ -22,7 +25,6 @@ import * as reports from "../github/reports.js";
 import * as reviewQueue from "../github/review-queue.js";
 import { BackoffTracker } from "../backoff.js";
 import * as reviewFreshness from "../github/review-freshness.js";
-import * as reviewIntakeReads from "../github/review-intake-reads.js";
 import * as skipHold from "../github/skip-hold.js";
 import * as coreReads from "../github/core-reads.js";
 import * as corrections from "../github/corrections.js";
@@ -54,8 +56,8 @@ export function githubCodeHost(
   return {
     configureIssueCache: cache.configureIssueCache,
     // The fleet state reads with the Foreman token from the daemon's cwd, as before.
-    configureState: ({ carryGate, driftGate, sweepGate, ...opts }) => {
-      releaseCarry.configureCarryGate(carryGate ?? null);
+    configureState: ({ carryGate, carryViewsGate, driftGate, sweepGate, ...opts }) => {
+      releaseCarry.configureCarryGate(carryGate ?? null, carryViewsGate ?? null);
       branch.configureDriftGate(driftGate ?? null);
       branch.configureSweepGate(sweepGate ?? null);
       if (opts.persistPath) setRecordCachePath(join(dirname(opts.persistPath), ".github-records.json"));
@@ -86,10 +88,12 @@ export function githubCodeHost(
     createSyncPR: branch.createSyncPR,
     findOpenSyncPR: branch.findOpenSyncPR,
     getRemoteBranchSha: branch.getRemoteBranchSha,
+    readReviewBar: (repo) => reviewBar.fetchReviewBar(repo),
     productionDriftFiles: branch.productionDriftFiles,
     tryMergeSyncPR: branch.tryMergeSyncPR,
     sweepOpenPrStates: branch.sweepOpenPrStates,
     forgetOpenPrs: cache.forgetOpenPrs,
+    dropIssueSnapshot: cache.dropIssueSnapshot,
     formatGhError: cache.formatGhError,
     getOpenIssues: cache.getOpenIssues,
     hasLabel: cache.hasLabel,
@@ -113,6 +117,7 @@ export function githubCodeHost(
     dependencyBatchBases: dependencies.dependencyBatchBases,
     describeDependencyPR: dependencies.describeDependencyPR,
     fetchOpenAlertPackages: dependencies.fetchOpenAlertPackages,
+    fetchOpenSecurityAlerts: dependencies.fetchOpenSecurityAlerts,
     findDependencyPRs: dependencies.findDependencyPRs,
     retireDependencyPR: dependencies.retireDependencyPR,
     findOpenDependencyBatchIssue: dependencies.findOpenDependencyBatchIssue,
@@ -128,6 +133,7 @@ export function githubCodeHost(
     restoreEmGate: lifecycleScan.restoreEmGate,
     commentBodies: prComments.commentBodies,
     commentOnPr: prComments.commentOnPr,
+    publishQaPictures: qaPictures.publishQaPictures,
     editPrBody: prBody.editPrBody,
     commitSubjects: prBody.commitSubjects,
     commentsWithTimes: prComments.commentsWithTimes,
@@ -164,6 +170,7 @@ export function githubCodeHost(
     RELEASE_STOP_MARK: release.RELEASE_STOP_MARK,
     addBlockedLabel: release.addBlockedLabel,
     blockedByPerson: release.blockedByPerson,
+    fixForwardOf: fixForward.readFixForward,
     readPredeployDiagnosis: release.readPredeployDiagnosis,
     addReleasePrIssues: release.addReleasePrIssues,
     ensureReleaseTag: release.ensureReleaseTag,
@@ -175,6 +182,7 @@ export function githubCodeHost(
     readPvResult: release.readPvResult,
     recentMergedReleasePrs: release.recentMergedReleasePrs,
     removeBlockedLabel: release.removeBlockedLabel,
+    closedNotPlannedBefore: release.closedNotPlannedBefore,
     viewIssue: release.viewIssue,
     viewReleasePr: release.viewReleasePr,
     issueTitles: reports.issueTitles,
@@ -182,17 +190,17 @@ export function githubCodeHost(
     readLatestReviewBody: reports.readLatestReviewBody,
     readPrDigest: reports.readPrDigest,
     readRulingState: reports.readRulingState,
-    findPRsNeedingReview: async (config, reviewerLogin, logger) => await reviewQueue.findPRsNeedingReview(config, reviewerLogin, logger, approvedUnmerged, isBuildInFlight),
+    findPRsNeedingReview: async (config, reviewerLogin, logger, onUnlinked) => await reviewQueue.findPRsNeedingReview(config, reviewerLogin, logger, approvedUnmerged, isBuildInFlight, onUnlinked),
     findPendingRevisions: reviewQueue.findPendingRevisions,
     findQaPendingPr: async (config, reviewerLogin, logger) => await reviewQueue.findQaPendingPr(config, reviewerLogin, logger, isBuildInFlight),
     blockedAmong: reviewQueue.blockedAmong,
+    issuesAmong: async (config, nums) => await readiness.issuesAmong(config, nums),
+    untrustedAmong: async (config, nums) => config.trustedActors?.length ? await readiness.untrustedAmong(config, nums, await identity.login(config.repoPath)) : [],
     readPrHeadSha: reviewFreshness.readPrHeadSha,
     readPrState: reviewFreshness.readPrState,
     readPrStanding: reviewFreshness.readPrStanding,
+    prCommitAuthors: reviewFreshness.prCommitAuthors,
     hasPendingRevisions: reviewQueue.hasPendingRevisions,
-    listOpenPrHeads: reviewIntakeReads.listOpenPrHeads,
-    readHeadStatus: reviewIntakeReads.readHeadStatus,
-    requiresStatusCheck: reviewIntakeReads.requiresStatusCheck,
     escalatedReason: skipHold.escalatedReason,
     foremanLogin: async (cwd) => await identity.login(cwd),
     heldReason: skipHold.heldReason,

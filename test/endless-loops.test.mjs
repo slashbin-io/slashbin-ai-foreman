@@ -209,6 +209,7 @@ test("#45: a side-branch PR into the base branch keeps its issue covered but hol
   assert.equal(held[0].skipped, true, "held for a person");
   assert.match(held[0].reason, /PR #50/);
   assert.match(held[0].reason, /Owner: the EM/);
+  assert.equal(held[0].sideBranchPr, 50, "named, so the implement phase can hand it to the EM");
 });
 
 test("#45: a Foreman-owned PR covers its issue with no hold", async () => {
@@ -224,6 +225,12 @@ test("#78: the shipped revise skill says to prefer a revert and fix only what th
   const skill = readFileSync(join(root, "skills/revise/SKILL.md"), "utf8");
   assert.match(skill, /Prefer a revert; fix only what this PR introduced/);
   assert.match(skill, /already in the base branch is not this PR's to fix/);
+});
+
+test("an EM scope ruling that assigns a base-branch defect overrides fix-only-what-this-PR-introduced", () => {
+  const skill = readFileSync(join(root, "skills/revise/SKILL.md"), "utf8");
+  assert.match(skill, /One exception: an EM scope ruling/);
+  assert.match(skill, /assigns a\s+base-branch defect to this PR, it is this PR's to fix/);
 });
 
 test("#110: the shipped revise skill reads the EM scope ruling on an empty-diff PR", () => {
