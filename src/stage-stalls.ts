@@ -24,7 +24,8 @@
 // its PR is open under review, or it waits on its revision (`BUILD_STAGES`). The Foreman builds a repo one feature
 // PR at a time, so the queue behind it is the stage's meaning ("queued behind an open feature PR"), not a fault.
 // The board alone cannot say so (a card being built keeps `approved` until its PR is labelled), so the unstick pass
-// also passes the picker's own read: a build session in flight for the repo, or its open feature PR.
+// also passes the picker's own read: a build session in flight for the repo, its open feature PR, or a merge awaiting
+// dev verification.
 // The stall opens on the first pass that sees the build free and the card still approved, and a stall already open
 // on a card that is now queued resolves (2026-11-28: an S2 card behind ten approved S0 cards while
 // a PR was in review, was raised as a Foreman fault).
@@ -157,7 +158,7 @@ export function gateAnswered(issue: number, unstick: Readonly<Record<string, Uns
  * What one pass does. `stages`: the open lifecycle cards' stages. `open`: the readable open cards' stalls. `closed`:
  * the readable stalls of indexed cards no longer open. `unreadable`: indexed cards whose record could not be read,
  * left alone and kept in the index for the next pass. `buildOccupied`: the picker's own read that the repo's build is
- * taken (a build session running, or an open feature PR), which the board cannot show: a building card keeps its
+ * taken (a build session running, an open feature PR, or a merge awaiting dev verification), which the board cannot show: a building card keeps its
  * `approved` label until its PR is labelled.
  * `held`: approved cards the picker holds on a precondition. `waiting`: cards whose merged release waits on a time still
  * ahead (`releaseWaits`). `answered`: cards whose outcome gate the EM answered (`gateAnswered`). Pure.

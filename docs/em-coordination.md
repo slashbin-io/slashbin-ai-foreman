@@ -359,7 +359,8 @@ builds and re-verifies those itself, so a stall there is a Foreman fault and the
 seat), and `stage-pending-verification`, `stage-awaiting-release`, `stage-releasing` and `stage-awaiting-signoff`
 (resolver `unstickEscalationOwner`: the outcome gate and the release are the EM's). Each starts on the first pass that
 sees the card at the stage and resolves on the first that sees it elsewhere or closed; the repo record's `stageStalls`
-index finds a closed card's stall. None opens on a card another unresolved stall already covers (its own record, or
+index finds a closed card's stall. An `approved` card queued behind the repo's one build opens none: a card being built
+or reviewed, a build session in flight, an open feature PR, or a merge awaiting dev verification. None opens on a card another unresolved stall already covers (its own record, or
 named in a release stall's `affected`), nor on a `releasing` card whose merged release waits on a time the SRE named that
 is still ahead (`wait-until-…`: it is live and re-verified then; past that time it stalls as before), nor on a card at
 the outcome gate whose `release-gate` question the EM answered `escalated` or `declined`, or took while `grant-state`
