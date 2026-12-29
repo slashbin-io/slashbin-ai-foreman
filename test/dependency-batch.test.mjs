@@ -216,8 +216,23 @@ test("a repo with no health route or no test script still has checks it can pass
   assert.match(lines[2], /Publish nothing/);
   for (const line of lines.slice(1)) assert.doesNotMatch(line, /health route/);
   assert.equal(body.split("health route").length - 1, 1, "the health route is asked for only where one exists");
-  assert.match(body, /declares no test script/);
-  assert.match(body, /A missing script is never a failure/);
+});
+
+test("instructions, Acceptance and library verification agree on every script-availability class (foreman#295)", () => {
+  const { body } = buildDependencyBatchIssue("develop", changes);
+  const step = body.split("\n").find((l) => /^\d+\. Run the repo's test suite/.test(l)) ?? "";
+  const check = body.split("\n").find((l) => l.startsWith("- The repo's test suite passes")) ?? "";
+  const classes = [
+    ["declares a test script", /test suite when .*declares a `test` script/, /test suite passes when it declares a test script/],
+    ["type check only", /otherwise run its type check when it has one/, /otherwise its type check passes when it has one/],
+    ["neither", /when it has neither, skip this step/, /with neither, this check is not applicable and is not a failure/],
+  ];
+  for (const [name, inStep, inCheck] of classes) {
+    assert.match(step, inStep, `Required Changes: ${name}`);
+    assert.match(check, inCheck, `Acceptance: ${name}`);
+  }
+  assert.match(step, /A missing script is never a failure/);
+  assert.match(body, /automated checks above that apply to this repo pass/);
 });
 
 test("an environment gap is not an update failure: a PR is dropped only when a step that can run here fails", () => {
