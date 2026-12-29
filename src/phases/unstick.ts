@@ -31,7 +31,7 @@ import type { UnstickOutcome, Unsticker } from "../plugins/contract.js";
 import { fieldTable, type IssueRecord, type IssueRecords, type RepoRecord } from "../issue-records.js";
 import { EM_UPSTREAM, isUpstreamBlocked, reportRunResult, tryAcquire } from "../upstream-backoff.js";
 import { backoffDelay } from "../backoff.js";
-import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
+import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, decomposeTag, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
 import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
 import { report as reportStall, resolve as resolveStall, sweep as sweepStalls, unresolvedStalls, stallClockEnabled } from "../stall-clock.js";
 import { isDeployFailureHold, devVerifyHolding } from "./verify.js";
@@ -191,8 +191,8 @@ async function raiseDecompose(rt: ForemanRuntime, repoConfig: RepoConfig, config
     if (!due) return;
     await trackDueEpics(rt, repoConfig, config, due, record, log);
     if (inFlight) return;
-    const alert = nextDecompose([...due].sort((x, y) => x.approvedAt.localeCompare(y.approvedAt)), table, label);
-    if (alert && await rt.handoffs.raise(repoConfig, alert)) log.info(`Asking the EM to break down ${label} #${alert.dedupeKey.split("-")[0]} (approved, no child)`);
+    const alert = nextDecompose(due, table, label);
+    if (alert && await rt.handoffs.raise(repoConfig, alert)) log.info(`Asking the EM about approved ${label} #${alert.dedupeKey.split("-")[0]} (epic-decompose)`);
   } catch (err) {
     log.warn(`Could not check for approved epics with no child: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -227,6 +227,11 @@ export function heldEpics(record: RepoRecord | null): number[] {
 async function trackDueEpics(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, due: readonly DecomposeCandidate[], record: RepoRecord, log: Logger): Promise<void> {
   if (!stallClockEnabled() || !config.epicRepo) return;
   const home = epicHome(repoConfig, config)!;
+  // A stalled card waits its turn behind the breakdowns by design, so it is a stall only once the EM's call for it is
+  // spent with the card still listed. Otherwise every queued card raises its own `stalled` call at once.
+  const spent = new Set(Object.values(record.unstick ?? {})
+    .filter((e) => e.kind === "epic-decompose" && e.status === "failed" && e.attempts >= UNSTICK_MAX_ATTEMPTS).map((e) => e.tag));
+  due = due.filter((d) => !d.stalled || spent.has(decomposeTag(d)));
   const dueNow = new Set(due.map((d) => d.epic));
   const setIndex = (epics: Iterable<number>) => rt.records.updateRepoRecord(repoConfig, (d) => { d.epicStalls = [...new Set(epics)].sort((a, b) => a - b); });
   if (!(await setIndex([...(record.epicStalls ?? []), ...dueNow]))) { log.warn("Could not record the due epics' stall index; their stalls are not tracked this scan"); return; }
@@ -236,8 +241,8 @@ async function trackDueEpics(rt: ForemanRuntime, repoConfig: RepoConfig, config:
       await reportStall(rt, home, {
         issue: d.epic, cause: "epic-unanswered", eventAt: d.after && parses(d.afterClosedAt) ? d.afterClosedAt : d.approvedAt,
         affected: [`${config.epicRepo}#${d.epic}`], resolver: config.unstickEscalationOwner ?? "EM",
-        nextAction: "break the epic down: file its next wave of child issues",
-        resumptionCondition: "a child of the epic is filed, or the epic leaves the due list",
+        nextAction: d.stalled ? `build or finish the untouched card: ${d.after}` : "break the epic down: file its next wave of child issues",
+        resumptionCondition: d.stalled ? "the card is touched or closed" : "a child of the epic is filed, or the epic leaves the due list",
       });
     } catch (err) {
       log.warn(`Could not report the stall of due epic #${d.epic}: ${err instanceof Error ? err.message : String(err)}`);

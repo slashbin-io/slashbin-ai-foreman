@@ -564,8 +564,11 @@ export function epicChildClosedAlert(githubRepo: string, issue: number, epic: nu
  * child closed, the plan still listing unfiled features). `approvedAt` is its last `labeled approved` event; `after` is
  * the last-filed child (`owner/repo#N`) at a boundary, absent when the epic has no child; `afterClosedAt` is when that
  * child closed (the moment the epic became due, the start of its stall clock).
+ *
+ * `stalled`: not a breakdown but an open card the EM builds that nobody has touched. `after` is then that card and when
+ * it was last touched (`owner/repo#N, untouched since <time>: ...`), `afterClosedAt` is when it became stale.
  */
-export interface DecomposeCandidate { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number }
+export interface DecomposeCandidate { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number; stalled?: boolean }
 
 /**
  * The question's identity: one per approval, at a boundary one per last-filed child, and one per time the EM
@@ -584,7 +587,9 @@ export function epicDecomposeAlert(label: string, c: DecomposeCandidate): Alert 
   const again = c.requeue ? ` The EM escalated this ${c.requeue === 1 ? "once" : `${c.requeue} times`} before and its card was cleared (requeue ${c.requeue}): read that escalation first.` : "";
   return {
     kind: "epic-decompose", subject: 0, dedupeKey: decomposeTag(c),
-    reason: (c.after
+    reason: (c.stalled
+      ? `${label} #${c.epic} was approved at ${c.approvedAt} and has an open card the EM builds that nobody has touched (last filed child: ${c.after}). Move that card; do not break the epic down.`
+      : c.after
       ? `${label} #${c.epic} was approved at ${c.approvedAt}; every child it has is closed (last filed child: ${c.after}) and its plan lists features not filed yet. Break down the next one with /decompose-epic, one feature at a time.`
       : `${label} #${c.epic} was approved at ${c.approvedAt} and has no child issue. Break it down with /decompose-epic, one feature at a time.`) + again,
   };
@@ -597,13 +602,16 @@ export function decomposeInFlight(table: Readonly<Record<string, UnstickEntry>>,
 
 /**
  * Which epic to hand the EM next: at most one at a time. Nothing while one is in flight; else the oldest approval that has no entry yet, whatever its status (an answered or
- * escalated epic is never asked again for the same approval). `table` is the repo record's questions; `due` is oldest first.
+ * escalated epic is never asked again for the same approval). Stalled cards come after every breakdown (a long build
+ * must not delay a newly approved epic), each group oldest approval first. `table` is the repo record's questions.
  */
 export function nextDecompose(due: readonly DecomposeCandidate[], table: Readonly<Record<string, UnstickEntry>>, label: string, maxAttempts: number = UNSTICK_MAX_ATTEMPTS): Alert | null {
   if (decomposeInFlight(table, maxAttempts)) return null;
   const mine = Object.values(table).filter((e) => e.kind === "epic-decompose");
   const seen = new Set(mine.map((e) => e.tag));
-  const next = due.find((c) => !seen.has(decomposeTag(c)));
+  const next = [...due]
+    .sort((x, y) => Number(x.stalled ?? false) - Number(y.stalled ?? false) || x.approvedAt.localeCompare(y.approvedAt))
+    .find((c) => !seen.has(decomposeTag(c)));
   return next ? epicDecomposeAlert(label, next) : null;
 }
 

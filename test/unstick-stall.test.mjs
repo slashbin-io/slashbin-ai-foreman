@@ -68,6 +68,21 @@ test("a due epic's stall starts at afterClosedAt, else approvedAt, and a repeat 
   assert.equal((await w.epicStall(11)).startedAt, CLOSED);
 });
 
+test("a stalled card's stall opens only when the EM's call is spent, and clears when the card moves", async () => {
+  const card = { epic: 14, approvedAt: APPROVED, after: "o/svc#40, untouched since x: build or finish it", afterClosedAt: CLOSED, stalled: true };
+  const w = world({ due: [card] });
+  await w.pass(1); // asked; the call fails with attempts left
+  await w.pass(2);
+  assert.equal(await w.epicStall(14), undefined, "queued or in flight is not stalled");
+  for (let i = 3; i <= 6; i++) await w.pass(i);
+  const s = await w.epicStall(14);
+  assert.equal(s.startedAt, CLOSED);
+  assert.equal(s.nextAction, `build or finish the untouched card: ${card.after}`);
+  w.setDue([]); // the card moved
+  await w.pass(7);
+  assert.equal((await w.epicStall(14)).state, "resolved");
+});
+
 test("a restart between scans never leaves a stale epic stall open", async () => {
   const w = world({ due: [{ epic: 12, approvedAt: APPROVED }] });
   await w.pass(1);
