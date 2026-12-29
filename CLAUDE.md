@@ -63,7 +63,7 @@ reports `blocked` or no verdict stops the later stages for that repo's pass.
    priority, while the Foreman's own per-issue bookkeeping uses a capped ascending batch
    (`discoveryBatch`); on success label the issue `pr under review`.
 8. **Branch Sync** — merge `main → develop` to clear post-promotion drift.
-9. **Dependabot** — file one issue for the open Dependabot PRs (pre-approved per repo
+9. **Dependabot** — file one issue for the open Dependabot PRs and the critical/high alerts with a published fix (pre-approved per repo
    with `dependencyPreApproved`: filed with `approved` and `deliver-to-prod`; owner authorization covers every Foreman-managed repo for
    slashbin.io, a customer and a second customer as of 2026-10-24; opt-in per repo, default off).
 10. **Unstick** (`src/phases/unstick.ts`, `src/unstick.ts`, no Claude session; runs only with

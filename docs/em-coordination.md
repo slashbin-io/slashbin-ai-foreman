@@ -118,17 +118,16 @@ link and the next pass builds the fix first.
 **A person's PR with no approved issue** (foreman#533). When an open feature PR names no open `approved` issue and at least one
 of its commits is a person's (not the Foreman's login, `trustedActors` or `backoff.skip.agentLogins`; a merge commit or a GitHub App counts like any other; a commit tied to
 no account is a person's), the Foreman raises the unstick kind `unlinked-pr` once for that PR, before any review, and holds the
-review until you answer. Write the issue from the PR and link it in the PR body with a closing keyword; the next pass adopts it when the PR's branch starts
-`foreman/`. On any other branch, see the next paragraph.
+review until you answer. Write the issue from the PR, link it in the PR body with `Related to #N` and end the PR title with `(#N)`; the next pass adopts it when the PR's branch starts `foreman/` (any other branch: next paragraph). Never a closing keyword: where the base is the default branch it closes the card at merge, and the release then reads as work with no issue.
 Escalated or declined, the PR is reviewed with no issue, as an agent's is. One that names an open issue without `approved` is raised
 too, and stays held until the issue is approved or the PR is closed. With no EM configured, or commit authors that cannot be read,
 nothing is raised. An EM that cannot be reached after 3 calls does not hold the PR.
 
 **A person's PR on a branch the Foreman does not own** (foreman#45). A PR that names an approved issue from a branch that does not
 start `foreman/` covers the issue, so nothing is built twice, but no stage reviews or merges it. When a person wrote any of its
-commits, the build pass raises `unlinked-pr` once for it with a reason that says `SIDE BRANCH`. Re-home it: push the same head commit
-to `foreman/<issue>-<slug>`, open a PR from there with the closing keyword, and replace the closing keyword on the person's PR with a
-line that names the new PR. Never rewrite or push to their branch: with their commits unchanged, their PR shows merged when yours
+commits, the build pass raises `unlinked-pr` once for it with a reason that says `SIDE BRANCH`. The EM re-homes it with
+`scripts/foreman/rehome-side-branch.mjs` (EM repo): the same head commit on `foreman/<issue>-<slug>`, a PR from there that names the issue
+with `Related to #N` and `(#N)` in the title, and the person's PR pointing at it instead of the issue. Never rewrite or push to their branch: with their commits unchanged, their PR shows merged when yours
 merges with a merge commit. An agent's own side branch is not raised.
 
 **An orphan feature PR the Tech Lead asked changes of** (foreman#135). A feature PR that names no issue (a commit a person
