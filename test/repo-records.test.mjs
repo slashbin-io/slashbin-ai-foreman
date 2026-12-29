@@ -66,7 +66,8 @@ function fakeIo({ failSearch = false, movedTo = null } = {}) {
     run(args) {
       calls.push(args);
       const url = args.find((a) => a.startsWith("repos/") || a.startsWith("search/")) ?? "";
-      const arg = (k) => args.find((a) => a.startsWith(`${k}=`))?.slice(k.length + 1);
+      const field = (k) => args.find((a) => a.startsWith(`${k}=`))?.slice(k.length + 1);
+      const arg = (k) => (field(k)?.startsWith("@") ? readFileSync(field(k).slice(1), "utf8") : field(k));
       if (url.startsWith("search/")) {
         if (failSearch) throw new Error("search is down");
         // Like GitHub: search refuses a transferred repo's old name with a 422.
