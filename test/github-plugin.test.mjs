@@ -83,7 +83,7 @@ else process.stdout.write("[]");
 `);
   writeFileSync(join(bin, "claude"), `#!/usr/bin/env node
 const fs = require("node:fs");
-fs.appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: process.argv[3] }) + "\\n");
+fs.appendFileSync(${JSON.stringify(F.claudeLog)}, JSON.stringify({ prompt: fs.readFileSync(0, "utf8") }) + "\\n");
 fs.writeFileSync(${JSON.stringify(F.prOpen)}, "");
 process.stdout.write("opened https://github.com/example/fake/pull/50\\n");
 `);

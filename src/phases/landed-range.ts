@@ -12,10 +12,13 @@ import { roleFor } from "../plugins/registry.js";
 import { HandoffNotSaved } from "../unstick.js";
 import { asActiveRun, type CycleEvent } from "./common.js";
 
-/** Whether the dark flag is on. Process-wide: read from the environment at each call, so a restart is the switch. */
+/**
+ * Whether landed review is on: by default (EM#4646; the EM accepts its notice, and a covered range costs no model
+ * session), off only when FOREMAN_LANDED_REVIEW is 0, false, off or no. Read at each call, so a restart is the switch.
+ */
 export function landedReviewEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const v = (env.FOREMAN_LANDED_REVIEW ?? "").trim().toLowerCase();
-  return v !== "" && v !== "0" && v !== "false" && v !== "off" && v !== "no";
+  return v !== "0" && v !== "false" && v !== "off" && v !== "no";
 }
 
 /** What one pass did, for the log and the tests. */

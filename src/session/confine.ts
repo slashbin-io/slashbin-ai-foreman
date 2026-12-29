@@ -30,7 +30,7 @@
 // HTTPS credential prompt with the session's own GH_TOKEN, so a push needs nothing from the host.
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -330,7 +330,8 @@ function sessionHomesDir(): string {
 export async function createSessionHome(): Promise<string> {
   const dir = sessionHomesDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return mkdtempSync(join(dir, "s-"));
+  // The owner's pid is in the name: the sweep removes only homes whose daemon is gone.
+  return mkdtempSync(join(dir, `s-${process.pid}-`));
 }
 
 /**
@@ -372,21 +373,47 @@ export async function removeSessionHome(path: string): Promise<void> {
   rmSync(path, { recursive: true, force: true });
 }
 
-/** Remove every scratch home. Run once at daemon start: only a crash strands one, and none is in use yet. */
-export async function sweepSessionHomes(): Promise<void> {
-  rmSync(sessionHomesDir(), { recursive: true, force: true });
+/** True when `pid` is a live process (signal 0 only probes; EPERM means it exists). */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 /**
- * The daemon-start gate. With `confineSessions` off it does nothing (no probe, no sweep). On, it sweeps the
- * scratch homes a crash left, then probes bubblewrap; a problem is the refusal to print, else null.
+ * Remove the scratch homes a crash stranded: those whose owning daemon (the pid in `s-<pid>-<rand>`) is no longer
+ * running. A live daemon's homes, this one's included, are never touched, so a second daemon on another `--repo`
+ * scope (they share the state directory) cannot wipe them. A home with no pid in its name predates this naming and
+ * has no live owner to ask: it is removed. Run by the daemon only after its PID claim has passed.
+ */
+export async function sweepSessionHomes(): Promise<void> {
+  const dir = sessionHomesDir();
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const pid = Number(/^s-(\d+)-/.exec(name)?.[1]);
+    if (pid > 0 && (pid === process.pid || pidAlive(pid))) continue;
+    rmSync(join(dir, name), { recursive: true, force: true });
+  }
+}
+
+/**
+ * The daemon-start gate. With `confineSessions` off it does nothing (no probe). On, it probes bubblewrap; a problem
+ * is the refusal to print, else null. It deletes nothing: a start that is refused later (a live daemon already
+ * holds the PID file) must leave that daemon's homes alone, so the sweep is `sweepSessionHomes`, run after the claim.
  */
 export async function confineStartRefusal(
   config: { confineSessions: boolean },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
   if (!config.confineSessions) return null;
-  await sweepSessionHomes();
   const problems = await confineProblems({ bwrap: confineBwrap(env) });
   return problems.length ? problems.join("; ") : null;
 }

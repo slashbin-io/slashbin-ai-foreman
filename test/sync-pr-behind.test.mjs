@@ -36,7 +36,7 @@ const list = (...prs) => writeFileSync(join(dir, "list"), JSON.stringify(prs.map
 test("the sweep updates a BEHIND feature PR and no other state", async () => {
   reset("");
   list([7, "BEHIND"], [8, "DIRTY"], [9, "UNSTABLE"], [10, "BLOCKED"], [11, "CLEAN"], [12, "BEHIND", "em/d", true]);
-  assert.deepEqual(await sweepOpenPrStates("o/r", "develop", "main", tmpdir(), logger), [7]);
+  assert.deepEqual(await sweepOpenPrStates("o/r", "develop", "main", tmpdir(), logger, { featureBranch: "features", branchPrefix: "em/" }), [7]);
   const c = calls();
   assert.match(c, /api -X PUT repos\/o\/r\/pulls\/7\/update-branch/);
   assert.equal((c.match(/update-branch/g) || []).length, 1);
@@ -45,7 +45,7 @@ test("the sweep updates a BEHIND feature PR and no other state", async () => {
 test("the sweep never updates a sync PR, production-headed or on a sync branch", async () => {
   reset("");
   list([5, "BEHIND", "main"], [6, "BEHIND", "foreman/sync-main-into-develop"]);
-  assert.deepEqual(await sweepOpenPrStates("o/r", "develop", "main", tmpdir(), logger), []);
+  assert.deepEqual(await sweepOpenPrStates("o/r", "develop", "main", tmpdir(), logger, { featureBranch: "features", branchPrefix: "em/" }), []);
   assert.doesNotMatch(calls(), /update-branch/);
 });
 
@@ -55,7 +55,7 @@ for (const [state, pr] of [["DIRTY", 21], ["BLOCKED", 22]]) {
   test(`an approved feature PR that stays ${state} warns once on its fifth consecutive sweep, naming state and count`, async () => {
     reset("");
     list([pr, state]);
-    for (let i = 0; i < MERGE_STALL_WARN_CYCLES; i++) await sweepOpenPrStates("o/r", "develop", "main", tmpdir(), logger);
+    for (let i = 0; i < MERGE_STALL_WARN_CYCLES; i++) await sweepOpenPrStates("o/r", "develop", "main", tmpdir(), logger, { featureBranch: "features", branchPrefix: "em/" });
     assert.equal(lines.warn.length, 1);
     assert.match(lines.warn[0], new RegExp(`#${pr} refused for 5 consecutive cycles .*${state}`));
     assert.doesNotMatch(calls(), /update-branch/);

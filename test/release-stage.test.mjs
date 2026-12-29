@@ -20,7 +20,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { tryRelease, SOAK_DELAY_MS, REARM_SETTLE_MS } from "../dist/phases/release.js";
+import { tryRelease, SOAK_DELAY_MS, REARM_SETTLE_MS, withoutShedRows } from "../dist/phases/release.js";
 import { tryPromotion } from "../dist/phases/promote.js";
 import { STALL_CHECK_CYCLE_INTERVAL } from "../dist/phases/common.js";
 import { parseDeployTrailer } from "../dist/plugins/sre.js";
@@ -112,7 +112,7 @@ if (a[0] === "api") {
   const method = flag("--method") || "GET";
   let m;
   if ((m = /issues\\/(\\d+)\\/events/.exec(path)) && (flag("--jq") || "").includes("reopened")) { if (st.eventsFail) { process.stderr.write("GraphQL: could not resolve"); process.exit(1); } out(((st.reopened || {})[m[1]] || []).map((t) => JSON.stringify(t)).join("\\n")); }
-  if ((m = /issues\\/(\\d+)\\/events/.exec(path))) out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n"));
+  if ((m = /issues\\/(\\d+)\\/events/.exec(path))) { if (st.historyFail) { process.stderr.write("HTTP 502"); process.exit(1); } out(((st.events || {})[m[1]] || []).map((e) => JSON.stringify(e)).join("\\n")); }
   if ((m = /issues\\/(\\d+)\\/dependencies\\/blocking/.exec(path))) out(JSON.stringify((st.blocking || {})[m[1]] || []));
   if (method === "POST" && /\\/statuses\\//.test(path)) { (st.statuses = st.statuses || []).push({ sha: path.split("/").pop(), ...fields() }); save(); out(""); }
   if (method === "POST" && (m = /issues\\/(\\d+)\\/comments$/.exec(path))) { comment(m[1], fields().body); save(); out(""); }
@@ -190,6 +190,13 @@ writeFileSync(join(sreDir, "bin", "sre.mjs"), agentScript("sre"));
 // The EM's follow-up booking (scripts/routines/deferred-verify.mjs in emRepoPath, which is tmp): logs the call and
 // answers from CTL.schedule (default: booked).
 mkdirSync(join(tmp, "scripts", "routines"), { recursive: true });
+// The EM's follow-up filing (verify-disposition.mjs): logs the payload and files a follow-up.
+writeFileSync(join(tmp, "scripts", "routines", "verify-disposition.mjs"), `import fs from "node:fs";
+const args = process.argv.slice(2);
+const payload = JSON.parse(args[args.indexOf("--json") + 1]);
+fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify(["em-disposition", payload.card]) + "\\n");
+process.stdout.write("follow-up filed o/r#9" + payload.card + " https://example.test/followup-" + payload.card + "\\n");
+`);
 writeFileSync(join(tmp, "scripts", "routines", "deferred-verify.mjs"), `import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify(["em", ...args]) + "\\n");
@@ -1396,6 +1403,8 @@ test("readPvResult reads a Production Verification table; the soak row is its ow
   assert.deepEqual(readPvResult(table("| **Acceptance** | NOT YET ELIGIBLE until 2026-10-10 12:15 UTC | |")), { pass: false, hold: "wait-until-20261010T1215Z" });
   assert.deepEqual(readPvResult(table("| **Acceptance** | NOT VERIFIED | |")), { pass: false, hold: "acceptance-not-verified" });
   assert.deepEqual(readPvResult(table("| **Outcome vs baseline** | WATCH — no post-deploy chat yet | |", "| **Grafana** | N/A | |")), { pass: true });
+  assert.deepEqual(readPvResult(table("| Deployment identity | SUCCESS | Railway deployment SUCCESS |", "| **Acceptance #5** | PASS | ok |")), { pass: true });
+  assert.deepEqual(readPvResult(table("| Deployment identity | UNSUCCESSFUL | |")), { pass: false, hold: "acceptance-not-verified" });
   assert.equal(readPvResult("## Production Verification\n\nprose only"), null);
 });
 
@@ -2251,6 +2260,59 @@ test("#117: a soak that holds on acceptance holds only the failing issue's relea
   assertHeld(6, "soak:acceptance-failed");
 });
 
+const SOAK_FAIL = (rows) => V1({ outcome: "fail", hold: "soak-verify-failed", soak_result: "FAIL", gap_class: "real-defect", issue_acceptance: rows });
+
+test("receiver#366: a generic soak failure graded per issue holds only the failing issue; the passing one stays closed", async () => {
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: SOAK_FAIL(ROWS([5, "PASS"], [6, "FAIL"])) });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assert.deepEqual((await prodReleases())[100].issues, [6], "only the failing issue stays held");
+  assert.equal(gh().issues[5].state, "CLOSED", "the passing issue stays closed");
+  assertHeld(6, "soak:soak-verify-failed");
+});
+
+test("receiver#366: a release already held by its soak closes the issue whose own soak row now passes", async () => {
+  await soakHeldWorld();
+  setCtl({ soak: SOAK_FAIL(ROWS([5, "PASS"], [6, "FAIL"])) });
+  await dueNow();
+  await run(2);
+  // #5 was reopened by the first soak, so it closes again with a second verified line (its first came at prod).
+  assert.equal(gh().issues[5].state, "CLOSED", "the issue whose own soak row passed closes");
+  assert.ok(commentsOn(5).at(-1).startsWith("**Verified in production.**"), "closed on its own evidence");
+  assert.equal((await recordOf(rt, repo, 5)).prodVerified.mergeSha, MERGE, "recorded verified");
+  assertHeld(6, "soak:soak-verify-failed");
+  assert.deepEqual((await prodReleases())[100].issues, [6]);
+});
+
+test("receiver#366: a generic soak failure with every issue row PASS is a release-level failure: all issues held", async () => {
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: SOAK_FAIL(ROWS([5, "PASS"], [6, "PASS"])) });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assertHeld(5, "soak:soak-verify-failed");
+  assertHeld(6, "soak:soak-verify-failed");
+});
+
+test("receiver#366: a generic soak failure not attributed to issue rows (gap class is not real-defect) holds every issue even with a FAIL row", async () => {
+  const mixed = V1({ outcome: "fail", hold: "soak-verify-failed", soak_result: "FAIL", gap_class: "tooling-gap", issue_acceptance: ROWS([5, "PASS"], [6, "FAIL"]) });
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: mixed });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assertHeld(5, "soak:soak-verify-failed");
+  assertHeld(6, "soak:soak-verify-failed");
+});
+
+test("receiver#366: a named soak hold is the release's, so every issue is held even with per-issue rows", async () => {
+  world(pending(), { approve: { exit: 0 }, deploy: DEPLOYED("pass"), soak: V1({ outcome: "hold", hold: "error-rate-up", soak_result: "FAIL", issue_acceptance: ROWS([5, "PASS"], [6, "FAIL"]) }) });
+  await run();
+  await editRel(100, (r) => { r.soakAt = new Date(Date.now() - 1000).toISOString(); });
+  await run(2);
+  assertHeld(5, "soak:error-rate-up");
+  assertHeld(6, "soak:error-rate-up");
+});
+
 // A net-zero issue: its PR merged to develop with no file changed, and no release carries it.
 const NZ_SHA = "e".repeat(40);
 const netZeroWorld = (files, ctl = {}, extra = {}) => world({
@@ -2652,6 +2714,48 @@ test("predeploy-stop: the Foreman's blocked is lifted before the SRE is called, 
   assert.equal(agentCalls().length, 4);
 });
 
+/** Make the fake SRE checkout a git repo whose HEAD last moved `ms` from now (negative = in the past). */
+const sreMovedAt = (ms) => {
+  const date = `${Math.floor((Date.now() + ms) / 1000)} +0000`;
+  const git = (...a) => execFileSync("git", ["-C", sreDir, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", ...a],
+    { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }, stdio: "pipe" });
+  rmSync(join(sreDir, ".git"), { recursive: true, force: true });
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "--no-verify", "-m", "sre");
+};
+
+for (const [name, gap, movedMs, asked] of [
+  ["a tooling-gap STOP is re-asked once the SRE's code changed after it", "tooling-gap", -60_000, true],
+  ["a tooling-gap STOP waits while the SRE's code is older than it", "tooling-gap", -7_200_000, false],
+  ["a spec-defect STOP is re-asked once the SRE's code changed after it", "spec-defect", -60_000, true],
+  ["a spec-defect STOP waits while the SRE's code is older than it", "spec-defect", -7_200_000, false],
+  ["a STOP about the release itself waits though the SRE's code changed", "real-defect", -60_000, false],
+  ["a tooling-gap STOP waits when the SRE checkout cannot be read", "tooling-gap", null, false],
+]) {
+  test(`predeploy-stop: ${name}`, async () => {
+    try {
+      world({ ...pending(), comments: { 100: [PV_COMMENT(1, "no probe for x", gap), PV_COMMENT(2, "no probe for x", gap)] } },
+        { approve: [{ exit: 0 }, { exit: 0 }], deploy: [STOP(1), STOP(2)] });
+      assert.equal(await run(), true);
+      assert.equal(/as soon as the SRE's code changes/.test(stopComments(5)[0]), gap !== "real-defect");
+      withEvents(FOREMAN_LABELS);
+      await ageStop(3_600_000);
+      if (movedMs !== null) sreMovedAt(movedMs);
+      rt = withFreshMemory(rt);
+      assert.equal(await run(2), asked);
+      assert.equal(agentCalls().length, asked ? 4 : 2);
+      for (const n of [5, 6]) assert.ok(gh().issues[n].labels.includes("blocked"), `#${n} is blocked after a STOP`);
+      if (asked) {
+        rt = withFreshMemory(rt);
+        assert.equal(await run(3), false, "one ask per change of the SRE's code");
+        assert.equal(agentCalls().length, 4);
+      }
+    } finally {
+      rmSync(join(sreDir, ".git"), { recursive: true, force: true });
+    }
+  });
+}
+
 test("predeploy-stop: a STOP whose diagnosis changed is commented once", async () => {
   await dueAfterFirstStop(["registry row x not validated", "health check y is red"], { approve: [{ exit: 0 }, { exit: 0 }], deploy: [STOP(1), STOP(2)] });
   assert.equal(await run(2), true);
@@ -2812,4 +2916,216 @@ test("the other stops are never retried", async () => {
     assert.equal(await run(2), false);
     assert.equal(agentCalls().length, 2);
   }
+});
+
+// --- An issue closed not_planned before the release merged is no part of it (a reverted issue a release still listed) ---
+
+const AGO = (min) => new Date(Date.now() - min * 60_000).toISOString();
+/** An issue event as GET /repos/{o}/{r}/issues/{n}/events returns it (the fake prints one compact JSON per line, like gh --jq .[]). */
+let eventId = 4_000_000_000;
+const rawEvent = (event, created_at, state_reason) => ({
+  id: ++eventId, event, created_at, state_reason, actor: { login: "octocat", id: 1, type: "User" }, commit_id: null, url: `https://api.github.com/repos/${REPO}/issues/events/${eventId}`,
+});
+
+test("not_planned before the merge: acceptance-failed only on its rows; it is never reopened, held or commented on, and the release passes on the others", async () => {
+  // #5 was closed as not planned 40 min ago and reopened by the Foreman since (a reopen clears state_reason);
+  // the release merged 30 min ago. #6 passes.
+  world({
+    issues: [issue(5, "prod verification held"), issue(6, "release pending")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 30)],
+    compareFiles: 0, prodHead: MERGE,
+  }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+  patchGh((st) => {
+    st.events = { 5: [
+      rawEvent("closed", AGO(40), "not_planned"),
+      rawEvent("reopened", AGO(10), "reopened"),
+    ] };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
+  await run();
+  assertClosedVerified(6);
+  const five = gh().issues[5];
+  assert.deepEqual(five.labels, ["approved", "prod verification held"], "#5's labels were not touched");
+  assert.equal(five.state, "OPEN");
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"), "#5 was not reopened");
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5), "#5 left the release record");
+});
+
+test("not_planned after the merge, or closed completed before it, stays in the release", async () => {
+  world({
+    issues: [issue(5, "release pending"), issue(6, "release pending")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 30)],
+    compareFiles: 0, prodHead: MERGE,
+  }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+  patchGh((st) => {
+    st.events = {
+      5: [rawEvent("closed", AGO(10), "not_planned")],
+      6: [rawEvent("closed", AGO(40), "completed")],
+    };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(30), attempts: 0, since: AGO(30) });
+  await run();
+  assertHeld(5, "acceptance-failed");
+  assertClosedVerified(6);
+});
+
+test("hold expiry sheds first: a not_planned-before-merge issue gets no follow-up and no comment; the others expire", async () => {
+  // #5 closed not planned before the merge (reopened since); #6 is an ordinary held card. The hold is 3 h old, the maximum 1 h.
+  world({
+    issues: [issue(5, "prod verification held"), issue(6, "prod verification held")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", MERGE, 600)],
+    compareFiles: 0, prodHead: MERGE,
+  });
+  patchGh((st) => {
+    st.events = { 5: [rawEvent("closed", AGO(700), "not_planned"), rawEvent("reopened", AGO(120), "reopened")], 6: [] };
+  });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "held", mergeSha: MERGE, mergedAt: AGO(600), hold: "healthcheck-red", attempts: 3, since: AGO(180), originatedAt: AGO(180).replace(/\.\d+Z$/, "Z"), retryAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const expiring = { ...config, backoff: { ...config.backoff, holdMaxAgeMs: 3_600_000 } };
+  assert.equal(await tryRelease(rt, repo, expiring, logger, 1), true);
+  const filed = agentCalls().filter((c) => c[0] === "em-disposition").map((c) => c[1]);
+  assert.deepEqual(filed, [6], "a follow-up only for #6");
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.equal(gh().issues[5].state, "OPEN");
+  assert.deepEqual(gh().issues[5].labels, ["approved", "prod verification held"], "#5's labels were not touched");
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5), "#5 left the release record");
+});
+
+// --- The shed compares against the release PR's ACTUAL merge, on every path (TL review of #482) ---
+
+// The release merged 60 min ago; the record was first written 5 min ago (the Foreman saw the merge late).
+const MERGED_AGO = 60;
+const SHED_CASES = [
+  ["not_planned before the merge, still closed", [["closed", 90, "not_planned"]], true],
+  ["not_planned exactly at the merge", [["closed", MERGED_AGO, "not_planned"]], true],
+  ["cancelled before the merge, reopened before it", [["closed", 120, "not_planned"], ["reopened", 90, "reopened"]], false],
+  ["cancelled before the merge, reopened after it", [["closed", 90, "not_planned"], ["reopened", 50, "reopened"]], true],
+  ["cancelled before the merge, reopened between the merge and the observation", [["closed", 90, "not_planned"], ["reopened", 20, "reopened"]], true],
+  ["cancelled after the merge, before the deployment completed", [["closed", 55, "not_planned"]], false],
+  ["completed before the merge", [["closed", 90, "completed"]], false],
+  ["empty history", [], false],
+  ["unreadable history", "fail", false],
+];
+for (const [name, events, excluded] of SHED_CASES) {
+  test(`shed table: ${name} -> ${excluded ? "excluded" : "tracked"}`, async () => {
+    // One instant for the merge: an event "exactly at the merge" must carry the PR's own mergedAt, not a second Date.now().
+    const mergedIso = AGO(MERGED_AGO);
+    const at = (ago) => (ago === MERGED_AGO ? mergedIso : AGO(ago));
+    world({
+      issues: [issue(5, "prod verification held"), issue(6, "release pending")],
+      prs: [releasePr(100, "### Issues included\n- #5: Issue 5\n- #6: Issue 6", { state: "MERGED", mergeCommit: { oid: MERGE }, mergedAt: mergedIso })],
+      compareFiles: 0, prodHead: MERGE,
+    }, { prod: ACC(ROWS([5, "FAIL"], [6, "PASS"])) });
+    patchGh((st) => {
+      if (events === "fail") st.historyFail = true;
+      else st.events = { 5: events.map(([e, ago, why]) => rawEvent(e, at(ago), why)) };
+    });
+    await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5, 6], phase: "merged", mergeSha: MERGE, mergedAt: AGO(5), attempts: 0, since: AGO(5) });
+    await run();
+    assertClosedVerified(6);
+    if (excluded) {
+      assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+      assert.deepEqual(gh().issues[5].labels, ["approved", "prod verification held"], "#5's labels were not touched");
+      assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"));
+      assert.ok(!(await prodReleases())[100]?.issues.includes(5));
+    } else {
+      assertHeld(5, "acceptance-failed");
+    }
+  });
+}
+
+test("immediate settlement: #5 cancelled before the merge and the only failing row; no write on #5, #6 passes", async () => {
+  world(pending(), {
+    approve: { exit: 0 },
+    deploy: { exit: 0, merge: MERGE, out: `FOREMAN_RESULT_V1 ${JSON.stringify({ schema: 1, role: "deployer", outcome: "merged", pr: 100, merged: true, merge_sha: MERGE, verify: "hold", hold: "acceptance-failed", hold_class: "person", issue_acceptance: ROWS([5, "FAIL"], [6, "PASS"]) })}` },
+  });
+  patchGh((st) => { st.events = { 5: [rawEvent("closed", AGO(5), "not_planned")] }; });
+  await run();
+  assertClosedVerified(6);
+  assert.equal(commentsOn(5).length, 0, "#5 was not commented on");
+  assert.deepEqual(gh().issues[5].labels, ["approved", "release pending"], "#5's labels were not touched");
+  assert.ok(!ghCalls().some((c) => c[0] === "issue" && c[1] === "reopen" && c[2] === "5"));
+  assert.ok(!(await prodReleases())[100]?.issues.includes(5));
+});
+
+// Tech Lead S3 on #482: a shed issue's FAIL row removed must not pass a retained issue that has no row of its own.
+test("withoutShedRows: a retained issue with no row keeps the hold", () => {
+  const hold = { kind: "hold", hold: "acceptance-failed", rows: [{ issue: 5, state: "FAIL" }, { issue: 6, state: "PASS" }] };
+  const v = withoutShedRows(hold, [5], [6, 7]);
+  assert.equal(v.kind, "hold");
+  assert.deepEqual(v.rows, [{ issue: 6, state: "PASS" }]);
+});
+
+test("withoutShedRows: every retained issue passed -> pass", () => {
+  const hold = { kind: "hold", hold: "acceptance-failed", evidence: "e", rows: [{ issue: 5, state: "FAIL" }, { issue: 6, state: "PASS" }, { issue: 7, state: "PASS" }] };
+  assert.deepEqual(withoutShedRows(hold, [5], [6, 7]), { kind: "pass", evidence: "e" });
+});
+
+// Tech Lead S2 (pre-release 3.0.0): backfilling announcements for R merged-release waits against I open issues
+// inspected the whole snapshot once per announcement, R x I label reads. It indexes the snapshot once per pass.
+const scaling = async (releases, open) => {
+  const soon = new Date(Math.ceil((Date.now() + 5 * 3_600_000) / 60_000) * 60_000).toISOString();
+  const t0 = new Date(Date.now() - 3_600_000).toISOString();
+  const nums = Array.from({ length: releases }, (_, i) => 1000 + i);
+  const filler = Array.from({ length: open - releases }, (_, i) => 5000 + i);
+  world({
+    issues: [...nums.map((n) => issue(n, "release pending")), ...filler.map((n) => issue(n))],
+    prs: nums.map((n, i) => mergedPr(200 + i, `### Issues included\n- #${n}: Issue ${n}`, MERGE, 60)),
+    compareFiles: 0, prodHead: MERGE,
+  });
+  const blockedIssue = nums[0];
+  const st = gh();
+  st.issues[blockedIssue].labels.push("blocked");
+  writeFileSync(GH_STATE, JSON.stringify(st));
+  for (const [i, n] of nums.entries()) {
+    await seedRelease(rt, repo, { pr: 200 + i, headSha: HEAD, issues: [n], phase: "merged", mergeSha: MERGE, mergedAt: t0, attempts: 0, since: t0, retryAt: soon });
+  }
+  const host = githubCodeHost();
+  const byLabel = {};
+  setCodeHost({ ...host, hasLabel: (i, label) => { byLabel[label] = (byLabel[label] ?? 0) + 1; return host.hasLabel(i, label); } });
+  await run();
+  return { inspections: byLabel.blocked ?? 0, nums, blockedIssue, soon };
+};
+
+test("backfilling R release waits against I open issues inspects `blocked` labels in O(R + I), not R x I (Tech Lead S2)", async () => {
+  const small = await scaling(8, 80);
+  const big = await scaling(16, 160);
+  console.log(`# label inspections: R=8/I=80 -> ${small.inspections}; R=16/I=160 -> ${big.inspections}`);
+  assert.ok(small.inspections <= 4 * 80, `R=8/I=80 inspected ${small.inspections} labels`);
+  assert.ok(big.inspections <= 4 * 160, `R=16/I=160 inspected ${big.inspections} labels`);
+  assert.ok(big.inspections <= 2.2 * small.inspections, `doubling R and I at most doubles the work, a few scans of the snapshot at any size (${small.inspections} -> ${big.inspections}), it does not quadruple it`);
+});
+
+test("the indexed backfill still leaves a blocked issue alone, keeps retryAt, and announces once per retryAt (Tech Lead S2)", async () => {
+  const { nums, blockedIssue, soon } = await scaling(6, 60);
+  for (const n of nums) {
+    assert.equal(waitNotes(n).length, n === blockedIssue ? 0 : 1, `#${n}`);
+  }
+  const rels = await prodReleases();
+  for (let i = 0; i < nums.length; i++) {
+    assert.equal(rels[200 + i].retryAt, soon, "the scheduled time is unchanged");
+    assert.equal(rels[200 + i].waitNoted, soon);
+  }
+  assert.equal(agentCalls().filter((c) => c[1] === "verify").length, 0, "nothing is verified early");
+  await run(2);
+  for (const n of nums) assert.equal(waitNotes(n).length, n === blockedIssue ? 0 : 1, `#${n} is not told again`);
+});
+
+test("a release held by a `blocked` card says so at info, once per change of the blocked set", async () => {
+  world(pending(), { approve: { exit: 4, out: "head moved since the review" } });
+  assert.equal(await run(), true);
+  rt = withFreshMemory(rt);
+  const cap = captureLogger();
+  assert.equal(await tryRelease(rt, repo, config, cap, 2), false);
+  assert.equal(await tryRelease(rt, repo, config, cap, 3), false);
+  const held = cap.at("info").filter((m) => /not deploying while #5, #6 carry `blocked`/.test(m));
+  assert.equal(held.length, 1, "named once, not every pass");
+  // The 2026-12-17 case: the stop is lifted from #6 only, and #5 alone still holds the release.
+  unblock(6);
+  cap.clear();
+  assert.equal(await tryRelease(rt, repo, config, cap, 4), false);
+  assert.equal(await tryRelease(rt, repo, config, cap, 5), false);
+  const rest = cap.at("info").filter((m) => /not deploying while #5 carries `blocked`/.test(m));
+  assert.equal(rest.length, 1, "the remaining blocker is named once when the set changes");
+  assert.equal(agentCalls().length, 1, "the SRE never runs");
 });

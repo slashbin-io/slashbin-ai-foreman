@@ -2,11 +2,12 @@
 // Every decision lives in a collaborator; this class only sequences them and
 // keeps the ledger honest about what it filed.
 
-import type { RepoConfig } from "../config.js";
+import { DEV_ONLY_LABEL, type RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
+import { alertRef } from "./alerts.js";
 import type { DependencyBatch } from "./batch.js";
 import {
-  batchOf, type BatchIssueComposer, type BatchIssueFiler, type DependencyDiscovery, type OpenBatchIssueProbe, type SecuritySelection,
+  batchOf, type AlertSelection, type BatchIssueComposer, type BatchIssueFiler, type DependencyDiscovery, type OpenBatchIssueProbe, type SecuritySelection,
 } from "./collaborators.js";
 import type { DependencyBatchLedger } from "./ledger.js";
 import type { DependencyBatchFilingPolicy } from "./policy.js";
@@ -19,6 +20,8 @@ export interface BatchLoopNotifier {
 export interface SweepParts {
   discovery: DependencyDiscovery;
   security: SecuritySelection;
+  /** The alert-driven half. Absent = PR-only batches, as before. */
+  alerts?: AlertSelection;
   openIssue: OpenBatchIssueProbe;
   ledger: DependencyBatchLedger;
   policy: DependencyBatchFilingPolicy;
@@ -35,11 +38,18 @@ export class DependencyBatchSweep {
     const { discovery, security, openIssue, ledger, policy, composer, filer, notifier } = this.parts;
 
     const found = await discovery.discover(repoConfig, logger);
-    if (!found) return null;
-    const prs = await security.select(repoConfig, found.prs, logger);
-    if (prs.length === 0) return null;
+    const prs = found ? await security.select(repoConfig, found.prs, logger) : [];
+    const openAlerts = this.parts.alerts ? await this.parts.alerts.select(repoConfig, logger) : [];
+    const alreadyFiled = openAlerts.length > 0 ? await ledger.alertsAlreadyFiled(repoConfig, now) : new Set<string>();
+    if (alreadyFiled === null) {
+      logger.debug("the dependency ledger could not be read; filing nothing");
+      return null;
+    }
+    const alertGroups = openAlerts.filter((g) => !alreadyFiled.has(alertRef(g)));
+    if (prs.length === 0 && alertGroups.length === 0) return null;
+    const bases = found?.bases ?? [repoConfig.baseBranch];
 
-    const batch = batchOf(prs);
+    const batch = batchOf(prs, alertGroups);
     const decision = policy.decide({
       history: await ledger.historyOf(repoConfig, batch),
       batchIssueOpen: await openIssue.isOpen(repoConfig, logger),
@@ -47,7 +57,7 @@ export class DependencyBatchSweep {
     });
 
     if (decision.action === "skip") {
-      logger.debug(`${prs.length} dependency PR(s) on ${found.bases.join("/")}; not filed (${decision.reason})`);
+      logger.debug(`${prs.length} dependency PR(s) and ${alertGroups.length} alert group(s) on ${bases.join("/")}; not filed (${decision.reason})`);
       return null;
     }
     if (decision.action === "hold") {
@@ -61,7 +71,7 @@ export class DependencyBatchSweep {
       logger.warn(`dependency batch ${batch.key}: the ledger could not record the filing — filing nothing`);
       return null;
     }
-    const issue = composer.compose(repoConfig, prs);
+    const issue = composer.compose(repoConfig, prs, alertGroups);
     const number = await filer.file(repoConfig, issue, logger);
     if (number === null) return null;
     if (!(await ledger.attachIssue(repoConfig, batch, number))) {
@@ -70,9 +80,11 @@ export class DependencyBatchSweep {
 
     const majors = issue.changes.filter((c) => c.major === true).length;
     logger.info(
-      `Filed dependency batch issue #${number} for ${prs.length} PR(s) on ${found.bases.join("/")}` +
+      `Filed dependency batch issue #${number} for ${prs.length} PR(s) and ${alertGroups.length} alert group(s) on ${bases.join("/")}` +
       (majors > 0 ? ` — ${majors} major` : "") +
-      (repoConfig.dependencyPreApproved
+      (repoConfig.dependencyPreApproved === "develop-only"
+        ? ` — filed with "${repoConfig.triggerLabel}" and "${DEV_ONLY_LABEL}", queued to build on develop only, production held`
+        : repoConfig.dependencyPreApproved
         ? ` — filed with "${repoConfig.triggerLabel}" and "${repoConfig.prodGrantLabel}", queued to build and deliver to prod`
         : ` — awaiting "${repoConfig.triggerLabel}"`),
     );

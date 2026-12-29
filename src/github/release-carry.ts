@@ -68,9 +68,27 @@ let carryGate: ((repo: string) => Promise<boolean>) | null = null;
 /** repo → its last complete listing (every merge read), reused while the gate says nothing changed. */
 const lastListing = new Map<string, CarriedMerge[]>();
 
-export function configureCarryGate(due: ((repo: string) => Promise<boolean>) | null): void {
+/**
+ * Whether `repo` changed since its merged PRs' views were last read (its own gate consumer, apart from `carryGate`,
+ * which the plain listing consumes); null = every pass reads afresh. A merged PR's title, body and commits change only by
+ * an edit or push, which is a webhook: the view is kept until this says the repo changed (or the forced check).
+ */
+let viewsGate: ((repo: string) => Promise<boolean>) | null = null;
+/** repo → its merged PRs' views from earlier passes. */
+const keptViews = new Map<string, PrViews>();
+/**
+ * repo → numbers that are not a PR. A `(#N)` suffix is usually an ISSUE number, and issues and PRs share one number
+ * space: such a number never becomes a PR, so it is asked about once, not on every pass (2026-11-30: a `pr view`
+ * that fails with "could not resolve" each pass was most of 495 GraphQL calls an hour).
+ */
+const notPrs = new Map<string, Set<number>>();
+
+export function configureCarryGate(due: ((repo: string) => Promise<boolean>) | null, views: ((repo: string) => Promise<boolean>) | null = null): void {
   carryGate = due;
+  viewsGate = views;
   lastListing.clear();
+  keptViews.clear();
+  notPrs.clear();
 }
 
 async function readPr(prViews: PrViews, repo: string, pr: number, cwd: string): Promise<PrView> {
@@ -112,7 +130,10 @@ export async function prefetchMerged(prViews: PrViews, wanted: ReadonlySet<numbe
  */
 export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, unresolved?: number[]): Promise<CarriedMerge[] | null> {
   const { githubRepo: repo, productionBranch, baseBranch, repoPath: cwd } = repoConfig;
-  const prViews: PrViews = new Map();
+  if (viewsGate !== null && await viewsGate(repo).catch(() => true)) keptViews.delete(repo);
+  const prViews: PrViews = new Map(viewsGate !== null ? keptViews.get(repo) ?? [] : []);
+  const knownNotPrs = notPrs.get(repo) ?? new Set<number>();
+  notPrs.set(repo, knownNotPrs);
   // Only the plain listing is reused: a caller collecting `unresolved` must see every read fail or succeed now.
   const reusable = carryGate !== null && unresolved === undefined;
   const last = lastListing.get(repo);
@@ -133,13 +154,14 @@ export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, 
     for (const line of out.split("\n")) {
       try { const n = mergedPrNumber(String((JSON.parse(line) as { headline?: unknown }).headline ?? "")); if (n !== null) candidates.add(n); } catch { /* the loop below skips it */ }
     }
-    if (candidates.size >= 2) await prefetchMerged(prViews, candidates, repo, baseBranch, cwd);
+    const missing = new Set([...candidates].filter((n) => !prViews.has(`${repo}#${n}`) && !knownNotPrs.has(n)));
+    if (missing.size >= 2) await prefetchMerged(prViews, missing, repo, baseBranch, cwd);
     for (const line of out.split("\n")) {
       if (!line.trim()) continue;
       const c = JSON.parse(line) as { sha?: unknown; headline?: unknown };
       if (typeof c.sha !== "string" || typeof c.headline !== "string") continue;
       const pr = mergedPrNumber(c.headline);
-      if (pr === null || seen.has(pr)) continue;
+      if (pr === null || seen.has(pr) || knownNotPrs.has(pr)) continue;
       seen.add(pr);
       // A `(#N)` suffix on a commit inside a merge is usually an ISSUE number, so
       // the number may not be a PR at all: skip it, never abandon the inventory.
@@ -152,7 +174,7 @@ export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, 
         if (!/could not resolve to a pull ?request/i.test(f.stderr ?? "")) {
           complete = false;
           unresolved?.push(pr);
-        }
+        } else knownNotPrs.add(pr);
         continue;
       }
       if (view.state !== "MERGED") continue;
@@ -162,6 +184,7 @@ export async function listCarriedMerges(repoConfig: RepoConfig, logger: Logger, 
         (view.headRefName === productionBranch || prefixes.some((p) => view.headRefName.startsWith(p)));
       merges.push({ pr, sha: c.sha, title: view.title || c.headline, issues, exempt });
     }
+    if (viewsGate !== null) keptViews.set(repo, new Map([...prViews].filter(([, v]) => v.state === "MERGED")));
     if (reusable) {
       if (complete) lastListing.set(repo, merges);
       else lastListing.delete(repo);

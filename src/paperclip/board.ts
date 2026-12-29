@@ -16,6 +16,7 @@ import {
   type PaperclipStage,
 } from "./config.js";
 import type { SESSION_STAGE, Stage } from "../lifecycle.js";
+import { HUMAN_LANE_LABEL } from "../adapters.js";
 import type { PaperclipClient } from "./client.js";
 
 /** A Paperclip status bucket; `statusMap` may rename each one. */
@@ -127,7 +128,7 @@ export function stageSeat(cfg: BoardConfig, stage: PaperclipStage, ownerRole?: s
 }
 
 /** The GitHub label that puts an item in a person's hands: its card is held by `humanUserId`. */
-export const HUMAN_HOLD_LABEL = "approved-for-human";
+export const HUMAN_HOLD_LABEL = HUMAN_LANE_LABEL;
 /**
  * A card's one assignee, as Paperclip takes it: exactly one of the two is an id
  * and the other null ("Issue can only have one assignee", 422), or both null

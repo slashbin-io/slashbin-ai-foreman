@@ -14,7 +14,8 @@ export interface CardBlockStoreImpl {
 }
 
 /** `repos` is read at each call, so a reload that adds a repo is followed. */
-export function createCardBlockStore(repos: () => readonly RepoConfig[], records: IssueRecordStore, legacy: LegacyImport): CardBlockStoreImpl {
+export function createCardBlockStore(repos: () => readonly RepoConfig[], records: IssueRecordStore, legacy: LegacyImport, warn?: (m: string) => void): CardBlockStoreImpl {
+  const skipped = new Set<string>();
   /** Card id → the repo (`githubRepo`) whose record holds its block, from the last load or save. */
   const home = new Map<string, string>();
   const byName = (githubRepo: string): RepoConfig | undefined => repos().find((r) => r.githubRepo === githubRepo);
@@ -24,7 +25,15 @@ export function createCardBlockStore(repos: () => readonly RepoConfig[], records
       if (legacy.legacyCardBlocksPending()) return null;
       const out: Record<string, CardBlockRecord> = {};
       for (const repo of repos()) {
-        const record = await records.loadRepoRecord(repo);
+        const { record, reason } = await records.loadRepoRecordRead(repo);
+        // A repo the Foreman's login cannot see (404) holds no cards it can write, so no blocks to lose. Every other failure fails closed.
+        if (!record && reason && /\(HTTP 404\)/.test(reason)) {
+          if (!skipped.has(repo.githubRepo)) {
+            skipped.add(repo.githubRepo);
+            warn?.(`card blocks: ${repo.githubRepo} skipped, its record read is ${reason}; the Foreman's login cannot see it`);
+          }
+          continue;
+        }
         if (!record) return null;
         for (const [id, b] of Object.entries(record.cardBlocks ?? {})) {
           out[id] = b;

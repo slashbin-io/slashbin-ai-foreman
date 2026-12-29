@@ -53,6 +53,7 @@ export const UNSTICK_KINDS = [
   "check-defect",
   "stalled",
   "landed-changes-requested",
+  "unlinked-pr",
 ] as const;
 export type UnstickKind = (typeof UNSTICK_KINDS)[number];
 
@@ -89,6 +90,7 @@ export const UNSTICK_LIFECYCLES: Readonly<Record<UnstickKind, UnstickLifecycle>>
   "check-defect": "blocker",
   stalled: "blocker",
   "landed-changes-requested": "notice",
+  "unlinked-pr": "notice",
 };
 
 export const lifecycleOf = (kind: UnstickKind): UnstickLifecycle => UNSTICK_LIFECYCLES[kind];
@@ -111,9 +113,10 @@ export function missingKinds(published: readonly string[], ours: readonly string
 
 /**
  * `pending` not yet called · `invoked` EM exit 0 · `escalated` exit 2 · `declined` exit 3 ·
- * `refused` the EM's runner refused the work (a limit; no attempt spent) · `failed` anything else.
+ * `refused` the EM's runner refused the work (a limit; no attempt spent) · `held` Claude's policy block stopped the
+ * request (no attempt spent, never retried until the reason changes) · `failed` anything else.
  */
-export type UnstickStatus = "pending" | "invoked" | "escalated" | "declined" | "refused" | "failed";
+export type UnstickStatus = "pending" | "invoked" | "escalated" | "declined" | "refused" | "held" | "failed";
 
 /** Calls spent on one reason before a failing call stops being retried. */
 export const UNSTICK_MAX_ATTEMPTS = 3;
@@ -191,7 +194,7 @@ export function prHoldPr(entry: Pick<UnstickEntry, "kind" | "reason">): number |
 /** The kinds only an event can report: there is no persisted condition to read them from. */
 /** Immutable constant (not state): the kinds only an event can report. */
 export const EVENT_KINDS: ReadonlySet<UnstickKind> = new Set<UnstickKind>([
-  "needs-ruling", "dead-zone", "revision-exhausted", "revision-stalemate", "verify-held", "unrelated-error", "epic-ready-to-close", "dependency-batch-loop", "unlinked-fix", "epic-decompose", "corrective-chain", "check-defect", "stalled", "landed-changes-requested",
+  "needs-ruling", "dead-zone", "revision-exhausted", "revision-stalemate", "verify-held", "unrelated-error", "epic-ready-to-close", "dependency-batch-loop", "unlinked-fix", "epic-decompose", "corrective-chain", "check-defect", "stalled", "landed-changes-requested", "unlinked-pr",
 ]);
 
 /** The reason the release-gate call carries: stable, so one `pr approved` costs one call. */
@@ -247,6 +250,19 @@ export function releaseGateCandidateReason(labels: readonly string[], grantState
   return notBefore === undefined && priorReason !== undefined ? base + (NOT_BEFORE_SUFFIX.exec(priorReason)?.[0] ?? "") : base;
 }
 
+/** The labels the card carried when a release-gate reason was written (`releaseGateReason`); none when it lists none. Pure. */
+export function reasonLabels(reason: string): readonly string[] {
+  return /\[labels: ([^\]]*)\]/.exec(reason)?.[1].split(", ") ?? [];
+}
+
+/** The EM's `grant-state` answer a release-gate reason carries, or null when it has none or it is not JSON. Pure. */
+export function grantAnswer(reason: string): { readonly granted?: unknown; readonly repoHold?: unknown } | null {
+  const grant = /\[grant: (\{.*\})\]/.exec(reason)?.[1];
+  if (!grant) return null;
+  try { return JSON.parse(grant) as { granted?: unknown; repoHold?: unknown }; }
+  catch { return null; } // an answer that is not JSON says nothing about the grant
+}
+
 /**
  * Why a card waits on the EM seat's release gate, from what the Foreman already holds: the issue's `release-gate`
  * unstick entry (its reason carries the EM's own `grant-state` answer, `{"granted": bool, ...}`, and its status says how
@@ -275,15 +291,11 @@ export function gateWaitReason(
 ): WaitReason {
   if (stage === "awaitingSignoff") return unsigned?.has(issue) ? "gate-failed" : "other";
   if (!entry) return "other";
-  const grant = /\[grant: (\{.*\})\]/.exec(entry.reason)?.[1];
-  if (grant) {
-    try {
-      if ((JSON.parse(grant) as { granted?: unknown }).granted === false) return "grant";
-    } catch { /* an answer that is not JSON says nothing about the grant */ }
-  }
+  if (grantAnswer(entry.reason)?.granted === false) return "grant";
   switch (entry.status) {
     case "failed":
     case "refused": return "seat-failed";
+    case "held":
     case "escalated":
     case "declined": return "gate-failed";
     case "invoked": return nowMs - Date.parse(entry.lastCallAt ?? entry.since) >= silentAfterMs ? "seat-silent" : "gate-failed";
@@ -552,8 +564,11 @@ export function epicChildClosedAlert(githubRepo: string, issue: number, epic: nu
  * child closed, the plan still listing unfiled features). `approvedAt` is its last `labeled approved` event; `after` is
  * the last-filed child (`owner/repo#N`) at a boundary, absent when the epic has no child; `afterClosedAt` is when that
  * child closed (the moment the epic became due, the start of its stall clock).
+ *
+ * `stalled`: not a breakdown but an open card the EM builds that nobody has touched. `after` is then that card and when
+ * it was last touched (`owner/repo#N, untouched since <time>: ...`), `afterClosedAt` is when it became stale.
  */
-export interface DecomposeCandidate { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number }
+export interface DecomposeCandidate { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number; stalled?: boolean }
 
 /**
  * The question's identity: one per approval, at a boundary one per last-filed child, and one per time the EM
@@ -572,7 +587,9 @@ export function epicDecomposeAlert(label: string, c: DecomposeCandidate): Alert 
   const again = c.requeue ? ` The EM escalated this ${c.requeue === 1 ? "once" : `${c.requeue} times`} before and its card was cleared (requeue ${c.requeue}): read that escalation first.` : "";
   return {
     kind: "epic-decompose", subject: 0, dedupeKey: decomposeTag(c),
-    reason: (c.after
+    reason: (c.stalled
+      ? `${label} #${c.epic} was approved at ${c.approvedAt} and has an open card the EM builds that nobody has touched (last filed child: ${c.after}). Move that card; do not break the epic down.`
+      : c.after
       ? `${label} #${c.epic} was approved at ${c.approvedAt}; every child it has is closed (last filed child: ${c.after}) and its plan lists features not filed yet. Break down the next one with /decompose-epic, one feature at a time.`
       : `${label} #${c.epic} was approved at ${c.approvedAt} and has no child issue. Break it down with /decompose-epic, one feature at a time.`) + again,
   };
@@ -585,13 +602,16 @@ export function decomposeInFlight(table: Readonly<Record<string, UnstickEntry>>,
 
 /**
  * Which epic to hand the EM next: at most one at a time. Nothing while one is in flight; else the oldest approval that has no entry yet, whatever its status (an answered or
- * escalated epic is never asked again for the same approval). `table` is the repo record's questions; `due` is oldest first.
+ * escalated epic is never asked again for the same approval). Stalled cards come after every breakdown (a long build
+ * must not delay a newly approved epic), each group oldest approval first. `table` is the repo record's questions.
  */
 export function nextDecompose(due: readonly DecomposeCandidate[], table: Readonly<Record<string, UnstickEntry>>, label: string, maxAttempts: number = UNSTICK_MAX_ATTEMPTS): Alert | null {
   if (decomposeInFlight(table, maxAttempts)) return null;
   const mine = Object.values(table).filter((e) => e.kind === "epic-decompose");
   const seen = new Set(mine.map((e) => e.tag));
-  const next = due.find((c) => !seen.has(decomposeTag(c)));
+  const next = [...due]
+    .sort((x, y) => Number(x.stalled ?? false) - Number(y.stalled ?? false) || x.approvedAt.localeCompare(y.approvedAt))
+    .find((c) => !seen.has(decomposeTag(c)));
   return next ? epicDecomposeAlert(label, next) : null;
 }
 

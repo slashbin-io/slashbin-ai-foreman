@@ -104,7 +104,7 @@ The same, for the revise prompt.
 
 Type: string · Default: none · Env: `AI_AGENT_PROMPT` · Per repo: yes
 
-A full custom prompt template in place of the built-in one (docs/skills.md "Prompt template variables"). The Foreman adds nothing to it.
+A full custom implement prompt in place of the built-in one, sent as written with no placeholder substitution (docs/skills.md "Prompt template variables"). The overlay, review bar and branch protocols are still appended.
 
 ## Multi-repo
 
@@ -132,7 +132,7 @@ How often a poll cycle starts.
 
 Type: object · Default: `{}`
 
-A poll interval of its own for named lanes, in milliseconds, keyed by lane name (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`, `unstick`, `skill-deliver`, or a custom stage's id). A lane not listed polls on `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle; the lanes that start sessions keep the short interval. Additive + OSS-safe.
+A poll interval of its own for named lanes, in milliseconds, keyed by lane name (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`, `unstick`, or a custom stage's id). A lane not listed polls on `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle; the lanes that start sessions keep the short interval. Additive + OSS-safe.
 
 ### `plugins`
 
@@ -412,6 +412,12 @@ Type: string · Default: none · Per repo: yes, falls back to this value
 
 GitHub login the review runs as — used by the freshness guard to detect a review already posted for the current PR head (avoids re-review loops). No default. Unset, the guard counts a verdict by ANY reviewer as current, so a missing login can suppress a review but never loop one. Per-repo override supported.
 
+### `trustedActors`
+
+Type: string[] · Default: none · Per repo: yes
+
+Fleet default for the per-repo `trustedActors`; a repo's own list replaces it. Unset or empty: any actor's counts.
+
 ## Pipeline
 
 ### `lifecycleLabels`
@@ -422,9 +428,9 @@ The names of the labels that carry a PR through its lifecycle (the block below).
 
 ### `stages`
 
-Type: object[] · Default: the built-ins in order: `reconcile` → `review` → `verify` → `promote` → `release` → `revise` → `implement` → `branch-sync` → `dependabot` → `unstick` → `skill-deliver`
+Type: object[] · Default: the built-ins in order: `reconcile` → `review` → `verify` → `promote` → `release` → `revise` → `implement` → `branch-sync` → `dependabot` → `unstick`
 
-The stages the Foreman runs (see src/stages.ts), grouped into lanes (src/lanes.ts): revise+implement form the `build` lane, promote+release the `release` lane, every other built-in a lane of its own, and each (repo, lane) pair polls on its own loop. Order matters only inside a lane. Omitted, it is the eleven built-ins in order; `release` runs only when both srePath and techLeadPath are set and is skipped with a startup warning otherwise. Listing `release` explicitly without both is refused at startup. A custom stage is `{ id, skillPath }`: one Claude session on that skill, in the lane of the built-in listed after it (its own lane when last); a blocked verdict holds the rest of that lane only. Global, never per repo — the stages hand work to each other by label, one pipeline for the fleet.
+The stages the Foreman runs (see src/stages.ts), grouped into lanes (src/lanes.ts): revise+implement form the `build` lane, promote+release the `release` lane, every other built-in a lane of its own, and each (repo, lane) pair polls on its own loop. Order matters only inside a lane. Omitted, it is the ten built-ins in order; `release` runs only when both srePath and techLeadPath are set and is skipped with a startup warning otherwise. Listing `release` explicitly without both is refused at startup. A custom stage is `{ id, skillPath }`: one Claude session on that skill, in the lane of the built-in listed after it (its own lane when last); a blocked verdict holds the rest of that lane only. Global, never per repo — the stages hand work to each other by label, one pipeline for the fleet.
 
 ### `github`
 
@@ -462,7 +468,7 @@ Keep each repo's skill copies on a golden source, one approved issue at a time, 
 
 Type: object · Default: `{"securityOnly":true}`
 
-The Dependabot stage's selection. Global, like `github`. `securityOnly` (default true) batches and lands only security updates: a Dependabot PR is one iff a package it bumps has an OPEN Dependabot alert on the repo. Other version-update PRs are left alone (not batched, merged or closed). When the alerts API cannot be read (404 with alerts disabled, a network error) the cycle batches nothing. Set `{ "securityOnly": false }` to batch every Dependabot PR.
+The Dependabot stage's selection. Global, like `github`. `securityOnly` (default true) batches and lands only security updates: a Dependabot PR is one iff a package it bumps has an OPEN Dependabot alert on the repo. Other version-update PRs are left alone (not batched, merged or closed). It also puts open critical and high alerts that have a published fix into the same issue (docs/pipeline.md, stage 9). When the alerts API cannot be read (404 with alerts disabled, a network error) the cycle batches nothing. Set `{ "securityOnly": false }` to batch every Dependabot PR.
 
 ## Metrics
 
@@ -485,10 +491,9 @@ The otel observer plugin (docs/otel.md): one trace per agent session over OTLP/H
 Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes:
 
 - `name`: The repo's short name: in logs, state, notifications and `--repo <name>`.
-- `dependencyPreApproved`: Owner standing authorization: file this repo's dependency batch issue already carrying the trigger label and the production grant label (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files the batch unapproved, and nothing builds until a person approves it.
+- `dependencyPreApproved`: Owner standing authorization for this repo's dependency batch issue. true: file it already carrying the trigger label and the production grant label (`prodGrantLabel`). "develop-only": file it with the trigger label and `dev-only`, so it builds and stays out of production. Opt-in per repo, default OFF: the batch is filed unapproved, and nothing builds until a person approves it.
 - `skillSyncSkills`: The skills this repo's copy follows when skillSync is on, in place of skillSync.skills. [] opts the repo out of skill sync.
-- `skillSyncRemove`: Golden skills a human-lane delivery removes from this repo (the Foreman-only skills, once no Foreman builder serves it). A skill this repo also selects is never removed.
-- `syncOnly`: A human-lane repo (registry lane `human`): the Foreman does not implement, review, revise, release or label anything there. It only delivers the golden skills, per `approved-for-human` issue, as a `feature/<N>-<slug>` branch the person's direct-mode session resumes. Needs skillSync.
+- `syncOnly`: RETIRED and refused: a human-lane repo (registry lane `human`) is not a Foreman repo. The key is read only so a leftover entry fails config load (see the refinement below) instead of being dropped.
 
 ```json
 {
@@ -526,7 +531,7 @@ which only means it retries sooner.
 | `repoFailure` | 5 min, 10 min, 20 min, 40 min, 1 h | `maxFailures` 2 |
 | `releaseRetry` | 5 min, 10 min, 20 min, 40 min, 1.3 h, 2 h | none |
 | `prodVerifyRetry` | 10 min, 20 min, 40 min, 1.3 h, 2.7 h, 5.3 h, 6 h | none |
-| `upstream` | 2 min, 4 min, 8 min, 16 min, 32 min, 1 h | none |
+| `upstream` | 2 min, 4 min, 8 min, 16 min, 32 min, 1 h | `statedResetCapMs` 1800000 |
 | `search` | 1 min, 2 min, 4 min, 5 min | none |
 | `handoff` | 10 min, 30 min, 1.5 h, 4.5 h, 13.5 h, 24 h | `maxRecalls` 3 |
 | `gh` | 1 s, 3 s | `maxAttempts` 3 |
@@ -534,6 +539,7 @@ which only means it retries sooner.
 | `registry` | 1 s, 1 s | `maxAttempts` 3 |
 | `predeployStopRecheckMs` | 24 h | — |
 | `holdMaxAgeMs` | off | — |
+| `policyBlock` | — | `[object Object]` |
 | `stuckMergeGraceMs` | 15 min | — |
 | `maxCiBounces` | — | `2` |
 
@@ -626,7 +632,7 @@ The release stage could not finish a release this pass for a passing reason: the
 
 ### `backoff.predeployStopRecheckMs`
 
-An open release PR whose SRE pre-deploy check said STOP (`hold=predeploy-stop`) has its issues labelled `blocked`. A fixed wait, not a growing one: no sooner than `predeployStopRecheckMs` after the last STOP the Foreman asks the SRE to run the pre-deploy check again (read-only: a STOP that still applies repeats, one that no longer applies promotes and the Foreman lifts `blocked` itself). Only this stop: a person's `blocked`, `merge-refused-repeatedly` and `merge-blocked-check` are never retried. Default 24 h.
+An open release PR whose SRE pre-deploy check said STOP (`hold=predeploy-stop`) has its issues labelled `blocked`. A fixed wait, not a growing one: no sooner than `predeployStopRecheckMs` after the last STOP the Foreman asks the SRE to run the pre-deploy check again (read-only: a STOP that still applies repeats, one that no longer applies promotes and the Foreman lifts `blocked` itself). A `tooling-gap` or `spec-defect` STOP is also asked about once the SRE's own code changes. Only this stop: a person's `blocked`, `merge-refused-repeatedly` and `merge-blocked-check` are never retried. Default 24 h.
 
 Default: `86400000` (24 h) · Env: `AI_AGENT_BACKOFF_PREDEPLOY_STOP_RECHECK_MS`
 
@@ -648,13 +654,20 @@ Default: `0` · Env: `AI_AGENT_BACKOFF_HOLD_MAX_AGE_MS`
 
 ### `backoff.upstream`
 
-GitHub's rate limit or the runner's limit (see `runner`) refused work. The whole daemon pauses that upstream; a reset time it reports wins over the window. Default 2 min rising to 1 h. The old top-level `upstreamBackoffBaseMs` / `upstreamBackoffCapMs` still set `baseMs` / `capMs`.
+GitHub's rate limit or the runner's limit (see `runner`) refused work. The whole daemon pauses that upstream; a reset time it reports wins over the window. Default 2 min rising to 1 h. The old top-level `upstreamBackoffBaseMs` / `upstreamBackoffCapMs` still set `baseMs` / `capMs`. `statedResetCapMs` is the longest a RUNNER (not GitHub) back-off waits on a reset time the runner stated before it goes half-open and lets one launch probe; a probe refused again re-blocks for at most this long. Default 30 min. 2026-12-09: a stated 9 pm reset outlived a lifted spend limit and idled every build lane for hours.
 
 | Field | Default | Env |
 |---|---|---|
 | `baseMs` | `120000` (2 min) | `AI_AGENT_BACKOFF_UPSTREAM_BASE_MS` |
 | `capMs` | `3600000` (1 h) | `AI_AGENT_BACKOFF_UPSTREAM_CAP_MS` |
 | `factor` | `2` | `AI_AGENT_BACKOFF_UPSTREAM_FACTOR` |
+| `statedResetCapMs` | `1800000` (30 min) | `AI_AGENT_BACKOFF_UPSTREAM_STATED_RESET_CAP_MS` |
+
+### `backoff.policyBlock`
+
+Claude policy blocks (src/refusal.ts `policy_block`). One holds only the card that hit it (labelled `blocked`, never retried by the Foreman). `threshold` blocks within `windowMs`, across cards, escalate to the shared `upstream` back-off: a burst of blocks is what got a customer's model rate-limited for an hour. Default 3 within 15 min.
+
+Default: `[object Object]` · Env: `AI_AGENT_BACKOFF_POLICY_BLOCK`
 
 ### `backoff.search`
 

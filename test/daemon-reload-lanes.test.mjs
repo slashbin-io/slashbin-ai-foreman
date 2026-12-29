@@ -1,6 +1,6 @@
 // A repo added to the config of a RUNNING daemon gets its lane loops on the next supervisor
-// cycle, with no restart (slashbin-ai-foreman#215). The case that was reported: a `syncOnly`
-// repo added by reload showed no `lane=skill-deliver` line for nine minutes.
+// cycle, with no restart (slashbin-ai-foreman#215). The case that was reported: a repo added
+// by reload showed no lane lines for nine minutes.
 //
 // Drives the BUILT daemon with a fake `gh` first on PATH (every call answers `[]`), the way
 // lanes.test.mjs does; nothing reaches GitHub. A recording logger sees every
@@ -73,7 +73,7 @@ async function until(cond, what, ms = 8000) {
   }
 }
 
-test("a repo (and a syncOnly repo) added by config reload gets its lane loops without a restart", async () => {
+test("a repo added by config reload gets its lane loops without a restart", async () => {
   const cfgPath = join(tmp, "reload.json");
   const base = { name: "alpha", repoPath: tmp, githubRepo: "example/alpha" };
   const write = (repos) => writeFileSync(cfgPath, JSON.stringify({ pollIntervalMs: 150, onboarding: false, repos }));
@@ -81,7 +81,6 @@ test("a repo (and a syncOnly repo) added by config reload gets its lane loops wi
 
   const config = loadConfig(cfgPath);
   const lanes = lanesFor(config.stages).map((l) => l.name);
-  assert.ok(lanes.includes("skill-deliver"), "the default stages carry the skill-deliver lane");
 
   const { logger, seen, warnings } = recordingLogger();
   const handle = startDaemon(new ForemanRuntime(), config, logger, { configPath: cfgPath });
@@ -89,18 +88,17 @@ test("a repo (and a syncOnly repo) added by config reload gets its lane loops wi
     await until(() => lanes.every((l) => seen.has(`alpha/${l}`)), "the first repo's lanes to start");
     assert.ok(![...seen].some((k) => k.startsWith("beta/") || k.startsWith("gamma/")), "the repos added later are not running yet");
 
-    // Added while the daemon runs: one ordinary repo and one sync-only (human lane) repo.
+    // Added while the daemon runs: two ordinary repos.
     write([
       base,
       { name: "beta", repoPath: tmp, githubRepo: "example/beta" },
-      { name: "gamma", repoPath: tmp, githubRepo: "example/gamma", syncOnly: true },
+      { name: "gamma", repoPath: tmp, githubRepo: "example/gamma" },
     ]);
 
     await until(
       () => lanes.every((l) => seen.has(`beta/${l}`) && seen.has(`gamma/${l}`)),
       `every lane of beta and gamma to start (saw ${[...seen].sort().join(", ")}; warnings: ${warnings.join(" | ")})`,
     );
-    assert.ok(seen.has("gamma/skill-deliver"), "the sync-only repo's skill-deliver lane runs");
     assert.ok(!warnings.some((w) => /Config reload failed/.test(w)), "the reload did not fail");
   } finally {
     await handle.stop();

@@ -13,6 +13,7 @@ import {
 import { declaredLandedV1, declaredSkipV1, sessionResultV1 } from "../session/result-v1.js";
 import { recordContractPath } from "../contract/usage.js";
 import { foremanBranchName } from "../foreman-branch.js";
+import { reviewBarForSession } from "../review-bar.js";
 import { IMAGE_HANDLING_INSTRUCTIONS, readOverlay, skillInstruction } from "./workflow-prompt.js";
 
 /** The priority tiers as one line, e.g. `S1 > security > S2+bug > … > chore`. */
@@ -130,6 +131,11 @@ Work autonomously. Do not ask questions.`;
   }
 
   if (overlay.ok) prompt += overlay.text;
+
+  // EM#1718 wave 3b: the builder meets the bar the Tech Lead applies. Fail closed.
+  const bar = await reviewBarForSession(config.githubRepo, "implement", logger);
+  if (!bar.ok) return { success: false, error: bar.error };
+  prompt += bar.text;
 
   // The branch contract rides in the prompt for EVERY skill mode (a repo-local skill, the built-in one, a custom prompt):
   // the Foreman cannot rely on a repo's skill copy knowing about per-issue branches. It overrides any branch step in the skill.

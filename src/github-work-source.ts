@@ -17,7 +17,7 @@ import { isApprovedUnbuilt } from "./lifecycle.js";
 import { laterStageLabels } from "./github/lifecycle-scan.js";
 import { blockerRef, blockersOf, unmetBlockers } from "./github/blockers.js";
 import { acceptanceVerdict } from "./github/acceptance-gate.js";
-import { announceHold, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
+import { announceHold, trustGate, untrustedAmong, parseReadiness, type HoldKind, readIssueBody, readinessCheck } from "./github/readiness.js";
 import { CardReads, issueStates } from "./github/cards.js";
 import { GitHubRecordStore } from "./github/record-store.js";
 import { ghAsync } from "./github/gh.js";
@@ -26,6 +26,13 @@ import { getContextVerdict } from "./github/ci-gate.js";
 import { unsignedIssues } from "./github/release-signoff.js";
 import { releaseIssues } from "./release-tracker.js";
 import { ForemanIdentity } from "./github/skip-hold.js";
+import { HUMAN_LANE_LABEL } from "./adapters.js";
+
+/** True when `labels` carry both the trigger label and the human-lane label (case-insensitive): two claimants, so no builder. */
+function carriesBothBuilderLabels(labels: readonly string[], triggerLabel: string): boolean {
+  const lower = labels.map((l) => l.toLowerCase());
+  return lower.includes(triggerLabel.toLowerCase()) && lower.includes(HUMAN_LANE_LABEL.toLowerCase());
+}
 
 /** The default label that blocks an issue (the Foreman never picks one up); `github.blockedLabel` renames it. */
 export const SOURCE_BLOCKED_LABEL = DEFAULT_GITHUB_CONVENTIONS.blockedLabel;
@@ -74,6 +81,8 @@ function labelStage(
   if (has(lifecycle.prMerged)) return "merged";
   if (has(lifecycle.prPendingActions)) return "changesRequested";
   if (has(lifecycle.prUnderReview)) return "inReview";
+  // Both builder labels: the registry resolver refuses it (`both-labels`), so the Foreman never builds it. Held, not a build stage.
+  if (carriesBothBuilderLabels(labels, triggerLabel)) return "blocked";
   if (has(triggerLabel)) return "approved";
   return null;
 }
@@ -493,6 +502,11 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   async deadZoneResolve(config: RepoConfig, issueNumber: number, verdict: "pass" | "fail" | "merged", logger: Logger): Promise<boolean> {
     const { prUnderReview, prPendingActions } = config.lifecycleLabels;
     // "merged": no verdict here — hand the issue to the verify stage (EM#441).
+    // `trustedActors`: recovery never advances an untrusted (or unreadable) issue to `pr pending actions`, the stage revise admits.
+    if (verdict === "fail" && config.trustedActors?.length && (await untrustedAmong(config, [issueNumber], await this.identity.login(config.repoPath))).length > 0) {
+      logger.info(`Dead-zone resolve skipped for #${issueNumber} — its author or approver is not a trustedActors account (or unreadable)`);
+      return false;
+    }
     const nextLabel = config.lifecycleLabels[verdict === "pass" ? "prApproved" : verdict === "merged" ? "prMerged" : "prPendingActions"];
     try {
       // Remove only what is actually present. `gh` errors on removing an absent
@@ -723,12 +737,23 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   /** Trigger-labelled, not `blocked`, no lifecycle label. Throws on gh failure. */
   private async eligible(config: RepoConfig, logger: Logger): Promise<number[]> {
     const issues = (await getOpenIssues(config.githubRepo, config.repoPath, logger))
-      .filter((i) => hasLabel(i, config.triggerLabel));
+      .filter((i) => hasLabel(i, config.triggerLabel) || carriesBothBuilderLabels(i.labels.map((l) => l.name), config.triggerLabel));
 
     const actionable: number[] = [];
     const held: WaitingItem[] = [];
     for (const issue of issues) {
       const labels = issue.labels.map((l) => l.name);
+      if (carriesBothBuilderLabels(labels, config.triggerLabel)) {
+        // Held, not skipped, unless a block or lifecycle label already owns the issue (case-insensitive trigger match).
+        const inFlight = labels.includes(config.github.blockedLabel) || Object.values(config.lifecycleLabels).some((l) => labels.includes(l));
+        if (!inFlight) {
+          held.push({
+            item: { issueNumber: issue.number, repo: config.githubRepo },
+            reason: `carries both \`${config.triggerLabel}\` and \`${HUMAN_LANE_LABEL}\`; remove one. Owner: the operator.`,
+          });
+        }
+        continue;
+      }
       if (!isApprovedUnbuilt(config, labels)) continue;
       if (await this.waitsOnBlocker(config, issue.number, logger, held)) continue;
       actionable.push(issue.number);
@@ -748,6 +773,12 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
    * readiness, then acceptance. `unreadable`: the hold is a failed read, not a judged precondition.
    */
   private async holdOf(config: RepoConfig, num: number): Promise<{ hold: string | null; announce: { kind: HoldKind; reasons: string[] } | null; unreadable: boolean }> {
+    const gate = await trustGate(config, num, await this.identity.login(config.repoPath));
+    if (gate === "unreadable") return { hold: "its author or approver could not be read", announce: null, unreadable: true };
+    if (gate) {
+      const reasons = [gate.did, gate.actor, ...(config.trustedActors ?? [])];
+      return { hold: `${gate.did} by @${gate.actor}, not one of ${(config.trustedActors ?? []).join(", ")}`, announce: { kind: "trust", reasons }, unreadable: false };
+    }
     try {
       const unmet = unmetBlockers(await blockersOf(config.githubRepo, num, config.repoPath), config.lifecycleLabels);
       if (unmet.length) return { hold: `blocked by ${unmet.map((b) => blockerRef(b, config.githubRepo)).join(", ")} until it merges`, announce: null, unreadable: false };
@@ -781,6 +812,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       this.blockerHoldAnnounced.delete(key);
       this.holdCommented.delete(`${key}|readiness`);
       this.holdCommented.delete(`${key}|acceptance`);
+      this.holdCommented.delete(`${key}|trust`);
       return false;
     }
     if (announce?.kind === "acceptance") held.push({ item: { issueNumber: num, repo: config.githubRepo }, reason: hold });
@@ -857,6 +889,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
             item: { issueNumber: issue, repo },
             reason: `covered only by PR #${prNumber}, whose head is not a Foreman branch, so nothing will review or merge it. Owner: the EM — close it or re-home it onto a \`${config.branchPrefix ?? "foreman/"}\` branch`,
             skipped: true,
+            sideBranchPr: prNumber,
           });
         }
         this.acceptanceHeld.set(repo, held);

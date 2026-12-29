@@ -9,7 +9,7 @@ import { startDaemon } from "./daemon.js";
 import { runCycle } from "./orchestrator.js";
 import { claimPidFile, releasePidFile } from "./pidfile.js";
 import { buildRefusal } from "./build-info.js";
-import { confineStartRefusal } from "./session/confine.js";
+import { confineStartRefusal, sweepSessionHomes } from "./session/confine.js";
 import { checkCredentials, shipConfigRefusal } from "./credentials.js";
 import { registerBuiltinPlugins, registerExternalPlugins } from "./plugins/index.js";
 import { exitAfterFlush } from "./exit-after-flush.js";
@@ -244,8 +244,8 @@ async function main(rt: ForemanRuntime): Promise<void> {
     // Daemon mode.
     //
     // Session confinement (src/session/confine.ts), before the PID claim so a refused start claims nothing:
-    // with confineSessions on, sweep the scratch homes a crash left, then refuse when bubblewrap cannot start
-    // a sandbox here. A fenced session never runs open. 78 (EX_CONFIG): a restart cannot install bwrap.
+    // with confineSessions on, refuse when bubblewrap cannot start a sandbox here (nothing is deleted yet).
+    // A fenced session never runs open. 78 (EX_CONFIG): a restart cannot install bwrap.
     const unfenced = await confineStartRefusal(config);
     if (unfenced) {
       logger.error(`Refusing to start: ${unfenced}`);
@@ -273,6 +273,9 @@ async function main(rt: ForemanRuntime): Promise<void> {
       );
       process.exit(1);
     }
+
+    // The PID claim passed: no live daemon holds this scope. Only now sweep the homes of dead daemons.
+    if (config.confineSessions) await sweepSessionHomes();
 
     const onReload = (fresh: AgentConfig): void => {
       void reconfigurePlugins(fresh, pluginCtx).then(() => {

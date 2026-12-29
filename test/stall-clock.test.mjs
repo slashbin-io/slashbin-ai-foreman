@@ -183,3 +183,66 @@ test("a resolved stall drops its question, and a recurrence raises a fresh one",
   assert.equal(rec.stalls["verify-deferred"].state, "escalated");
   assert.equal(rec.unstick["7:stalled:verify-deferred"].status, "pending");
 });
+
+// EM#4646: a release hold first read as "revert" and later re-read as fix-forward must carry the new
+// instruction, whether the old one is still open or already handed to the EM.
+const REVERT = { supersede: true, cause: "release-blocked-label", issue: 25, affected: ["o/r#25"], nextAction: "revert", resumptionCondition: "the blocked label is removed from every affected issue" };
+const RE_REVIEW = { nextAction: "re-review", resumptionCondition: "the Tech Lead's landed review of the release range approves" };
+for (const escalated of [false, true]) {
+  test(`a ${escalated ? "escalated" : "open"} revert hold re-read as re-review persists the new action and replaces the hand-off`, async () => {
+    const rt = fresh();
+    const calls = spy(rt);
+    await report(rt, rc, input(REVERT));
+    let t = 60_000;
+    if (escalated) {
+      t = STALL_ESCALATION_BOUND_MS;
+      await sweep(rt, rc, at(t), [25]);
+      assert.equal(calls.length, 1);
+      assert.match(calls[0].reason, /revert/);
+      assert.ok((await recordOf(rt, rc, 25)).unstick["25:stalled:release-blocked-label"]);
+    }
+    const r = await report(rt, rc, input({ ...REVERT, ...RE_REVIEW, eventAt: at(t + 1) }));
+    assert.equal(r.created, false);
+    const rec = await recordOf(rt, rc, 25);
+    const s = rec.stalls["release-blocked-label"];
+    assert.equal(s.startedAt, at(0), "the original start is kept");
+    assert.equal(s.nextAction, "re-review");
+    assert.equal(s.resumptionCondition, RE_REVIEW.resumptionCondition);
+    assert.equal(s.state, "open");
+    assert.equal(s.escalatedAt, null);
+    assert.equal(rec.unstick?.["25:stalled:release-blocked-label"], undefined, "the revert hand-off is dropped");
+    const before = calls.length;
+    await sweep(rt, rc, at(Math.max(t + 2, STALL_ESCALATION_BOUND_MS)), [25]); // the bound runs from the kept start
+    assert.equal(calls.length, before + 1, "the replacement is raised");
+    const reason = calls.at(-1).reason;
+    assert.match(reason, /re-review/);
+    assert.doesNotMatch(reason, /"revert"/);
+    assert.equal((await recordOf(rt, rc, 25)).stalls["release-blocked-label"].state, "escalated");
+  });
+}
+
+test("without supersede, a changed action keeps the first instruction and the escalation (a verify retry's wording)", async () => {
+  const rt = fresh();
+  const calls = spy(rt);
+  await report(rt, rc, input());
+  await sweep(rt, rc, at(STALL_ESCALATION_BOUND_MS), [7]);
+  await report(rt, rc, input({ nextAction: "fix the other check", eventAt: at(STALL_ESCALATION_BOUND_MS + 1) }));
+  const s = (await recordOf(rt, rc, 7)).stalls["verify-deferred"];
+  assert.equal(s.nextAction, "fix the check");
+  assert.equal(s.state, "escalated");
+  await sweep(rt, rc, at(STALL_ESCALATION_BOUND_MS + 2), [7]);
+  assert.equal(calls.length, 1);
+});
+
+test("re-reporting the same action leaves an escalated stall and its hand-off alone", async () => {
+  const rt = fresh();
+  const calls = spy(rt);
+  await report(rt, rc, input(REVERT));
+  await sweep(rt, rc, at(STALL_ESCALATION_BOUND_MS), [25]);
+  await report(rt, rc, input({ ...REVERT, eventAt: at(STALL_ESCALATION_BOUND_MS + 1) }));
+  const rec = await recordOf(rt, rc, 25);
+  assert.equal(rec.stalls["release-blocked-label"].state, "escalated");
+  assert.ok(rec.unstick["25:stalled:release-blocked-label"]);
+  await sweep(rt, rc, at(STALL_ESCALATION_BOUND_MS + 2), [25]);
+  assert.equal(calls.length, 1);
+});

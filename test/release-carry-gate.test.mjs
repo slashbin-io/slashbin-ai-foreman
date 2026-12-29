@@ -74,7 +74,7 @@ test("no gate configured: every call reads, as before", async () => {
   await issues();
   const one = calls().length;
   await issues();
-  assert.equal(calls().length, one * 2);
+  assert.equal(calls().length, one * 2 - 2, "every call reads the compare and the PR; the issue number (#6) is asked about once and needs no prefetch");
 });
 
 test("a failed compare after a change drops the stale listing, so the next quiet pass reads", async () => {

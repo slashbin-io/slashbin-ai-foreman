@@ -15,11 +15,11 @@ move between states, is in [lifecycle.md](lifecycle.md) *(generated)*.
 
 ## The stages
 
-The Foreman runs these stages on every configured repo. Omitted, `stages` is the eleven
+The Foreman runs these stages on every configured repo. Omitted, `stages` is the ten
 built-ins in this order (`src/stages.ts`):
 
 ```
-Reconcile → Review → Verify → Promote → Release → Revise → Implement → Branch Sync → Dependabot → Unstick → Skill Deliver
+Reconcile → Review → Verify → Promote → Release → Revise → Implement → Branch Sync → Dependabot → Unstick
 ```
 
 1. **Reconcile** — finds commits on a Foreman branch that no PR carries (orphaned
@@ -68,6 +68,12 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
    a tooling hold that retries on `backoff.agentUnavailable` without charging an attempt.
    The comment is `## QA Report`, keyed by head SHA and verdict so a re-run after a restart does
    not double-post. Default false = the report-only step above.
+   **Pictures.** A `check --local` report shows up to 8 of the run's screenshots, one per page,
+   flagged pages first (`src/qa-pictures.ts`). The files are force-pushed to a ref of the PR's own
+   repo, `refs/qa-evidence/<date>/pr-<N>-<sha7>`, outside its branches, and refs older than 30 days
+   are deleted on the next publish (`src/github/qa-pictures.ts`). They are as private as the repo.
+   Only a local run publishes, because its database is a throwaway; a dev run never does. A failed
+   publish is a line in the report, never a changed verdict.
    **A void PASS is not a PASS.** A PASS with `Shots: 0` on a PR that changed client code
    (`client/...`, or a whole-app build input such as `package.json`, `vite.config.*`, a lockfile)
    checked nothing, so it counts as HELD. A comment opening `**EM QA re-run` on a merged PR,
@@ -145,10 +151,17 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
    packages are read from the title and body; unreadable means non-security). Other version-update
    PRs are left alone — not batched, merged or closed. If the alerts API cannot be read (404 when
    alerts are disabled, a network error) the cycle batches nothing. `dependabot.securityOnly: false`
-   restores batching every Dependabot PR. It is
-   filed with the trigger label and the production grant label `deliver-to-prod` (`PROD_GRANT_LABEL`; owner decision 2026-11-06) when the repo sets `dependencyPreApproved` (opt-in per repo, default off, so a newly onboarded repo needs a deliberate edit). Renovate
+   restores batching every Dependabot PR.
+   With `securityOnly` on, the same issue also lists every open critical or high alert that has a published fix
+   (one row per lockfile and package, `AlertSelection`), so an alert is worked even when Dependabot opened no PR for it. A row is
+   listed even when a PR in the batch bumps the same package, because that PR may cover another folder or stop short of the fix;
+   the builder checks each row's lockfile after merging the PRs. An alert with no published fix is not filed: a session cannot fix it. If the alert list cannot
+   be read, only the PRs are filed. An alert that was in a batch that ended is never filed again unless its fixed version
+   moves; one whose issue closed with no recorded outcome waits 7 days (`alertsAlreadyFiled`). GitHub keeps an alert open until the
+   default branch has the fix, so without this each release gap would file it again. The issue is
+   filed with the trigger label and the production grant label (`prodGrantLabel`, default `approved for prod`) when the repo sets `dependencyPreApproved` (opt-in per repo, default off, so a newly onboarded repo needs a deliberate edit). Set to `"develop-only"`, it is filed with the trigger label and `dev-only` instead, so it builds and stays out of production. Renovate
    instead of Dependabot: `github.dependencyBranchPrefixes: ["renovate/"]`.
-   **A batch is its PRs at their head commits, and the repo record remembers what became of it** (`dependencyBatches`,
+   **A batch is its PRs at their head commits plus its alerts, and the repo record remembers what became of it** (`dependencyBatches`,
    `src/dependency-batch/`; foreman#230). A batch that ended is never filed again; a new Dependabot push is a new batch and is
    filed once; the same batch filed 3 times in 24 h is held and raised to the EM as `dependency-batch-loop`. When the implement
    session answers `landed` for a batch issue, the Foreman closes each Dependabot PR in the batch (`CodeHost.retireDependencyPR`,
@@ -160,28 +173,23 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
     `EM_GITHUB_TOKEN`, killed after 20 minutes, 40 for `rework-decision`). Kinds: skip, verify-held,
     verify-exhausted, verify-no-pr, revision-exhausted, revision-stalemate,
     needs-ruling, dead-zone, deploy-failed, release-gate, rework-decision, unrelated-error, dependency-batch-loop,
-    epic-ready-to-close, unlinked-fix, epic-decompose (`UNSTICK_KINDS`, `src/unstick.ts`; `divergence` is also listed but retired, never raised, since there is no shared
+    epic-ready-to-close, unlinked-fix, epic-decompose, corrective-chain, check-defect, stalled,
+    landed-changes-requested, unlinked-pr (`UNSTICK_KINDS`, `src/unstick.ts`; `divergence` is also listed but retired, never raised, since there is no shared
     branch to diverge). A hold with
     retries left is not called for. Outcomes
-    are kept in the issue's record (the repo's, for issue 0), keyed `<issue>:<kind>`: exit 0 `invoked` (a `release-gate` is delivered once per reason: never asked again, never given up on, never a stall; any other kind is a handoff: while the question stands it is called again after `backoff.handoff`, 10 minutes doubling, up to 3 recalls, then the escalation owner is told once), 2
-    `escalated` (no retry until the reason changes), 3 `declined`, `refused` (the EM's runner was out of tokens or rate-limited: no attempt spent, called again when the limit lifts, and the EM is not called for anything else until then), anything else
+    are kept in the issue's record (the repo's, for issue 0), keyed `<issue>:<kind>`: exit 0 `invoked` (a `release-gate` is delivered once per reason: never asked again, never given up on, never a stall; any other kind is a handoff: while the question stands it is called again after `backoff.handoff` (10 min, 30 min, 1.5 h, 4.5 h, 13.5 h, 24 h), up to 3 recalls, then the escalation owner is told once), 2
+    `escalated` (no retry until the reason changes), 3 `declined`, `refused` (the EM's runner was out of tokens or rate-limited: no attempt spent, called again when the limit lifts, and the EM is not called for anything else until then), `held` (Claude's policy block stopped the request: no attempt spent; the card is labelled `blocked` and commented once, and the question is asked again only when its reason changes or the label is removed), anything else
     `failed` (retried to 3 attempts, then re-armed on a 1 h to 24 h back-off, one call each; an exit 3 `unknown kind` rejection is `failed`, not `declined`). The Foreman never clears a block on exit 0 and
     never writes Paperclip; the EM releases the hold on GitHub and the unblock checks
     see it. A comment opening `**EM unstick` does not count as the issue changing.
-    Four kinds are not holds. `unrelated-error`: errors the SRE excluded from a verification
+    Several kinds are not holds. `unrelated-error`: errors the SRE excluded from a verification
     as not this release's never hold it; each distinct error signature is raised to the EM once, to route. `epic-ready-to-close`: an issue closed after its
     production verification that belongs to an epic tells the EM to close the epic if it was the
-    last open child. `dependency-batch-loop`: see Dependabot above. `unlinked-fix`: an issue that mentions a held verification but is not linked to it (see Implement). `epic-decompose`: an approved `epicRepo` epic with no child (docs/em-coordination.md §3). The kinds with no issue use
+    last open child. `dependency-batch-loop`: see Dependabot above. `unlinked-fix`: an issue that mentions a held verification but is not linked to it (see Implement). `epic-decompose`: an approved `epicRepo` epic with no child (docs/em-coordination.md §3). `corrective-chain`: a held verification with a third corrective issue; the Foreman builds no more correctives for it until the EM rules. `check-defect` (dark behind `FOREMAN_CHECK_DEFECT`): one verifier check deferred two different PRs; the EM files the defect and links the affected issues. `landed-changes-requested` (a notice, on unless `FOREMAN_LANDED_REVIEW=0`): commits reached the base branch without an approved PR and the Tech Lead's range review asked for changes. `stalled` (dark behind `FOREMAN_STALL_CLOCK`, `src/stall-clock.ts`): a stall open past 90 minutes. Detail: [em-coordination.md](em-coordination.md). The kinds with no issue use
     issue 0 and live in the repo's own record.
-11. **Skill Deliver** *(only on `syncOnly` human-lane repos)* — no Claude session, no PR, no label,
-    no comment. For each open `approved-for-human` issue it puts a skill-sync commit on
-    `feature/<N>-<slug>`, cut from fresh `origin/<base>`, for the person's direct-mode skill to
-    resume. Nothing happens when `origin/<base>` already carries the current skills.
-    See [skill-sync.md](skill-sync.md#human-lane-sync-only-repos).
-
 Other behaviour of the loop:
 
-- **Poll interval is configurable** — default 5 minutes (`pollIntervalMs`).
+- **Poll interval is configurable** — default 5 minutes (`pollIntervalMs`); a lane can poll on its own interval (`laneIntervalsMs`).
 - **Multi-repo** — one daemon manages many repos, each with its own skill paths and
   settings ([config-guide.md](config-guide.md#multi-repo-mode)).
 - **Persists state across restarts** — in the work source's records; it picks up where it
@@ -225,11 +233,10 @@ built-ins in the order above (verify only with `srePath`; release only with both
 { "stages": [
   { "type": "reconcile" }, { "type": "review" }, { "type": "verify" }, { "type": "promote" },
   { "type": "release" }, { "type": "revise" }, { "type": "implement" }, { "type": "branch-sync" },
-  { "type": "dependabot" }, { "type": "unstick" }, { "type": "skill-deliver" }
+  { "type": "dependabot" }, { "type": "unstick" }
 ] }
 ```
 
-`skill-deliver` runs only on `syncOnly` (human-lane) repos, which run nothing else ([skill-sync.md](skill-sync.md#human-lane-sync-only-repos)).
 Leave a built-in out and it never runs. Order matters only inside a lane: revise
 runs before implement in the build lane, promote before release in the release lane
 (so release acts on the PR promote just opened or updated), and a custom stage runs

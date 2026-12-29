@@ -65,7 +65,7 @@ export class ThreadNotes {
 
   constructor(
     private readonly env: PaperclipEnv,
-    private readonly index: Pick<IndexPort, "resolve" | "rowState">,
+    private readonly index: Pick<IndexPort, "resolve" | "rowState" | "write">,
     private readonly placement: Pick<PlacementPort, "move" | "clearBlock" | "rowStage">,
     private readonly lease: Pick<LeasePort, "recovery" | "trackSession" | "writeLease" | "syncAgentStatus">,
     private readonly holds: Holds,
@@ -204,7 +204,7 @@ export class ThreadNotes {
     const status = row.ok ? row.value?.status : undefined;
     const held = (["blocked", "done", "cancelled"] as const).map((b) => this.env.statusName(b));
     const sent = status && held.includes(status)
-      ? await this.env.safeCall("post note", () => this.env.client.updateIssue(id, { comment: body, status }, this.env.ownComment()), id)
+      ? ((await this.index.write(id, () => this.env.safeCall("post note", () => this.env.client.updateIssue(id, { comment: body, status }, this.env.ownComment()), id))) ?? { ok: false as const })
       : await this.env.safeCall("post note", () => this.env.client.createComment(id, body, this.env.ownComment()), id);
     if (sent.ok) this.lastNote.set(id, body);
   }

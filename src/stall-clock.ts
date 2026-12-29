@@ -23,8 +23,12 @@ export interface StallRecord {
   /** `${canonicalRepo}#${issue}:${cause}`; the issue is the record's own number, never 0. */
   id: string;
   cause: StallCause;
-  /** "owner/repo#N", non-empty, sorted. */
+  /** "owner/repo#N", non-empty: every card this stall owns, `held` and `covered` together. */
   affected: string[];
+  /** The cards the reporting phase last named as holding the wait, sorted. Absent on an older record: `affected`. */
+  held?: string[];
+  /** Cards waiting behind this stall that hold nothing (`nameAffected`); a re-report keeps them. */
+  covered?: string[];
   /** Non-empty: a role ("EM") or a GitHub login. */
   resolver: string;
   /** Non-empty; release stalls: "sign" | "dark-flag" | "revert". */
@@ -59,6 +63,12 @@ export interface StallReport {
   nextAction: string;
   resumptionCondition: string;
   evidence?: string;
+  /**
+   * The action is the stall's current instruction, not a detail of its first report (EM#4646: a release hold read as
+   * revert, then as re-review). A changed `nextAction` or `resumptionCondition` then replaces the standing one.
+   * Unset: the first report's instruction stands (a verify retry's per-check wording never re-raises).
+   */
+  supersede?: boolean;
 }
 
 export interface StallReportResult {
@@ -84,7 +94,7 @@ export const stallId = (repoConfig: RepoConfig, issue: number, cause: StallCause
 /** The reason the `stalled` call carries. No timestamp: one would change the dedupe key and re-ask the EM. */
 export function stallReason(r: StallRecord): string {
   // `episode` only from the second stall of a cause on: the receiver never reopens an answered reason, so a recurrence must differ.
-  return JSON.stringify({ stall: r.id, cause: r.cause, affected: r.affected, resolver: r.resolver, nextAction: r.nextAction, resumptionCondition: r.resumptionCondition, ...(r.episode && r.episode > 1 ? { episode: r.episode } : {}) });
+  return JSON.stringify({ stall: r.id, cause: r.cause, affected: r.held ?? r.affected, resolver: r.resolver, nextAction: r.nextAction, resumptionCondition: r.resumptionCondition, ...(r.episode && r.episode > 1 ? { episode: r.episode } : {}) });
 }
 
 /** Working reads (sweep, report, the measurement read) see only unresolved stalls. Pure. */
@@ -97,16 +107,17 @@ const blank = (s: unknown): boolean => typeof s !== "string" || s.trim() === "";
 
 function openRecord(repoConfig: RepoConfig, r: StallReport, affected: string[]): StallRecord {
   return {
-    id: stallId(repoConfig, r.issue, r.cause), cause: r.cause, affected, resolver: r.resolver, nextAction: r.nextAction,
+    id: stallId(repoConfig, r.issue, r.cause), cause: r.cause, affected, held: affected, resolver: r.resolver, nextAction: r.nextAction,
     resumptionCondition: r.resumptionCondition, state: "open", startedAt: new Date(Date.parse(r.eventAt)).toISOString(),
     escalatedAt: null, undeliveredSince: null, resolvedAt: null, lastNotifiedAt: null, evidence: r.evidence ? [r.evidence] : [],
   };
 }
 
 /**
- * Record a stall, or keep the one standing for (issue, cause). A standing unresolved key updates `affected`,
- * `evidence` and `lastNotifiedAt` only: the start is never re-stamped, so a retry, restart or relabel never resets
- * the clock. A resolved key is replaced by a new record. Rejects (throws), writing nothing, on an empty field, an
+ * Record a stall, or keep the one standing for (issue, cause). A standing unresolved key updates `held`
+ * (`r.affected`; the `covered` cards stay in `affected`), `evidence` and `lastNotifiedAt`; the start is never re-stamped, so a retry, restart or relabel never resets the
+ * clock. With `supersede`, a changed `nextAction` or `resumptionCondition` replaces the standing one and reopens an
+ * escalated stall, dropping its hand-off so the next sweep raises the new instruction. A resolved key is replaced by a new record. Rejects (throws), writing nothing, on an empty field, an
  * issue below 1 or an `eventAt` that does not parse. Flag off: nothing is written and `created` is false.
  * Callers invoke it BEFORE charging an attempt; a stall charges none.
  */
@@ -123,7 +134,15 @@ export async function report(rt: ForemanRuntime, repoConfig: RepoConfig, r: Stal
     const standing = stalls[r.cause];
     if (standing && standing.state !== "resolved") {
       const evidence = r.evidence && !standing.evidence.includes(r.evidence) ? [...standing.evidence, r.evidence] : standing.evidence;
-      const next: StallRecord = { ...standing, affected, evidence, lastNotifiedAt: r.eventAt };
+      const all = standing.covered ? [...new Set([...affected, ...standing.covered])] : affected;
+      let next: StallRecord = { ...standing, affected: all, held: affected, evidence, lastNotifiedAt: r.eventAt };
+      if (r.supersede && (standing.nextAction !== r.nextAction || standing.resumptionCondition !== r.resumptionCondition)) {
+        // The same stall now needs a different action (EM#4646: revert became re-review). Keep its start, so the clock
+        // never resets, but replace the instruction: back to open and the old hand-off dropped, so the next sweep
+        // raises the new one at once instead of leaving the obsolete action as the EM's only word.
+        next = { ...next, nextAction: r.nextAction, resumptionCondition: r.resumptionCondition, state: "open", escalatedAt: null, undeliveredSince: null };
+        dropEscalation(d, r.issue, r.cause);
+      }
       stalls[r.cause] = next;
       result = { record: next, created: false };
     } else {
@@ -137,6 +156,28 @@ export async function report(rt: ForemanRuntime, repoConfig: RepoConfig, r: Stal
   });
   if (!ok || !result) throw new Error(`stall report: the record of #${r.issue} could not be read or saved`);
   return result;
+}
+
+/**
+ * Name `refs` as covered by the unresolved (issue, cause) stall, in one write. The clock, evidence, state and
+ * notification stamp are untouched. Resolves `true` when the stall stands and now names them, `false` when there is
+ * no unresolved stall or the record could not be read or saved. Flag off: nothing is written.
+ */
+export async function nameAffected(rt: ForemanRuntime, repoConfig: RepoConfig, issue: number, cause: StallCause, refs: readonly string[]): Promise<boolean> {
+  if (!stallClockEnabled()) return false;
+  let named = false;
+  const ok = await rt.records.updateIssueRecord(repoConfig, issue, (d) => {
+    const standing = d.stalls?.[cause];
+    if (!standing || standing.state === "resolved") return;
+    d.stalls = { ...d.stalls, [cause]: {
+      ...standing,
+      held: standing.held ?? standing.affected,
+      covered: [...new Set([...(standing.covered ?? []), ...refs])],
+      affected: [...new Set([...standing.affected, ...refs])],
+    } };
+    named = true;
+  });
+  return ok && named;
 }
 
 /**

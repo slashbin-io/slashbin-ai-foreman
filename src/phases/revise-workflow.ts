@@ -8,6 +8,7 @@ import { REVISION_NO_COMMIT, extractStreamResult, type RevisionResult } from "..
 import { declaredNoCommitV1, sessionResultV1 } from "../session/result-v1.js";
 import { recordContractPath } from "../contract/usage.js";
 import { amendRevisedPrBody, bodySyncFor } from "../pr-body.js";
+import { reviewBarForSession } from "../review-bar.js";
 import { IMAGE_HANDLING_INSTRUCTIONS, readOverlay, skillInstruction } from "./workflow-prompt.js";
 
 /**
@@ -94,6 +95,11 @@ Work autonomously. Do not ask questions.`;
   }
 
   if (overlay.ok) prompt += overlay.text;
+
+  // EM#1718 wave 3b: the builder meets the bar the Tech Lead applies. Fail closed.
+  const bar = await reviewBarForSession(config.githubRepo, "revise", logger);
+  if (!bar.ok) return { success: false, error: bar.error };
+  prompt += bar.text;
 
   const transcriptPath = phaseTranscriptPath("revise", config.name);
   logger.info(`Transcript: ${transcriptPath}`);

@@ -203,6 +203,42 @@ test("boot and health sit under dev verification; no in-session step needs a dat
   assert.doesNotMatch(automated, /starts|health/i, "the session's automated checks do not claim a boot");
 });
 
+test("a repo with no health route or no test script still has checks it can pass (foreman#295)", () => {
+  const { body } = buildDependencyBatchIssue("develop", changes);
+  const dev = body.slice(body.indexOf("### Dev verification"), body.indexOf("### Human validation"));
+  const lines = dev.split("\n").filter((l) => l.startsWith("- "));
+  assert.equal(lines.length, 4, "one line per way a repo runs");
+  assert.match(dev, /one line that matches how the registry says/);
+  assert.match(lines[0], /serves HTTP.*health route/);
+  assert.match(lines[1], /cron or a worker/);
+  assert.match(lines[1], /never trigger a run/);
+  assert.match(lines[2], /serves HTTP but has no develop deploy/); // a scaffolded service with a prod deploy only
+  assert.match(lines[2], /scratch copy of the merge commit/);
+  assert.match(lines[2], /loopback with no secret and no datastore/);
+  assert.match(lines[2], /missing dev service or project id is not a failure/);
+  assert.match(lines[3], /published library/);
+  assert.match(lines[3], /Publish nothing/);
+  for (const line of lines.slice(1)) assert.doesNotMatch(line, /health route/);
+  assert.equal(body.split("health route").length - 1, 1, "the health route is asked for only where one exists");
+});
+
+test("instructions, Acceptance and library verification agree on every script-availability class (foreman#295)", () => {
+  const { body } = buildDependencyBatchIssue("develop", changes);
+  const step = body.split("\n").find((l) => /^\d+\. Run the repo's test suite/.test(l)) ?? "";
+  const check = body.split("\n").find((l) => l.startsWith("- The repo's test suite passes")) ?? "";
+  const classes = [
+    ["declares a test script", /test suite when .*declares a `test` script/, /test suite passes when it declares a test script/],
+    ["type check only", /otherwise run its type check when it has one/, /otherwise its type check passes when it has one/],
+    ["neither", /when it has neither, skip this step/, /with neither, this check is not applicable and is not a failure/],
+  ];
+  for (const [name, inStep, inCheck] of classes) {
+    assert.match(step, inStep, `Required Changes: ${name}`);
+    assert.match(check, inCheck, `Acceptance: ${name}`);
+  }
+  assert.match(step, /A missing script is never a failure/);
+  assert.match(body, /automated checks above that apply to this repo pass/);
+});
+
 test("an environment gap is not an update failure: a PR is dropped only when a step that can run here fails", () => {
   const { body } = buildDependencyBatchIssue("develop", changes);
   assert.match(body, /environment gap, not an update failure/);

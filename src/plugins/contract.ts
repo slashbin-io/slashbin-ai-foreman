@@ -112,13 +112,6 @@ export type LandedReview =
   /** No verdict for this range (it could not run, a usage error, a failed write, a timeout, a trailer for another range): ask again later. */
   | { kind: "retry"; reason: string };
 
-/** The outcome of one review-only head offer: `done` the review ran; `retry` nothing was written; `refused`/`failed` it did not complete. */
-export type HeadReview =
-  | { kind: "done" }
-  | { kind: "retry"; reason: string }
-  | { kind: "refused"; reason: string }
-  | { kind: "failed"; reason: string };
-
 export interface Reviewer {
   /**
    * Review (and merge) one PR. `noMerge` approves and stops; `mergeApprovedSha`
@@ -145,14 +138,6 @@ export interface Reviewer {
     repo: RepoConfig, config: AgentConfig, from: string, to: string, logger: Logger,
     abortSignal?: AbortSignal, transcriptPath?: string,
   ): Promise<LandedReview>;
-  /**
-   * Start a review-only review of PR `pr` at exactly `sha` (never merges). The reviewer writes the head's status
-   * itself; the caller writes none. Optional: a reviewer without it cannot serve a review-only repo.
-   */
-  reviewHead?(
-    repo: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger,
-    abortSignal?: AbortSignal, transcriptPath?: string,
-  ): Promise<HeadReview>;
 }
 
 /** Errors a verifier excluded from a verification, with the evidence links beside them. */
@@ -231,6 +216,8 @@ export interface Deployer {
   ): Promise<DeployResult>;
   /** Optional: the read-only production-prerequisites preview of release PR `pr` at `sha`, run while it waits on sign-off. Never rejects. */
   previewPrerequisites?(repo: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger, abortSignal?: AbortSignal): Promise<PreviewResult>;
+  /** Optional: when the deployer's own code last changed on this host (epoch ms), or null when that cannot be told. Never rejects. */
+  codeChangedAt?(config: AgentConfig): Promise<number | null>;
 }
 
 export interface QaRunner {
@@ -268,6 +255,12 @@ export type UnstickOutcome =
   /** It escalated to a person; no retry until the reason changes. */
   | { kind: "escalated"; detail: string }
   | { kind: "declined"; detail: string }
+  /**
+   * Claude's safety layer blocked the request (a policy block, src/refusal.ts). Spends no attempt and changes no recall
+   * count; the same question is not asked again until its reason changes or a person removes its entry. The card is
+   * labelled blocked and told why.
+   */
+  | { kind: "held"; detail: string }
   /** Anything else (error, timeout, not configured): retried up to the attempt cap. */
   | { kind: "failed"; detail: string }
   /**
@@ -317,7 +310,7 @@ export interface Unsticker {
    * The epics the EM says are due for a breakdown (open, `approved`, no child), oldest approval first. Null when it
    * could not be read; never throws. The "no child" test is the EM's own (`epic-coverage.mjs`), never copied here.
    */
-  epicDecompose?(config: AgentConfig, logger: Logger): Promise<readonly { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number }[] | null>;
+  epicDecompose?(config: AgentConfig, logger: Logger): Promise<readonly { epic: number; approvedAt: string; after?: string; afterClosedAt?: string; requeue?: number; stalled?: boolean }[] | null>;
   /**
    * The kinds the receiver says it accepts, published by the receiver itself so the sender's list is checked against
    * it and never kept as a second copy (foreman#232). Null when it could not be read; never throws.

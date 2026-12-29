@@ -68,8 +68,8 @@ export interface PrCommit {
  */
 function issuesNamed(headline: string, body: string, strict: boolean, suffixInHeadline: boolean): number[] {
   const keywordRe = strict
-    ? /\b(?:closes?|fixes?|resolves?)\s*:?\s*#(\d+)/gi
-    : /\b(?:related\s+to|closes?|fixes?|resolves?|refs?|see)\s*:?\s*#(\d+)/gi;
+    ? /\b(?:closes?|fix(?:es)?|resolves?)\s*:?\s*#(\d+)/gi
+    : /\b(?:related\s+to|closes?|fix(?:es)?|resolves?|refs?|see)\s*:?\s*#(\d+)/gi;
   const found = new Set<number>();
   for (const m of `${headline}\n${body}`.matchAll(keywordRe)) found.add(parseInt(m[1], 10));
   if (suffixInHeadline) for (const m of headline.matchAll(/\(#(\d+)\)/g)) found.add(parseInt(m[1], 10));

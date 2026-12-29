@@ -7,11 +7,11 @@ import type { SessionEvent, SessionReport } from "../adapters.js";
 import { emit, advance, wantsSessionReports } from "../work-source.js";
 import { revisePRFeedback } from "./revise-workflow.js";
 import { latestQaFailLines, qaBeforeMergeApplies, qaRerunVoidsHead, trustedQaComments } from "../qa-report.js";
-import { isUpstreamBlocked, tryAcquire, reportRunResult } from "../upstream-backoff.js";
+import { isUpstreamBlocked, tryAcquire, reportRefusal } from "../upstream-backoff.js";
 import { runnerName } from "../refusal.js";
 import { type BlockKind } from "../unblock.js";
 import { MAX_CONSECUTIVE_NO_COMMIT, noCommitCount, isUnconfirmed, stalemateHead, rulingAnswersStalemate } from "../no-commit-streak.js";
-import { CycleEvent, REVIEW_ROUNDS_ALERT, activeRuns, itemOf, pausedByBlockedLabel, prReport, releaseIfResolved, stoppedReason } from "./common.js";
+import { CycleEvent, REVIEW_ROUNDS_ALERT, activeRuns, itemOf, pausedByBlockedLabel, prReport, releaseIfResolved, stoppedReason, holdPolicyBlocked } from "./common.js";
 import { reportLaunchThrew } from "./implement.js";
 import { codeHost } from "../plugins/registry.js";
 import type { PendingRevisionInfo } from "../code-host.js";
@@ -46,11 +46,12 @@ export async function tryRevision(
   // implement is gated on "no pending revision", so #412 could not build either.
   // Clearing `pr pending actions` for one pass now resets it, as the comment on
   // `rt.memory.revisionEscalated` always claimed.
-  const pending = await codeHost().findPendingRevisions(repoConfig, revLogger);
+  let pending = await codeHost().findPendingRevisions(repoConfig, revLogger);
   if (!pending) {
     if (failures > 0) rt.memory.revisionFailureCount.set(repoName, 0);
     rt.memory.revisionEscalated.delete(repoName);
     rt.memory.revisionStoppedHead.delete(repoName);
+    rt.memory.revisionExhaustedAt.delete(repoName);
     await forgetClosedPrStreaks(rt, repoConfig, revLogger);
     return null;
   }
@@ -60,6 +61,35 @@ export async function tryRevision(
   if (!headBranch || !isForemanOwnedHead(repoConfig, headBranch)) {
     revLogger.debug(`Skipping ${repoName} revision — PR #${prNumber} head "${headBranch}" is not Foreman-owned`);
     return null;
+  }
+
+  // `trustedActors` gates every code-writing admission the way implement does, against the issues THIS PR links to
+  // (findOpenFeaturePR's reading, the one implement uses), never the pending issue the queue happened to pick
+  // (review-queue pairs a pending issue with the first open Foreman PR without checking they are related). With a list
+  // set that linked set is the ONE issue set the whole phase uses: session items, revision context, preflight,
+  // lifecycle transitions and the returned issues. The PR's own number is never an issue (a `(#N)` suffix or a `See #N`
+  // naming the PR itself), nor is any other PR a reference names (`See #69`, `(#69)`). No link, an unreadable link, or any linked issue whose author or latest approver is unlisted
+  // or unreadable starts no session. A definite refusal is explained once on the issue.
+  if (repoConfig.trustedActors?.length) {
+    let untrusted: number[] | null = null;
+    let linkedSet: number[] = [];
+    let why = "its linked issues could not be established";
+    try {
+      const linked = await codeHost().findOpenFeaturePR(repoConfig, [headBranch]);
+      if (linked && linked.number === prNumber) {
+        // References to this PR or to other PRs are not issues: only actual issues are authorized and acted on.
+        linkedSet = await codeHost().issuesAmong(repoConfig, linked.issueNumbers.filter((n) => n !== prNumber));
+        if (linkedSet.length > 0) {
+          untrusted = await codeHost().untrustedAmong(repoConfig, linkedSet);
+          why = `${untrusted.map((n) => `#${n}`).join(", ")} not filed and approved by a trustedActors account (or unreadable)`;
+        }
+      }
+    } catch { /* unreadable: refuse */ }
+    if (untrusted === null || untrusted.length > 0) {
+      revLogger.info(`PR #${prNumber}: no revise session, ${why}`);
+      return null;
+    }
+    pending = { ...pending, issueNumbers: linkedSet };
   }
 
   // The EM's `blocked` label on the PR's issue pauses revise (docs/em-coordination.md §1).
@@ -81,6 +111,7 @@ export async function tryRevision(
     if (rerun) {
       revLogger.warn(`PR #${prNumber} has an EM QA re-run newer than every QA Report for ${head.slice(0, 7)} — returning it to review for QA, no revise session`);
       rt.memory.revisionStoppedHead.delete(repoName);
+      rt.memory.revisionExhaustedAt.delete(repoName);
       rt.memory.revisionEscalated.delete(repoName);
       await rt.streaks.clear(repoConfig, prNumber);
       for (const n of pending.issueNumbers) await advance(rt, itemOf(repoConfig, n), "qaRerunRevise", repoConfig, revLogger);
@@ -98,20 +129,25 @@ export async function tryRevision(
   }
   let streak = read.streak;
   const stoppedAt = rt.memory.revisionStoppedHead.get(repoName) ?? stalemateHead(streak);
-  if (stoppedAt !== undefined) {
-    const kind: BlockKind = failures >= maxFailures ? "revision-exhausted" : "revision-stalemate";
-    // An EM scope ruling posted after the stalemate's last no-commit round answers it like a push does: the
-    // reviser gets one more session against the ruling. A ruling older than that round was already answered,
-    // so it never releases again (no loop). Legacy streaks carry no time: the newest review stands in for it,
-    // and with no review either, any ruling answers it.
+  const exhausted = failures >= maxFailures;
+  if (stoppedAt !== undefined || exhausted) {
+    const kind: BlockKind = exhausted ? "revision-exhausted" : "revision-stalemate";
+    // An EM scope ruling posted after the hold answers it like a push does: the reviser gets one more session
+    // against the ruling. For a stalemate the hold is its last no-commit round; for exhausted retries it is when
+    // they ran out (EM#3983: the ruling reached the PR, but this read ran only for a stalemate, so an exhausted
+    // hold on an unchanged head never released). A ruling older than the hold was already answered, so it never
+    // releases again (no loop). Legacy streaks carry no time: the newest review stands in for it, and with no
+    // review either, any ruling answers it.
     let rulingPosted: boolean | undefined;
-    if (kind === "revision-stalemate" && streak) {
+    if (exhausted || streak) {
       const r = await codeHost().readRulingState(repoConfig.githubRepo, prNumber, repoConfig.repoPath, revLogger);
-      const since = streak.at ?? r.latestReviewAt;
+      const since = exhausted ? (rt.memory.revisionExhaustedAt.get(repoName) ?? r.latestReviewAt) : (streak?.at ?? r.latestReviewAt);
       rulingPosted = rulingAnswersStalemate(r.rulingAt, since);
     }
-    if (await releaseIfResolved(rt, kind, { prHeadMoved: head ? head !== stoppedAt : undefined, rulingPosted }, pending.issueNumbers, repoConfig, revLogger)) {
+    const prHeadMoved = head && stoppedAt !== undefined ? head !== stoppedAt : undefined;
+    if (await releaseIfResolved(rt, kind, { prHeadMoved, rulingPosted }, pending.issueNumbers, repoConfig, revLogger)) {
       rt.memory.revisionStoppedHead.delete(repoName);
+      rt.memory.revisionExhaustedAt.delete(repoName);
       rt.memory.revisionFailureCount.set(repoName, 0);
       rt.memory.revisionEscalated.delete(repoName);
       if (streak && await rt.streaks.clear(repoConfig, prNumber)) streak = undefined;
@@ -212,7 +248,7 @@ export async function tryRevision(
       rt.trust, repoConfig, revLogger, runAbort.signal,
       pending.pr.number, pending.issueNumbers, qaFeedback, beforeSha, headBranch,
     ).catch(reportLaunchThrew);
-    reportRunResult(runnerName(), !!result.upstreamLimit, result.upstreamLimit?.reason, result.upstreamLimit?.resetAtMs);
+    reportRefusal(runnerName(), result.upstreamLimit);
     ended = result.success
       ? { status: "finished", outcome: result.noCommit ? "noWork" : "completed", detail: result.noCommit ? `no commit: ${result.noCommitReason ?? "branch already correct"}` : "changes pushed, back to review" }
       : { status: "failed", outcome: "failed", detail: result.upstreamLimit ? `upstream limit: ${result.upstreamLimit.reason}` : result.error || "unknown" };
@@ -287,6 +323,7 @@ export async function tryRevision(
         revLogger.error(why);
         rt.memory.revisionFailureCount.set(repoName, maxFailures);
         rt.memory.revisionEscalated.add(repoName);
+        rt.memory.revisionExhaustedAt.set(repoName, new Date().toISOString());
         const stoppedHead = pending.pr.headRefOid;
         if (stoppedHead) rt.memory.revisionStoppedHead.set(repoName, stoppedHead);
         events.push({ message: `${repoConfig.githubRepo} PR #${pending.pr.number}: ${why}`, level: "error" });
@@ -298,6 +335,7 @@ export async function tryRevision(
       // The card still goes to Blocked: the work has stopped, and the board says why.
       if (result.upstreamLimit || isUpstreamBlocked("github")) {
         const why = stoppedReason(`Revision of PR #${pending.pr.number}`, result, isUpstreamBlocked("github"));
+        await holdPolicyBlocked(repoConfig, pending.issueNumbers, result.upstreamLimit, revLogger);
         for (const n of pending.issueNumbers) await emit(rt, { kind: "blocked", item: itemOf(repoConfig, n), reason: why }, repoConfig, revLogger);
         return null;
       }
@@ -315,6 +353,7 @@ export async function tryRevision(
       // only discovered by someone thinking to look.
       if (newCount >= maxFailures && !rt.memory.revisionEscalated.has(repoName)) {
         rt.memory.revisionEscalated.add(repoName);
+        rt.memory.revisionExhaustedAt.set(repoName, new Date().toISOString());
         const issues = pending.issueNumbers.map((n) => `#${n}`).join(", ");
         revLogger.error(
           `Revision retries exhausted on PR #${pending.pr.number} — no further attempts will be made ` +

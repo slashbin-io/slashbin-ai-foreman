@@ -63,7 +63,7 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + "\\n");
 if (argv[0] === "decompose-candidates") console.log(fs.readFileSync(${JSON.stringify(join(em, "due.json"))}, "utf8"));
 else console.log("acted");`);
   const host = { name: "host", githubRepo: "o/host", repoPath: join(em, "no-such-clone"), lifecycleLabels: {}, epicRefLabel: LABEL, epicRepo: "o/epics" };
-  const config = { emRepoPath: em, sessionEnv: [], repos: [{ name: "sync", syncOnly: true }, host], epicRepo: "o/epics", backoff: { verifyRetry: { maxAttempts: 3 } } };
+  const config = { emRepoPath: em, sessionEnv: [], repos: [host], epicRepo: "o/epics", backoff: { verifyRetry: { maxAttempts: 3 } } };
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   const unsticks = () => calls().filter((a) => a[0] === "unstick");
 
@@ -120,4 +120,29 @@ test("an escalated epic whose card was cleared is a new question (requeue), neve
   // the card left blocked: the EM lists it with requeue 1, and it is dispatched once
   assert.equal(nextDecompose([R], t(tagged(A, "escalated")), LABEL).dedupeKey, decomposeTag(R));
   assert.equal(nextDecompose([R], t(tagged(A, "escalated"), tagged(R, "invoked")), LABEL), null);
+});
+
+const STALE = { epic: 9, approvedAt: "2026-10-01T00:00:00Z", after: "o/svc#40, untouched since 2026-11-25T10:00:00Z: build or finish it", afterClosedAt: "2026-11-27T10:00:00Z", stalled: true };
+
+test("a stalled card is asked about as that card, in the words the EM parses", () => {
+  const { reason } = epicDecomposeAlert("engineering-manager", STALE);
+  assert.ok(reason.includes(`last filed child: ${STALE.after}`));
+  // the EM's own two parses (bin/em.mjs EPIC_REF and AFTER_REF) and its kind test
+  assert.equal(/\bengineering-manager #(\d+)/i.exec(reason)[1], "9");
+  assert.equal(/last filed child: ([\w.-]+\/[\w.-]+#\d+)/i.exec(reason)[1], "o/svc#40");
+  assert.ok(reason.includes(", untouched since "));
+  assert.match(reason, /Move that card; do not break the epic down/);
+  assert.doesNotMatch(reason, /every child it has is closed|\/decompose-epic/);
+});
+
+test("stalled cards come after every breakdown, each group oldest approval first", () => {
+  const old = { ...STALE, epic: 8, approvedAt: "2026-09-01T00:00:00Z" };
+  const due = [STALE, B, old, A];
+  const table = {};
+  const order = [];
+  for (let alert; (alert = nextDecompose(due, table, LABEL)); ) {
+    order.push(Number(alert.dedupeKey.split("-")[0]));
+    table[`0:epic-decompose:${alert.dedupeKey}`] = { issue: 0, kind: "epic-decompose", status: "invoked", attempts: 1, tag: alert.dedupeKey };
+  }
+  assert.deepEqual(order, [11, 12, 8, 9]);
 });

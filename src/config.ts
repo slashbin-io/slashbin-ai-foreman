@@ -89,21 +89,28 @@ const repoEntrySchema = z.object({
   reviewEnabled: z.boolean().optional(),
   // Per-repo reviewer identity; falls back to the global value.
   reviewerLogin: z.string().optional(),
-  // Owner standing authorization: file this repo's dependency batch issue
-  // already carrying the trigger label and the production grant label
-  // (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files
-  // the batch unapproved, and nothing builds until a person approves it.
-  dependencyPreApproved: z.boolean().optional(),
+  // Owner standing authorization for this repo's dependency batch issue. true: file it
+  // already carrying the trigger label and the production grant label (`prodGrantLabel`).
+  // "develop-only": file it with the trigger label and `dev-only`, so it builds and stays
+  // out of production. Opt-in per repo, default OFF: the batch is filed unapproved, and
+  // nothing builds until a person approves it.
+  dependencyPreApproved: z.union([z.boolean(), z.literal("develop-only")]).optional(),
+  // GitHub logins (case-insensitive) whose `approved` label counts on this repo. Unset or empty: any actor's does.
+  trustedActors: z.array(z.string().min(1)).optional(),
   // The skills this repo's copy follows when skillSync is on, in place of
   // skillSync.skills. [] opts the repo out of skill sync.
   skillSyncSkills: z.array(z.string()).optional(),
-  // Golden skills a human-lane delivery removes from this repo (the Foreman-only skills, once no
-  // Foreman builder serves it). A skill this repo also selects is never removed.
-  skillSyncRemove: z.array(z.string()).optional(),
-  // A human-lane repo (registry lane `human`): the Foreman does not implement, review, revise,
-  // release or label anything there. It only delivers the golden skills, per `approved-for-human`
-  // issue, as a `feature/<N>-<slug>` branch the person's direct-mode session resumes. Needs skillSync.
-  syncOnly: z.boolean().optional(),
+  // RETIRED and refused: a human-lane repo (registry lane `human`) is not a Foreman repo. The key is
+  // read only so a leftover entry fails config load (see the refinement below) instead of being dropped.
+  syncOnly: z.unknown().optional(),
+}).superRefine((entry, ctx) => {
+  if (entry.syncOnly !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["syncOnly"],
+      message: `repo "${entry.name}": \`syncOnly\` is no longer supported. Human-lane repos are not Foreman repos: remove this entry from the config.`,
+    });
+  }
 });
 
 export const configSchema = z.object({
@@ -137,8 +144,9 @@ export const configSchema = z.object({
   skillOverlayPath: z.string().optional(),
   // The same, for the revise prompt.
   revisionSkillOverlayPath: z.string().optional(),
-  // A full custom prompt template in place of the built-in one (docs/skills.md "Prompt
-  // template variables"). The Foreman adds nothing to it.
+  // A full custom implement prompt in place of the built-in one, sent as written with no
+  // placeholder substitution (docs/skills.md "Prompt template variables"). The overlay, review
+  // bar and branch protocols are still appended.
   prompt: z.string().optional(),
 
   // --- Multi-repo ---
@@ -156,7 +164,7 @@ export const configSchema = z.object({
   pollIntervalMs: z.coerce.number().int().positive().default(300_000),
   // A poll interval of its own for named lanes, in milliseconds, keyed by lane name
   // (`reconcile`, `review`, `verify`, `release`, `build`, `branch-sync`, `dependabot`,
-  // `unstick`, `skill-deliver`, or a custom stage's id). A lane not listed polls on
+  // `unstick`, or a custom stage's id). A lane not listed polls on
   // `pollIntervalMs`, so an existing config changes nothing. Slow a lane whose work
   // changes rarely (branch sync, dependabot) to spend fewer GitHub calls while idle;
   // the lanes that start sessions keep the short interval. Additive + OSS-safe.
@@ -178,7 +186,7 @@ export const configSchema = z.object({
     // Lanes that skip a pass for a quiet repo until its forced check. Only lanes whose
     // work is a function of GitHub's state belong here: `branch-sync` and `dependabot`
     // by default. A lane that acts on the clock (verify and release back-offs, unstick)
-    // or on local files (skill-deliver) should not be listed.
+    // should not be listed.
     lanes: z.array(z.string().min(1)).default(["branch-sync", "dependabot"]),
   }).prefault({}),
   // RETIRED, ignored. It capped how many repos ran their serial pass at once;
@@ -442,6 +450,8 @@ export const configSchema = z.object({
   // so a missing login can suppress a review but never loop one. Per-repo
   // override supported.
   reviewerLogin: z.string().optional(),
+  // Fleet default for the per-repo `trustedActors`; a repo's own list replaces it. Unset or empty: any actor's counts.
+  trustedActors: z.array(z.string().min(1)).optional(),
 
   // --- Pipeline ---
 
@@ -455,7 +465,7 @@ export const configSchema = z.object({
   // (src/lanes.ts): revise+implement form the `build` lane, promote+release the
   // `release` lane, every other built-in a lane of its own, and each (repo, lane)
   // pair polls on its own loop. Order matters only inside a lane. Omitted, it is
-  // the eleven built-ins in order; `release` runs only when both srePath and
+  // the ten built-ins in order; `release` runs only when both srePath and
   // techLeadPath are set and is skipped with a startup warning otherwise. Listing
   // `release` explicitly without both is refused at startup. A custom stage is
   // `{ id, skillPath }`: one Claude session on that skill, in the lane of the
@@ -496,9 +506,11 @@ export const configSchema = z.object({
   // --- Dependabot ---
   // The Dependabot stage's selection. Global, like `github`. `securityOnly` (default
   // true) batches and lands only security updates: a Dependabot PR is one iff a
-  // package it bumps has an OPEN Dependabot alert on the repo. Other version-update PRs
-  // are left alone (not batched, merged or closed). When the alerts API cannot be read
-  // (404 with alerts disabled, a network error) the cycle batches nothing. Set
+  // package it bumps has an OPEN Dependabot alert on the repo. Other version-update
+  // PRs are left alone (not batched, merged or closed). It also puts open critical
+  // and high alerts that have a published fix into the same issue
+  // (docs/pipeline.md, stage 9). When the alerts API cannot be read (404 with alerts
+  // disabled, a network error) the cycle batches nothing. Set
   // `{ "securityOnly": false }` to batch every Dependabot PR.
   dependabot: z.object({
     // Batch and land only security updates: a Dependabot PR is one iff a package it
@@ -558,6 +570,12 @@ export function defaultLifecycleLabels(): LifecycleLabels {
   return Object.freeze(lifecycleLabelsSchema.parse({}));
 }
 
+/** The label that keeps an issue's work out of production, whatever grant it also carries. */
+export const DEV_ONLY_LABEL = "dev-only";
+
+/** What a repo's dependency batches are authorized to do: build and release, build only, or neither. */
+export type DependencyPreApproval = boolean | "develop-only";
+
 /**
  * Fully resolved per-repo config. Contains both repo-specific settings and
  * global settings, so downstream functions only need this one type.
@@ -599,7 +617,9 @@ export interface RepoConfig {
   /** Reviewer login for the freshness guard (per-repo, else global). */
   reviewerLogin?: string;
   // File the dependency batch issue pre-approved. Per-repo opt-in, default false.
-  dependencyPreApproved: boolean;
+  dependencyPreApproved: DependencyPreApproval;
+  /** Logins whose `approved` label counts here (case-insensitive); undefined or empty: any actor's. */
+  trustedActors?: readonly string[];
   /** The fleet-wide Dependabot selection — the global value. */
   dependabot: DependabotConfig;
   /** The metrics observer's settings — the global value. */
@@ -608,10 +628,6 @@ export interface RepoConfig {
   otel: OtelConfig;
   /** This repo's own skill-sync list; undefined follows skillSync.skills, [] opts out. */
   skillSyncSkills?: readonly string[];
-  /** Golden skills a human-lane delivery removes from this repo. */
-  skillSyncRemove?: readonly string[];
-  /** Sync-only (human lane): only the `skill-deliver` stage runs here; see the repo schema. */
-  syncOnly?: boolean;
   /** The fleet-wide lifecycle labels — the global value, never a per-repo one. */
   lifecycleLabels: LifecycleLabels;
   /** The fleet-wide GitHub conventions (`github` block) — the global value. */
@@ -708,7 +724,7 @@ export interface AgentConfig {
   reviewLabelReconcile: boolean;
   lifecycleLabels: LifecycleLabels;
   github: GithubConventions;
-  /** The stages each repo pass runs, in order. Defaults to the eleven built-ins. */
+  /** The stages each repo pass runs, in order. Defaults to the ten built-ins. */
   stages: readonly StageEntry[];
   /** The work-source plugin's id (default `github`). Optional so a hand-built test config means the default. */
   workSource?: string;
@@ -785,11 +801,13 @@ function inferGithubRepo(repoPath: string): string | undefined {
  * label. The one selection rule — onboarding, `npm run labels:install` and
  * `npm run doctor` all read it from here.
  */
-export function requiredLabels(repo: Pick<RepoConfig, "triggerLabel" | "lifecycleLabels" | "github" | "prodGrantLabel"> & { dependencyPreApproved?: boolean }): string[] {
+export function requiredLabels(repo: Pick<RepoConfig, "triggerLabel" | "lifecycleLabels" | "github" | "prodGrantLabel"> & { dependencyPreApproved?: DependencyPreApproval }): string[] {
   // The production grant label is not a lifecycle label (lifecycle labels get stripped as an issue moves);
   // a pre-approved repo files its dependency batches carrying it, and gh refuses a label that does not exist.
-  const grant = repo.dependencyPreApproved ? [repo.prodGrantLabel] : [];
-  return [...new Set([repo.triggerLabel, ...Object.values(repo.lifecycleLabels), repo.github.blockedLabel, ...grant])];
+  // A develop-only repo files them carrying the hold label instead.
+  const batch = repo.dependencyPreApproved === true ? [repo.prodGrantLabel]
+    : repo.dependencyPreApproved === "develop-only" ? [DEV_ONLY_LABEL] : [];
+  return [...new Set([repo.triggerLabel, ...Object.values(repo.lifecycleLabels), repo.github.blockedLabel, ...batch])];
 }
 
 /** True when the unstick stage can run: an enabled unstick plugin (the EM: `emRepoPath`). Independent of `paperclip.enabled`. */
@@ -925,6 +943,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     reviewMaxDurationMs: process.env.AI_AGENT_REVIEW_MAX_DURATION_MS ?? fileConfig.reviewMaxDurationMs,
     reviewAllowedTools: fileConfig.reviewAllowedTools,
     reviewerLogin: fileConfig.reviewerLogin,
+    trustedActors: fileConfig.trustedActors,
     reviewLabelReconcile: process.env.AI_AGENT_REVIEW_LABEL_RECONCILE ?? fileConfig.reviewLabelReconcile,
     lifecycleLabels: fileConfig.lifecycleLabels,
     stages: fileConfig.stages,
@@ -1017,9 +1036,8 @@ export function loadConfig(configPath?: string): AgentConfig {
         reviewEnabled: entry.reviewEnabled ?? parsed.reviewEnabled,
         reviewerLogin: entry.reviewerLogin ?? parsed.reviewerLogin,
         dependencyPreApproved: entry.dependencyPreApproved ?? false,
+        ...((entry.trustedActors ?? parsed.trustedActors)?.length ? { trustedActors: Object.freeze([...(entry.trustedActors ?? parsed.trustedActors)!]) } : {}),
         ...(entry.skillSyncSkills ? { skillSyncSkills: Object.freeze([...entry.skillSyncSkills]) } : {}),
-        ...(entry.skillSyncRemove ? { skillSyncRemove: Object.freeze([...entry.skillSyncRemove]) } : {}),
-        ...(entry.syncOnly ? { syncOnly: true } : {}),
         ...globals,
       };
     });
@@ -1054,6 +1072,7 @@ export function loadConfig(configPath?: string): AgentConfig {
       maxDurationMs: parsed.maxDurationMs,
       reviewEnabled: parsed.reviewEnabled,
       reviewerLogin: parsed.reviewerLogin,
+      ...(parsed.trustedActors?.length ? { trustedActors: Object.freeze([...parsed.trustedActors]) } : {}),
       dependencyPreApproved: false,
       ...globals,
     }];
@@ -1130,6 +1149,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     runner: Object.freeze({
       ...parsed.runner,
       refusalPatterns: Object.freeze([...parsed.runner.refusalPatterns]),
+      policyBlockPatterns: Object.freeze([...parsed.runner.policyBlockPatterns]),
       refusalExitCodes: Object.freeze([...parsed.runner.refusalExitCodes]),
     }) as RunnerConfig,
     issueCacheTtlMs: parsed.issueCacheTtlMs,

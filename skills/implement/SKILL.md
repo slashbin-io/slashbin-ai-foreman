@@ -10,6 +10,8 @@ this skill names the repository and the **base branch** pull requests target —
 that name wherever this file says `<base>`. Every issue is built on **its own branch**,
 `<branch>`, cut from `origin/<base>` (see Phase 1.5).
 
+The review bar the Tech Lead applies to this repo is in the prompt ("Review bar" block); meet it before pushing.
+
 ## Labels come from the environment
 
 Never type a label name from memory. The Foreman hands you the configured names:
@@ -168,7 +170,7 @@ Do not open an editor on your first turn.
    summarises. If it lives in another repository, fetch it with
    `gh api "repos/<owner>/<repo>/contents/<path>?ref=<ref>" --jq '.content' | base64 -d`
    using the location the issue gives. If the fetch fails, say so on the issue and stop.
-   You are not expected to run it.
+   Run it yourself only in the case Phase 3 step 4 names.
 
 ## Phase 3: Implementation
 
@@ -202,7 +204,26 @@ Implement the single chosen issue, then:
 4. **Self-check:** every file the issue lists appears in the diff; sibling copies of the
    defect you fixed are fixed too; each job in `.github/workflows/` passes locally; no
    failure path returns an empty answer in place of the failure; every sentence you add
-   to docs or comments is true of the code as shipped.
+   to docs or comments is true of the code as shipped. Then the four checks below. They
+   are the commonest reasons review sends a Foreman build back (Tech Lead log, Oct–Nov
+   2026: 31% of Foreman review rounds block, against 21% for the EM's):
+   - **The acceptance proves the card.** For each acceptance row, name the check that
+     observes it. When the acceptance script takes `--repo-path`/`--ref` and reads only
+     the checkout, make step 5's commit first (it reads the ref, not your working tree),
+     then run it at HEAD with a scrubbed environment
+     (`env -i PATH="$PATH" HOME="$HOME" node <script> --repo-path . --ref HEAD`), before
+     you push. A row it fails is unfinished work: fix it and amend the commit. Never run
+     one that reaches a deployed service or needs a credential.
+   - **Every new parser, limit or reader handles bad input.** Empty, truncated,
+     oversized, malformed and missing input each have a test. A cap that drops data says
+     so; it never silently cuts.
+   - **No secret or raw input reaches an error, log or comment.** Error text names the
+     field, never its value. Credentials, URLs with userinfo and tokens are redacted
+     before any message is built.
+   - **Every step that changes state survives a crash and a re-run.** For each one, ask
+     what happens if the process dies right after it, or if the same input arrives
+     twice, or the steps arrive in a different order. A retry must not adopt another
+     request's state; a cached result must not hide a fresh failure.
 5. **Commit and push:**
    - Stage the specific files (never `git add .` or `git add -A`).
    - Commit: `fix|feat|chore: <description> (#<issue-number>)` — one commit per issue.

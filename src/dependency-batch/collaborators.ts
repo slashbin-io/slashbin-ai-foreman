@@ -2,10 +2,11 @@
 // function (phases/promote.ts) only wires them in order; each is unit-tested on
 // its own against a fake `DependencyHostPort`.
 
-import type { RepoConfig } from "../config.js";
+import { DEV_ONLY_LABEL, type RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { DependencyChange, PrSnapshot } from "../code-host.js";
 import type { GithubConventions } from "../config-schema/github.js";
+import { alertRef, groupSecurityAlerts, type OpenSecurityAlertRow, type SecurityAlertGroup } from "./alerts.js";
 import { DependencyBatch } from "./batch.js";
 
 /** The slice of the code host the sweep uses. `CodeHost` satisfies it. */
@@ -13,11 +14,12 @@ export interface DependencyHostPort {
   dependencyBatchBases(baseBranch: string | undefined, productionBranch: string, legacyFeatureBranch?: string): string[];
   findDependencyPRs(repo: string, cwd: string, bases: readonly string[], logger?: Logger, conventions?: GithubConventions): Promise<PrSnapshot[]>;
   fetchOpenAlertPackages(repo: string, cwd: string): Promise<Set<string>>;
+  fetchOpenSecurityAlerts(repo: string, cwd: string): Promise<OpenSecurityAlertRow[]>;
   selectSecurityPRs<T extends Pick<PrSnapshot, "title" | "body">>(prs: readonly T[], alertPackages: ReadonlySet<string>): T[];
   formatGhError(err: unknown): { message: string; stderr: string; status: number | null };
   findOpenDependencyBatchIssue(repo: string, cwd: string, logger: Logger, conventions?: GithubConventions): Promise<{ number: number } | undefined>;
   describeDependencyPR(number: number, title: string, body?: string): DependencyChange;
-  buildDependencyBatchIssue(landingBranch: string, changes: readonly DependencyChange[], conventions?: GithubConventions, baseBranch?: string): { title: string; body: string };
+  buildDependencyBatchIssue(landingBranch: string, changes: readonly DependencyChange[], conventions?: GithubConventions, baseBranch?: string, alerts?: readonly SecurityAlertGroup[]): { title: string; body: string };
   createIssue(repo: string, cwd: string, title: string, body: string, labels: string[], logger?: Logger): Promise<number | null>;
 }
 
@@ -73,9 +75,35 @@ export class SecuritySelection {
   }
 }
 
-/** The batch a set of PR snapshots makes. */
-export function batchOf(prs: readonly PrSnapshot[]): DependencyBatch {
-  return DependencyBatch.of(prs.map((p) => ({ number: p.number, headSha: p.headRefOid })));
+/**
+ * Step 2b: every open critical/high alert that has a published fix, whether or not a selected PR bumps its package.
+ * Dependabot often opens no PR for an alert (its own schedule and cap, a PR aimed at the production branch, a transitive
+ * dependency), and those were never filed (2026-12-14: two repos with 113 and 24 open, none filed). Whether a PR fixes an
+ * alert is NOT decided here: that means reading the PR's folders and versions out of its text, and a wrong guess drops
+ * the alert silently. The issue lists both, and the builder checks each row's lockfile after merging the PRs.
+ * Only on `dependabot.securityOnly` (the security lane); an unreadable alert list yields none, never "everything".
+ */
+export class AlertSelection {
+  constructor(private readonly host: Pick<DependencyHostPort, "fetchOpenSecurityAlerts" | "formatGhError">) {}
+
+  async select(repoConfig: RepoConfig, logger: Logger): Promise<SecurityAlertGroup[]> {
+    if (!repoConfig.dependabot.securityOnly) return [];
+    let rows: OpenSecurityAlertRow[];
+    try {
+      rows = await this.host.fetchOpenSecurityAlerts(repoConfig.githubRepo, repoConfig.repoPath);
+    } catch (err) {
+      logger.warn("dependabot: could not read open security alerts — filing no alert-driven batch this cycle", {
+        ...this.host.formatGhError(err), repo: repoConfig.githubRepo,
+      });
+      return [];
+    }
+    return groupSecurityAlerts(rows);
+  }
+}
+
+/** The batch a set of PR snapshots, and of alert groups, make. */
+export function batchOf(prs: readonly PrSnapshot[], alerts: readonly SecurityAlertGroup[] = []): DependencyBatch {
+  return DependencyBatch.of(prs.map((p) => ({ number: p.number, headSha: p.headRefOid })), alerts.map(alertRef));
 }
 
 /** A batch issue ready to file. */
@@ -89,24 +117,29 @@ export interface ComposedIssue {
 export class BatchIssueComposer {
   constructor(private readonly host: Pick<DependencyHostPort, "describeDependencyPR" | "buildDependencyBatchIssue">) {}
 
-  compose(repoConfig: RepoConfig, prs: readonly PrSnapshot[]): ComposedIssue {
+  compose(repoConfig: RepoConfig, prs: readonly PrSnapshot[], alerts: readonly SecurityAlertGroup[] = []): ComposedIssue {
     const changes = prs.map((p) => this.host.describeDependencyPR(p.number, p.title, p.body));
-    const { title, body } = this.host.buildDependencyBatchIssue(repoConfig.baseBranch, changes, repoConfig.github, repoConfig.baseBranch);
+    const { title, body } = this.host.buildDependencyBatchIssue(repoConfig.baseBranch, changes, repoConfig.github, repoConfig.baseBranch, alerts);
     return { title, body, changes };
   }
 }
 
 /**
  * The labels a batch issue is filed with: the trigger label AND the production grant
- * (`prodGrantLabel`) on a pre-approved repo, none otherwise.
+ * (`prodGrantLabel`) on a pre-approved repo, the trigger label and the production hold
+ * (`dev-only`) on a develop-only one, none otherwise. Only `true` yields the grant.
  */
 export function batchIssueLabels(repoConfig: Pick<RepoConfig, "dependencyPreApproved" | "triggerLabel" | "prodGrantLabel">): string[] {
-  return repoConfig.dependencyPreApproved ? [repoConfig.triggerLabel, repoConfig.prodGrantLabel] : [];
+  switch (repoConfig.dependencyPreApproved) {
+    case true: return [repoConfig.triggerLabel, repoConfig.prodGrantLabel];
+    case "develop-only": return [repoConfig.triggerLabel, DEV_ONLY_LABEL];
+    default: return [];
+  }
 }
 
 /**
- * Step 4: the write. Carries the trigger and production-grant labels only on a pre-approved
- * repo (`dependencyPreApproved`), bare otherwise; the labels are the whole authorization,
+ * Step 4: the write. Carries the labels `batchIssueLabels` gives the repo's
+ * `dependencyPreApproved`, bare when it is off; the labels are the whole authorization,
  * in both directions. The issue always lands
  * on the repo's base branch, never production.
  */

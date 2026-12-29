@@ -28,6 +28,33 @@ export async function viewIssue(config: RepoConfig, num: number): Promise<IssueV
   return { state: v.state === "OPEN" ? "OPEN" : "CLOSED", labels: (v.labels ?? []).map((l) => l.name) };
 }
 
+/**
+ * Whether the issue's last close-or-reopen at or before `beforeMs` was a close as `not_planned`: work deliberately
+ * dropped before a release merged is no part of that release, though the Foreman may have reopened it since (a
+ * reopen clears GitHub's state reason, so only the event history still says). Throws on a failed read.
+ */
+export async function closedNotPlannedBefore(config: RepoConfig, num: number, beforeMs: number): Promise<boolean> {
+  // `.[]` prints each raw issue event as one compact JSON line, page after page (`--paginate`).
+  const out = await ghAsync([
+    "api", `repos/${config.githubRepo}/issues/${num}/events?per_page=100`, "--paginate", "--jq", ".[]",
+  ], config.repoPath);
+  return lastCloseNotPlanned(out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as RawIssueEvent), beforeMs);
+}
+
+/** The fields of a GitHub issue event (`GET /repos/{o}/{r}/issues/{n}/events`) the close history reads. */
+export interface RawIssueEvent { event?: string; created_at?: string; state_reason?: string | null }
+
+/**
+ * True when the issue's last close or reopen at or before `beforeMs` was a close as `not_planned`.
+ * A reopen clears the issue's own state_reason, so the history is read, not the issue.
+ */
+export function lastCloseNotPlanned(events: RawIssueEvent[], beforeMs: number): boolean {
+  const last = events
+    .filter((e) => (e.event === "closed" || e.event === "reopened") && Date.parse(e.created_at ?? "") <= beforeMs)
+    .sort((a, b) => Date.parse(a.created_at ?? "") - Date.parse(b.created_at ?? "")).pop();
+  return last?.event === "closed" && last.state_reason === "not_planned";
+}
+
 const PR_FIELDS = "number,url,state,headRefOid,mergeCommit,mergedAt,body";
 
 interface RawPr { number: number; url: string; state: string; headRefOid: string; mergeCommit?: { oid?: string } | null; mergedAt?: string | null; body?: string }
@@ -95,12 +122,19 @@ export async function findPvComment(config: RepoConfig, pr: number): Promise<{ u
   return last ? { url: last.url, body: last.body } : null;
 }
 
+/**
+ * A result cell that passes. SUCCESS is a deploy's own status word (Railway's), which the SRE
+ * writes on its deployment-identity row; reading it as NOT VERIFIED held a service card for
+ * hours after every check passed (EM unstick, 2026-12-18). Anchored: "SUCCESS" must lead the cell.
+ */
+const PV_PASS = /^(PASS|CLEAN|N\/?A|WATCH|SUCCESS)\b/i;
+
 function issueRowsOf(rows: Array<{ check: string; result: string }>): IssueAcceptance[] {
   const out: IssueAcceptance[] = [];
   for (const r of rows) {
     const m = /#(\d+)/.exec(r.check);
     if (!m || out.some((o) => o.issue === Number(m[1]))) continue;
-    const state = /\bFAIL\b/i.test(r.result) ? "FAIL" : /^(PASS|CLEAN|N\/?A|WATCH)\b/i.test(r.result) ? "PASS" : "NOT-VERIFIED";
+    const state = /\bFAIL\b/i.test(r.result) ? "FAIL" : PV_PASS.test(r.result) ? "PASS" : "NOT-VERIFIED";
     out.push({ issue: Number(m[1]), state });
   }
   return out;
@@ -112,7 +146,7 @@ function issueRowsOf(rows: Array<{ check: string; result: string }>): IssueAccep
  * not read: the soak is its own step. Any FAIL or Grafana REGRESSIONS is
  * `prod-verify-failed`; NOT YET ELIGIBLE with a readable UTC time is
  * `wait-until-<UTC>` (the SRE's own window slug), without one, and any NOT
- * VERIFIED, `acceptance-not-verified`. WATCH passes: the deploy is healthy and
+ * VERIFIED, `acceptance-not-verified`. SUCCESS and WATCH pass: the deploy is healthy and
  * the dev proof stands, and the live outcome is left to a post-launch watch
  * rather than holding the release (owner, 2026-10-12). Null when no row reads:
  * the caller then runs the verification rather than guess. Pure, exported for tests.
@@ -145,7 +179,7 @@ export function readPvResult(body: string): { pass: true } | { pass: false; hold
     return { pass: false, hold: m ? `wait-until-${m[1]}${m[2]}${m[3]}T${m[4]}${m[5]}Z` : "acceptance-not-verified" };
   }
   if (rows.some((r) => /NOT[ -]VERIFIED|PENDING/i.test(r.result))) return { pass: false, hold: "acceptance-not-verified" };
-  if (rows.every((r) => /^(PASS|CLEAN|N\/?A|WATCH)\b/i.test(r.result))) return { pass: true };
+  if (rows.every((r) => PV_PASS.test(r.result))) return { pass: true };
   return { pass: false, hold: "acceptance-not-verified" };
 }
 

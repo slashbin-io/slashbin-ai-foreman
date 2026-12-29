@@ -1,12 +1,11 @@
 // The QA report: after the SRE's dev verify passes, run `qa.mjs check` once for the
 // merged PR and say what it found on the PR. Report-only: nothing here moves a label,
 // holds a card or waits (the caller does not await `reportQaAfterVerify`'s work).
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
 import type { AgentConfig, RepoConfig } from "./config.js";
 import type { Logger } from "./logger.js";
 import type { WorkItem } from "./adapters.js";
+import { qaOutputDir } from "./qa-output.js";
+import { picturesSection, pickPictures, type PublishedPictures } from "./qa-pictures.js";
 import { recordRun, type RunBase, type SessionEnd } from "./session-run.js";
 import type { VerifyResult } from "./plugins/contract.js";
 import { qaFor, roleFor } from "./plugins/registry.js";
@@ -21,8 +20,14 @@ export interface QaManifest {
   reason?: string | null;
   hold?: string | null;
   sha?: string | null;
-  pages?: Array<{ route: string; why?: string }>;
-  shots?: Array<{ file?: string; route?: string }>;
+  pages?: Array<{ route: string; why?: string; layout?: boolean }>;
+  shots?: Array<{
+    file?: string;
+    route?: string;
+    viewport?: { name?: string };
+    /** QA's reading of the shot: the criteria it flagged, and what differs from the baseline picture. */
+    review?: { regressions?: string[]; defects?: string[]; broken?: boolean; comparison?: string | null };
+  }>;
   /** Per shot: where, and each criterion with QA's reason. regressions + noBaseline fail; preExisting is listed only. */
   regressions?: QaFinding[];
   noBaseline?: QaFinding[];
@@ -57,6 +62,11 @@ export interface QaDeps {
   run(args: { repo: string; pr: number; out: string }): Promise<QaOutcome>;
   hasReport(pr: number): Promise<boolean>;
   post(pr: number, body: string): Promise<void>;
+  /**
+   * Publish these screenshots of the run and say where each can be seen. Present only when QA booted the PR itself:
+   * a dev run's screens can hold real data, so they are never published. Throws when it cannot.
+   */
+  publishPictures?(args: { repo: string; pr: number; sha: string; files: string[] }): Promise<PublishedPictures>;
   /** The PR's comments with their times (a void PASS and the EM's re-run request are read from them). */
   comments?(pr: number): Promise<PrComment[]>;
   /** The paths the PR changed; empty when unreadable. */
@@ -86,14 +96,16 @@ export function qaReportBody(pr: number, outcome: QaOutcome): string {
   return head + lines.join("\n");
 }
 
+/** The folder one PR's QA runs write to. */
+const runDir = (repo: string, pr: number): string => qaOutputDir(repo.replace("/", "__"), String(pr));
+
 /**
  * The one way every QA caller runs it: make the cache directory, run, and turn a throw into an `errored`
  * outcome (the checker failing, never a verdict). Each caller keeps its own posting and decision.
  */
 export async function executeQa(repo: string, pr: number, deps: Pick<QaDeps, "run">): Promise<QaOutcome> {
   try {
-    const out = join(homedir(), ".cache", "foreman-qa", repo.replace("/", "__"), String(pr));
-    mkdirSync(out, { recursive: true });
+    const out = runDir(repo, pr);
     return await deps.run({ repo, pr, out });
   } catch (e) {
     return { kind: "errored", detail: `the run threw (${String(e).slice(0, 200)})` };
@@ -210,6 +222,9 @@ export function realQaDeps(repoConfig: RepoConfig, agentConfig: AgentConfig, log
     ...trustedQaEdges((pr) => codeHost().commentsWithTimes(repoConfig, pr), () => codeHost().foremanLogin(repoConfig.repoPath)),
     post: (pr, body) => codeHost().commentOnPr(repoConfig, pr, body),
     changedFiles: async (pr) => await codeHost().prChangedFiles(repoConfig.githubRepo, pr, repoConfig.repoPath, logger),
+    ...(local ? {
+      publishPictures: ({ repo, pr, sha, files }) => codeHost().publishQaPictures(repoConfig, pr, sha, runDir(repo, pr), files, logger),
+    } satisfies Partial<QaDeps> : {}),
     async run({ repo, pr, out }) {
       const qa = await qaFor(repoConfig, agentConfig);
       if (qa === "unknown") return { kind: "errored", detail: `QA could not say whether it covers ${repo}` };
@@ -236,8 +251,8 @@ export function qaGateMarker(outcome: QaOutcome): string {
     : `<!-- foreman-qa sha=${outcome.manifest.sha ?? "unknown"} verdict=${outcome.manifest.verdict} -->`;
 }
 
-/** The gating report: regressions first, then what was already there. Pure. */
-export function qaGateBody(pr: number, outcome: QaOutcome, marker: string = qaGateMarker(outcome)): string {
+/** The gating report: regressions first, then what was already there, then `pictures` (picturesSection). Pure. */
+export function qaGateBody(pr: number, outcome: QaOutcome, marker: string = qaGateMarker(outcome), pictures: readonly string[] = []): string {
   const head = `${QA_GATE_HEADING}\n${marker}\n\n`;
   if (outcome.kind === "errored") {
     return `${head}**QA errored** on PR #${pr}: ${outcome.detail}. No verdict was produced, so the card is held and the check retries.`;
@@ -253,7 +268,7 @@ export function qaGateBody(pr: number, outcome: QaOutcome, marker: string = qaGa
   lines.push("", "Pages checked:");
   if (pages.length === 0) lines.push("- none");
   for (const p of pages) lines.push(`- \`${p.route}\`${p.why ? ` — ${p.why}` : ""}`);
-  lines.push("", `Shots: ${(m.shots ?? []).length}`, ...acceptanceSection(m));
+  lines.push("", `Shots: ${(m.shots ?? []).length}`, ...pictures, ...acceptanceSection(m));
   return head + lines.join("\n");
 }
 
@@ -296,19 +311,33 @@ export function qaFailSummary(m: QaManifest): string {
  * Post the gating report unless a comment with the same marker (head SHA + verdict)
  * is already there, so a re-run after a restart does not double-post. With the comments
  * edge, only a report that still answers counts (reportAlreadyPosted, slashbin-ai-foreman#158).
- * A failed lookup or post is logged and never changes the gate's decision.
+ * A failed lookup or post is logged and never changes the gate's decision. The pictures are published only
+ * once the report is known to be posted, and a failure to publish them never costs the PR its verdict.
  */
-async function postGateReport(pr: number, marker: string, body: string, deps: QaDeps, check: (pr: number, marker: string) => Promise<boolean>, logger: Logger, changed: readonly string[] = []): Promise<void> {
+async function postGateReport(repo: string, pr: number, marker: string, outcome: QaOutcome, deps: QaDeps, check: (pr: number, marker: string) => Promise<boolean>, logger: Logger, changed: readonly string[] = []): Promise<void> {
   try {
     const posted = deps.comments ? reportAlreadyPosted(await deps.comments(pr), marker, changed) : await check(pr, marker);
     if (posted) {
       logger.info(`QA: PR #${pr} already has this report; not posting again`);
       return;
     }
-    await deps.post(pr, body);
+    await deps.post(pr, qaGateBody(pr, outcome, marker, await publishedSection(repo, pr, outcome, deps, logger)));
   } catch (e) {
     logger.warn(`QA: PR #${pr} report not posted: ${String(e).slice(0, 300)}`);
   }
+}
+
+/** The report's pictures, published: no lines when this run publishes none, one line saying so when it could not. Never throws. */
+async function publishedSection(repo: string, pr: number, outcome: QaOutcome, deps: QaDeps, logger: Logger): Promise<string[]> {
+  if (outcome.kind === "errored" || !deps.publishPictures) return [];
+  const picked = pickPictures(outcome.manifest);
+  let published: PublishedPictures | null = null;
+  try {
+    if (picked.length) published = await deps.publishPictures({ repo, pr, sha: outcome.manifest.sha ?? "unknown", files: picked.map((s) => s.file!) });
+  } catch (e) {
+    logger.warn(`QA: PR #${pr} pictures not published: ${String(e).slice(0, 300)}`);
+  }
+  return picturesSection(outcome.manifest, picked, published);
 }
 
 /** The hold reason a QA FAIL verdict becomes: a delivered verdict, unlike the `qa-*` holds that say QA could not check. */
@@ -340,7 +369,7 @@ export async function applyQaGate(
   // A void PASS (no shot of a client change) is keyed HELD, so it never reads as a PASS report.
   const isVoid = outcome.kind === "manifest" && qaVerdictClass(outcome.manifest, outcome.exitCode) === "PASS" && isVoidQaPass((outcome.manifest.shots ?? []).length, changed);
   const marker = isVoid && outcome.kind === "manifest" ? `<!-- foreman-qa sha=${outcome.manifest.sha ?? "unknown"} verdict=HELD -->` : qaGateMarker(outcome);
-  await postGateReport(pr, marker, qaGateBody(pr, outcome, marker), deps, deps.hasMarker ?? (async () => false), logger, changed);
+  await postGateReport(repo, pr, marker, outcome, deps, deps.hasMarker ?? (async () => false), logger, changed);
   const hold = (reason: string, summary: string): VerifyResult => ({ ...sre, pass: false, reason, summary, by: "QA" });
   if (outcome.kind === "errored") {
     logger.warn(`QA gate: PR #${pr} errored: ${outcome.detail}`);
@@ -430,7 +459,7 @@ export async function runQaBeforeMerge(repo: string, pr: number, headSha: string
     : decision.kind === "fail" ? qaVerdictMarker(headSha, "FAIL")
     : outcome.kind === "errored" ? qaGateMarker(outcome)
     : `<!-- foreman-qa sha=${headSha} verdict=${decision.reason === "qa-inconsistent" ? "INCONSISTENT" : "HELD"} -->`;
-  await postGateReport(pr, marker, qaGateBody(pr, outcome, marker), deps, has, logger, changed);
+  await postGateReport(repo, pr, marker, outcome, deps, has, logger, changed);
   if (decision.kind === "hold") logger.warn(`QA: PR #${pr} held: ${decision.reason}: ${decision.summary}`);
   return decision;
 }

@@ -1,5 +1,6 @@
 // Dependency (Dependabot) PRs and the one batch issue that carries them.
 
+import type { OpenSecurityAlertRow, SecurityAlertGroup } from "../dependency-batch/alerts.js";
 import type { Logger } from "../logger.js";
 import { IssueSnapshot, PrSnapshot, forgetOpenPrs, formatGhError, getOpenIssues, getOpenPrs } from "./cache.js";
 import type { RepoConfig } from "../config.js";
@@ -148,6 +149,28 @@ export function selectSecurityPRs<T extends Pick<PrSnapshot, "title" | "body">>(
 }
 
 // ---------------------------------------------------------------------------
+// Alert-driven coverage: critical/high alerts with a published fix
+// ---------------------------------------------------------------------------
+
+/**
+ * Open critical/high alerts with a published fix, one row each. **Throws on any failure** (same contract as
+ * `fetchOpenAlertPackages`): the caller treats a throw as "no alert-driven work this cycle".
+ */
+export async function fetchOpenSecurityAlerts(repo: string, cwd: string): Promise<OpenSecurityAlertRow[]> {
+  const out = await ghAsync([
+    "api", "--paginate", `repos/${repo}/dependabot/alerts?state=open&severity=critical,high&per_page=100`,
+    "--jq", '.[] | select(.security_vulnerability.first_patched_version != null) | {package: .dependency.package.name, manifest: .dependency.manifest_path, severity: .security_vulnerability.severity, patched: .security_vulnerability.first_patched_version.identifier}',
+  ], cwd);
+  const rows: OpenSecurityAlertRow[] = [];
+  for (const line of out.split("\n")) {
+    if (!line.trim()) continue;
+    const r = JSON.parse(line) as OpenSecurityAlertRow;
+    if (r.package && r.patched && (r.severity === "critical" || r.severity === "high")) rows.push({ ...r, package: r.package.toLowerCase() });
+  }
+  return rows;
+}
+
+// ---------------------------------------------------------------------------
 // Dependency BATCH issues — the path for bumps aimed at the feature branch
 // ---------------------------------------------------------------------------
 
@@ -286,12 +309,13 @@ export function buildDependencyBatchIssue(
   changes: readonly DependencyChange[],
   conventions: GithubConventions = DEFAULT_GITHUB_CONVENTIONS,
   baseBranch = "develop",
+  alerts: readonly SecurityAlertGroup[] = [],
 ): { title: string; body: string } {
   const majors = changes.filter((c) => c.major === true);
   const unknownMajors = changes.filter((c) => c.major === null);
-  const n = changes.length;
+  const n = changes.length || alerts.length;
   const title =
-    `${conventions.dependencyBatchTitlePrefix}${n} dependency update${n === 1 ? "" : "s"} on \`${landingBranch}\`` +
+    `${conventions.dependencyBatchTitlePrefix}${n} dependency update${n === 1 ? "" : "s"}${changes.length > 0 && alerts.length > 0 ? ` and ${alerts.length} security alert${alerts.length === 1 ? "" : "s"}` : ""} on \`${landingBranch}\`` +
     (majors.length > 0 ? ` (${majors.length} major)` : "") +
     (unknownMajors.length > 0 ? ` (${unknownMajors.length} unknown)` : "");
 
@@ -307,15 +331,17 @@ export function buildDependencyBatchIssue(
     return `| #${c.number} | ${pkg} | ${move} | ${c.major === null ? "unknown" : c.major ? "**yes**" : "no"} |`;
   };
 
+  const prCount = changes.length;
+  const alertRows = alerts.map((g) => `| \`${g.manifest}\` | ${g.package} | ${g.severity} | ${g.patched.map((v) => `\`${v}\``).join(", ")} |`);
   const body = [
     `## Problem`,
     ``,
-    `${n} Dependabot pull request${n === 1 ? "" : "s"} target \`${landingBranch}\` (or the legacy shared branch) and ${n === 1 ? "is" : "are"} not merged.`,
+    ...(prCount === 0 ? [`No open Dependabot security pull request targets a working branch for the ${alerts.length} critical or high security alert${alerts.length === 1 ? "" : "s"} below, so nothing else would ever land ${alerts.length === 1 ? "it" : "them"}.`] : [`${prCount} Dependabot pull request${prCount === 1 ? "" : "s"} target \`${landingBranch}\` (or the legacy shared branch) and ${prCount === 1 ? "is" : "are"} not merged.`,
     `They do not reach \`${baseBranch}\` on their own: a bump aimed at the feature branch has no`,
     `mechanical merge path, because a CI check rollup proves the code compiles and never`,
-    `proves the application still runs.`,
+    `proves the application still runs.`]),
     ``,
-    majors.length > 0
+    ...(prCount === 0 ? [] : [majors.length > 0
       ? `**${majors.length} of these ${majors.length === 1 ? "is a" : "are"} major version change${majors.length === 1 ? "" : "s"}.** A major bump is the class most likely to break a runtime while passing every check.` +
         (unknownMajors.length > 0 ? ` A further ${unknownMajors.length} ${unknownMajors.length === 1 ? "is" : "are"} grouped with versions the PR does not state (marked unknown below): read ${unknownMajors.length === 1 ? "it" : "them"} too.` : "")
       : unknownMajors.length > 0
@@ -325,36 +351,53 @@ export function buildDependencyBatchIssue(
     `| PR | Package(s) | Version | Major |`,
     `|---|---|---|---|`,
     ...changes.map(row),
-    ``,
+    ``]),
+    ...(alerts.length === 0 ? [] : [
+      `${prCount === 0 ? "" : "Also: "}these open critical/high Dependabot alerts have a published fix.${prCount === 0 ? "" : " **A PR above may fix some of them, in some folders only: check each row, never assume it.**"} A manifest path is relative to the repo root; patched versions are the alert's first fixed release, and the highest one clears every alert on that package.`,
+      ``,
+      `| Manifest | Package | Severity | Patched in |`,
+      `|---|---|---|---|`,
+      ...alertRows,
+      ``,
+    ]),
     `## Required Changes`,
     ``,
-    `Land every PR above through this issue's own PR into \`${landingBranch}\`, or leave behind the ones that cannot be landed`,
+    ...(alerts.length === 0 ? [] : [
+      `**Alert rows:** ${prCount === 0 ? "" : "after the PRs above are merged into your branch, a row whose own lockfile already resolves the package at or above its highest patched version needs nothing more. For every other row, "}raise each listed package, in its own manifest's lockfile, to at least the highest patched version shown (update the direct dependency, or an \`overrides\`/\`resolutions\` entry when it is transitive). Re-run that lockfile's install, then confirm the lockfile resolves the package at or above the floor. Drop a row only when no compatible version can be installed, and say why.`,
+      ``,
+    ]),
+    ...(prCount === 0 ? [] : [`Land every PR above through this issue's own PR into \`${landingBranch}\`, or leave behind the ones that cannot be landed`,
     `and say which and why. Merging them is not the work — **exercising them is**:`,
     ``,
-    `1. Merge the Dependabot branches into **this issue's own assigned branch** (\`foreman/<N>-<slug>\`, cut from \`origin/${landingBranch}\`). Never merge into \`${landingBranch}\` locally and never commit to it.`,
-    `2. Install from the lockfile as the deploy does, not with a resolver flag that papers over a peer conflict.`,
-    `3. Build.`,
-    `4. Run the repo's test suite.`,
-    `5. Check the built bundle without running it: confirm the build output exists and each built entry parses (for example \`node --check dist/<entry>.js\`). Never import, require or execute an entry: loading one runs its application code, which needs services this session does not have.`,
+    `1. Merge the Dependabot branches into **this issue's own assigned branch** (\`foreman/<N>-<slug>\`, cut from \`origin/${landingBranch}\`). Never merge into \`${landingBranch}\` locally and never commit to it.`]),
+    `${prCount === 0 ? "1" : "2"}. Install from the lockfile as the deploy does, not with a resolver flag that papers over a peer conflict.`,
+    `${prCount === 0 ? "2" : "3"}. Build.`,
+    `${prCount === 0 ? "3" : "4"}. Run the repo's test suite when \`package.json\` declares a \`test\` script; otherwise run its type check when it has one; when it has neither, skip this step. Say in the PR which of the three applied. A missing script is never a failure.`,
+    `${prCount === 0 ? "4" : "5"}. Check the built bundle without running it: confirm the build output exists and each built entry parses (for example \`node --check dist/<entry>.js\`). Never import, require or execute an entry: loading one runs its application code, which needs services this session does not have.`,
     ``,
     `**This session has no Postgres, Redis or Docker, so it cannot boot the application. That is an environment gap, not an update failure.**`,
     `Never drop an update because the app would not start here, or because a datastore was unreachable. Drop a PR only when a step that can run`,
     `here (install, build, tests, bundle check) fails with that update applied. Do not force it: drop it from the batch, keep the rest, and record`,
-    `the failure and the step it failed at. Booting the app and a real request to its health route belong to dev verification below, where a datastore exists.`,
+    `the failure and the step it failed at. Whether the updated code starts is checked in dev verification below.`,
     ``,
     `## Acceptance`,
     ``,
-    `- **No-Script:** dependency-bump — a version bump with no code change; the implement session's install, build, tests and bundle check, and the SRE's boot and health check on the develop deploy, are the evidence, and a committed script would only assert the lockfile, which already passes today.`,
+    `- **No-Script:** dependency-bump — a version bump with no code change; the implement session's install, build, tests and bundle check, and the SRE's dev verification of the merge, are the evidence, and a committed script would only assert the lockfile, which already passes today.`,
     ``,
     `### Automated checks`,
     ``,
     `- The repo's build succeeds.`,
-    `- The repo's test suite passes.`,
+    `- The repo's test suite passes when it declares a test script; otherwise its type check passes when it has one; with neither, this check is not applicable and is not a failure.`,
     `- The built bundle exists and parses.`,
     ``,
     `### Dev verification`,
     ``,
-    `- For the SRE on the develop deploy: the application boots and a real request to its health route answers. A dependency upgrade that compiles and does not boot is the failure this issue exists to catch, and it is caught here, not in the implement session.`,
+    `The SRE applies the one line that matches how the registry says this repo runs (\`verify.dev\`), and records the others as not applicable. An upgrade that compiles and does not start is the failure this issue exists to catch.`,
+    ``,
+    `- **It serves HTTP on develop:** the application boots and a real request to its health route answers.`,
+    `- **It deploys but serves no HTTP (a cron or a worker):** the develop deploy of the merge succeeds, and in a scratch copy of the merge commit, installed from the lockfile, each landed package resolves at its landed version and loads. Never start the app entry and never trigger a run.`,
+    `- **It serves HTTP but has no develop deploy (production only):** in a scratch copy of the merge commit, the lockfile install and build succeed, the automated checks above that apply to this repo pass, each landed package resolves at its landed version, and the app, started on loopback with no secret and no datastore, answers its health path. When it stops only because a secret or datastore is missing, each landed package loading is the check instead. A missing dev service or project id is not a failure.`,
+    `- **It has no develop deploy (a published library):** in a scratch copy of the merge commit, the lockfile install and build succeed, the automated checks above that apply to this repo pass, and each package the repo publishes, packed and installed into an empty project, loads. Publish nothing.`,
     ``,
     `### Human validation`,
     ``,
@@ -363,8 +406,11 @@ export function buildDependencyBatchIssue(
     `## Pre-Flight`,
     ``,
     `- **Design locked.** Land and exercise the listed PRs; drop and report the ones that fail. No open decision.`,
-    `- **Preconditions:** none. The PRs already exist and target \`${landingBranch}\` (or the legacy shared branch).`,
-    `- **Dev-safety: read-only, no customer writes.** A dependency upgrade changes no request handler, no worker and no outbound integration by itself. The dev verification exercises the app's own routes; it writes to no external system.`,
+    prCount === 0
+      ? `- **Preconditions:** none. Each row names its manifest and the patched version.`
+      : `- **Preconditions:** none. The PRs already exist and target \`${landingBranch}\` (or the legacy shared branch).`,
+    `- **Dev-safety: read-only, no customer writes.** A dependency upgrade changes no request handler, no worker and no outbound integration by itself. The dev verification only reads the deployed app or works in a scratch copy; it writes to no external system.`,
+    `- **Customer-facing copy:** None — a dependency upgrade adds or changes no page text, label or message.`,
     ``,
     `## References`,
     ``,

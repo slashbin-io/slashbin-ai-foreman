@@ -84,7 +84,8 @@ export const backoffConfigSchema = z.object({
   // has its issues labelled `blocked`. A fixed wait, not a growing one: no sooner
   // than `predeployStopRecheckMs` after the last STOP the Foreman asks the SRE to run the
   // pre-deploy check again (read-only: a STOP that still applies repeats, one
-  // that no longer applies promotes and the Foreman lifts `blocked` itself). Only
+  // that no longer applies promotes and the Foreman lifts `blocked` itself). A
+  // `tooling-gap` or `spec-defect` STOP is also asked about once the SRE's own code changes. Only
   // this stop: a person's `blocked`, `merge-refused-repeatedly` and
   // `merge-blocked-check` are never retried. Default 24 h.
   predeployStopRecheckMs: ms.default(86_400_000),
@@ -104,8 +105,16 @@ export const backoffConfigSchema = z.object({
   // GitHub's rate limit or the runner's limit (see `runner`) refused work. The
   // whole daemon pauses that upstream; a reset time it reports wins over the window.
   // Default 2 min rising to 1 h. The old top-level `upstreamBackoffBaseMs` /
-  // `upstreamBackoffCapMs` still set `baseMs` / `capMs`.
-  upstream: z.object(win(120_000, 3_600_000, 2)).prefault({}),
+  // `upstreamBackoffCapMs` still set `baseMs` / `capMs`. `statedResetCapMs` is the longest a RUNNER (not GitHub)
+  // back-off waits on a reset time the runner stated before it goes half-open and lets one launch probe; a probe
+  // refused again re-blocks for at most this long. Default 30 min. 2026-12-09: a stated 9 pm reset outlived a
+  // lifted spend limit and idled every build lane for hours.
+  upstream: z.object({ ...win(120_000, 3_600_000, 2), statedResetCapMs: ms.default(1_800_000) }).prefault({}),
+  // Claude policy blocks (src/refusal.ts `policy_block`). One holds only the card that hit it
+  // (labelled `blocked`, never retried by the Foreman). `threshold` blocks within `windowMs`, across
+  // cards, escalate to the shared `upstream` back-off: a burst of blocks is what got a customer's model
+  // rate-limited for an hour. Default 3 within 15 min.
+  policyBlock: z.object({ windowMs: ms.default(900_000), threshold: count(3) }).prefault({}),
   // GitHub's search bucket (30 requests a minute) refused work. Its own window,
   // not `upstream`'s hour-scale one: the bucket refills each minute. Default 65 s
   // rising to 5 min. 2026-11-18: a search trip windowed as core paused every lane for an hour.

@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import { pickEnv, shipperEnvNames, setLabelEnv, SESSION_ENV_ESSENTIALS } from "../session/env.js";
@@ -7,6 +9,8 @@ import { recordContractPath } from "../contract/usage.js";
 import { setContractReaderEnv } from "../handoff-contract.js";
 import { cliTail, parseReviewTrailerRecords, parseUnrelatedErrors, runAgentCli, type CliRun } from "./agent-cli.js";
 import type { Deployer, DeployResult, DeployTrailer, ForemanPlugin, UnrelatedErrors, Verifier, VerifyResult, PluginCatalogEntry, PreviewResult } from "./contract.js";
+
+const execFileAsync = promisify(execFile);
 
 /**
  * The SRE (`<srePath>/bin/sre.mjs`) as the verifier and deployer plugin
@@ -289,6 +293,21 @@ export async function verifyProdViaSre(
   return readVerify(r, repoConfig, prNumber, what, logger);
 }
 
+/**
+ * When the SRE checkout last moved to another commit (epoch ms): the time of its newest HEAD reflog entry, not the
+ * commit's own date, since a fix is only usable once it is checked out here. Null when it cannot be read.
+ */
+export async function sreCodeChangedAt(config: AgentConfig): Promise<number | null> {
+  if (!config.srePath) return null;
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", config.srePath, "log", "-g", "-1", "--date=unix", "--format=%gd", "HEAD"], { timeout: 10_000 });
+    const s = /@\{(\d+)\}/.exec(stdout)?.[1];
+    return s ? Number(s) * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
 export class SrePlugin implements ForemanPlugin {
   readonly id = "sre";
   readonly roles = ["verifier", "deployer"] as const;
@@ -300,7 +319,7 @@ export class SrePlugin implements ForemanPlugin {
     whenOff: "No dev or production verification and no deploy: a merged issue goes straight on, and when no promote stage is configured either, it is commented and closed. A release PR waits for a person to merge it.",
   };
   readonly verifier: Verifier = { verifyDev: verifyViaSre, verifyProd: verifyProdViaSre };
-  readonly deployer: Deployer = { deploy: deployViaSre, previewPrerequisites: previewPrerequisitesViaSre };
+  readonly deployer: Deployer = { deploy: deployViaSre, previewPrerequisites: previewPrerequisitesViaSre, codeChangedAt: sreCodeChangedAt };
   enabled(config: AgentConfig): boolean {
     return Boolean(config.srePath);
   }

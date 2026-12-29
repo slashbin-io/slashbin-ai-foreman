@@ -6,6 +6,7 @@ import { publishSnapshot, wantsSnapshot, workSourceFor } from "./work-source.js"
 import { type ImplementationResult } from "./session/protocol.js";
 import { dispatchStages, hasStage, isCustomStage, type StageEntry, type StageResult } from "./stages.js";
 import { getQueuedSessionCount, lanesFor, setSessionLimit, stageNeedsCheckout, stageSpawnsSession, withCheckoutLock, withLaneLock, withSessionSlot, type Lane } from "./lanes.js";
+import { alignSeatRuntime } from "./skill-sync.js";
 import { CycleEvent, activeRuns, isShutdownRequested, requestShutdown } from "./phases/common.js";
 
 // The flag lives in phases/common.ts so a phase that starts several sessions in one pass can read it
@@ -13,7 +14,6 @@ import { CycleEvent, activeRuns, isShutdownRequested, requestShutdown } from "./
 export { isShutdownRequested, requestShutdown };
 import { tryCustomStage } from "./phases/custom.js";
 import { tryBatchImplementation } from "./phases/implement.js";
-import { trySkillDeliver } from "./phases/skill-deliver.js";
 import { tryFileDependencyBatchIssue, tryPromotion, trySyncDrift } from "./phases/promote.js";
 import { runReconcileStage } from "./phases/reconcile.js";
 import { tryRelease } from "./phases/release.js";
@@ -157,26 +157,14 @@ export async function runLanePass(
   rt: ForemanRuntime,
   repoConfig: RepoConfig,
   config: AgentConfig,
-  laneIn: Lane,
+  lane: Lane,
   logger: Logger,
   snapshot: SnapshotPolicy = "always",
 ): Promise<RepoCycleResult> {
-  // A sync-only (human-lane) repo runs the skill-deliver stage and nothing else; every other repo never runs it.
-  // Checked first: no onboarding (it would create labels), no records import, no board snapshot for a human repo.
-  // The exception is the review lane: a sync-only repo admits it, and `tryReview` runs only the review intake there.
-  let lane = laneIn;
-  const delivers = lane.stages.some((s) => !isCustomStage(s) && s.type === "skill-deliver");
-  const reviews = lane.stages.some((s) => !isCustomStage(s) && s.type === "review");
-  if (!!repoConfig.syncOnly !== delivers && !(repoConfig.syncOnly && reviews)) return { processed: 0, lastImplementation: null, events: [] };
   // No lane runs on a repo before it is onboarded: its labels exist (onboarding.ts).
-  // A sync-only repo skips onboarding and the records import: both write (labels, records) and delivery must not depend on them.
-  // On a sync-only repo the review lane is the intake alone: no custom stage that gates it runs there.
-  if (repoConfig.syncOnly && reviews && !delivers) lane = { ...lane, stages: lane.stages.filter((s) => !isCustomStage(s)) };
-  if (!repoConfig.syncOnly) {
-    if (config.onboarding && !(await rt.onboarding.onboardRepo(repoConfig, logger))) return { processed: 0, lastImplementation: null, events: [] };
-    // The legacy per-issue entries of `.agent-state.json` move into the record store once, before any lane reads a record.
-    await rt.legacy.importLegacyRecords(repoConfig, logger, config.allRepos ?? config.repos);
-  }
+  if (config.onboarding && !(await rt.onboarding.onboardRepo(repoConfig, logger))) return { processed: 0, lastImplementation: null, events: [] };
+  // The legacy per-issue entries of `.agent-state.json` move into the record store once, before any lane reads a record.
+  await rt.legacy.importLegacyRecords(repoConfig, logger, config.allRepos ?? config.repos);
   const key = `${repoConfig.name}/${lane.name}`;
   lanePassesInFlight.set(key, (lanePassesInFlight.get(key) ?? 0) + 1);
   try {
@@ -201,7 +189,7 @@ export async function runRepoPass(
   const results = await Promise.all(
     lanesFor(config.stages).map((lane) => runLanePass(rt, repoConfig, config, lane, logger, "never")),
   );
-  if (!repoConfig.syncOnly) await publishBoard(rt, repoConfig, logger.child({ repo: repoConfig.name }));
+  await publishBoard(rt, repoConfig, logger.child({ repo: repoConfig.name }));
   return {
     processed: results.reduce((n, r) => n + r.processed, 0),
     lastImplementation: results.find((r) => r.lastImplementation)?.lastImplementation ?? null,
@@ -285,7 +273,7 @@ async function runLaneCycle(
     base.debug(`Lane pass stopped at stage "${stage}" (${outcome}${reason ? `: ${reason}` : ""}) — later stages of the ${lane.name} lane skipped this pass`);
   }
 
-  if (!repoConfig.syncOnly && (snapshot === "always" || (snapshot === "if-work" && processed > 0))) await publishBoard(rt, repoConfig, base);
+  if ((snapshot === "always" || (snapshot === "if-work" && processed > 0))) await publishBoard(rt, repoConfig, base);
 
   return { processed, lastImplementation, events };
 }
@@ -317,6 +305,12 @@ async function runStage(
     return { result: r, processed };
   }
 
+  // The seats run from their checkouts' HEAD: bring each current with its base branch before any stage can call one.
+  // Throttled per path (skill-sync.ts), so lanes running in parallel share one fetch.
+  for (const [seat, path] of [["sre", config.srePath], ["tech-lead", config.techLeadPath], ["qa", config.qaPath]] as const) {
+    if (path) await alignSeatRuntime(seat, path, base);
+  }
+
   switch (stage.type) {
     // --- Reconcile orphaned commits (features ahead of develop with no PR) and dead zones ---
     case "reconcile":
@@ -326,10 +320,10 @@ async function runStage(
     // --- Review open feature PRs (invokes the configured review skill). The
     //    outcome-label reconcile (reviewLabelReconcile) runs inside tryReview. ---
     case "review":
-      // Every open PR's structural state is read first, whether or not the review will be offered it: a
-      // BEHIND head is updated (strict protection never clears it by waiting) and any other refusal repeated
+      // Every open Foreman-owned PR's structural state is read first, whether or not the review will be offered
+      // it: a BEHIND head is updated (strict protection never clears it by waiting) and any other refusal repeated
       // across cycles warns. Best effort: a failed read never blocks the review.
-      try { await codeHost().sweepOpenPrStates(repoConfig.githubRepo, repoConfig.baseBranch, repoConfig.productionBranch, repoConfig.repoPath, base); } catch { /* the next cycle retries */ }
+      try { await codeHost().sweepOpenPrStates(repoConfig.githubRepo, repoConfig.baseBranch, repoConfig.productionBranch, repoConfig.repoPath, base, repoConfig); } catch { /* the next cycle retries */ }
       if (await tryReview(rt, repoConfig, config, base, cycleNumber, events)) processed++;
       break;
 
@@ -383,7 +377,9 @@ async function runStage(
         const filed = await tryFileDependencyBatchIssue(rt, repoConfig, base, cycleNumber);
         if (filed) {
           events.push({
-            message: repoConfig.dependencyPreApproved
+            message: repoConfig.dependencyPreApproved === "develop-only"
+              ? `${repoConfig.githubRepo}: filed dependency batch issue #${filed}, pre-approved — queued to build on develop only, production held`
+              : repoConfig.dependencyPreApproved
               ? `${repoConfig.githubRepo}: filed dependency batch issue #${filed}, pre-approved with the production grant — queued to build and deliver to prod`
               : `${repoConfig.githubRepo}: filed dependency batch issue #${filed} — needs \`${repoConfig.triggerLabel}\` to build`,
             level: "info",
@@ -416,12 +412,6 @@ async function runStage(
     //    Paperclip. Never clears a block. ---
     case "unstick":
       processed += await tryUnstick(rt, repoConfig, config, base, cycleNumber);
-      break;
-
-    // --- Human lane: put the golden skills on an `approved-for-human` issue's
-    //    feature branch. Sync-only repos only (runLanePass); never builds. ---
-    case "skill-deliver":
-      processed += await trySkillDeliver(rt, repoConfig, config, base, events);
       break;
   }
   return { result: { outcome: "ok" }, processed, lastImplementation };

@@ -17,7 +17,9 @@ action you are about to take is not one of these seven, you are doing someone el
 Dependency-batch issues (Dependabot version and security updates) on a `dependencyPreApproved` repo are **filed by the Foreman
 with both `approved` and `deliver-to-prod`** (owner, 2026-11-06: standing production grant for dependency upgrades and security
 patches). The release gate therefore finds the grant on the issue itself (check 0 passes); you still run checks 1-6 and sign
-`ready for prod release` per issue, and the SRE verifies dev and prod. A batch on a repo that is not pre-approved is filed bare.
+`ready for prod release` per issue, and the SRE verifies dev and prod. A batch on a repo set to
+`"develop-only"` is filed with `approved` and `dev-only`: it builds, and stays out of production until `dev-only` is removed.
+A batch on a repo that is not pre-approved is filed bare.
 The Foreman only files with the label; it never decides a release.
 
 `deliver-to-prod` on an epic is **not** an input the Foreman acts on: it never decides a release
@@ -52,7 +54,7 @@ poll (every 5 minutes); touching it cancels or duplicates a stage.
 | `needsRuling` | — | paused; the card stays Blocked on the EM, through a later "changes requested" update and a restart, until the ruling's revise starts | **yours:** `/rule-on-scope <repo> <pr>` and a PR comment opening `**EM scope ruling`; or, for a skip that spent its attempts, change the issue |
 | `blocked` | `blocked` | paused: no build, and no review, QA-before-merge or revise of its open PR (foreman#167); the unstick stage calls the EM plugin (§3). The card's block (reason, holder, stage) survives a restart; a block a person or a seat's escalation put on the card is never undone while the issue stays at that stage | read the reason, fix what it names, then lift `blocked` or edit the issue — **on the issue, never the board** |
 
-**QA before the merge (`qaBeforeMerge`, default off, EM#923).** For a `qaRepos` repo with the flag on, the order is review, QA, then SRE: the Tech Lead approves without merging (trailer `merged=no hold=qa-pending`, not a failure), QA runs `check --local` on that head (it boots the PR itself; it gets only the registry bearer), and only a PASS has the Tech Lead merge before the SRE's dev verify. The merge is `review-pr --merge-approved <the full sha QA passed>`: merge only, never a new judgment. Trailer `hold=head-moved` (the PR head changed after QA) means no merge, nothing charged, and the card goes back to review for the new head; `hold=not-approved` is a charged hold. Only a consistent result is remembered (PASS with exit 0, FAIL with exit 1, marker keyed by the full head sha); an inconsistent one posts `verdict=INCONSISTENT`, holds on every retry, and is not a review round. The card stays `inReview` and shows `qaReviewing` while QA runs. A QA FAIL moves it to `changesRequested`, counts as a review round toward the review-rounds alert (a FAIL that stands on an unmoved head posts a `foreman-qa-fail-stands` comment, so each send-back is a round), and the revise session is handed QA's failing lines **only from a FAIL on the current head** (a FAIL on an older head is stale and is not handed over, and a later re-run PASS on the same head replaces its FAIL; `qaFailLinesForHead`); the SRE never sees it. **A FAIL that was QA's own defect (a QA fix has since merged) is cleared by a PR comment opening `**EM QA re-run` on the open PR:** when it is newer than the latest QA Report for that head, the next QA pass voids the reused verdict for that sha and runs `check --local` again instead of reusing the marker. It is spent by the fresh report it produces (so it runs once per comment; a later FAIL on the same sha stands again until you post another), and it is not a review round. **It works from `pr pending actions` too** (where the FAIL left the card, owned by the revise phase): before any revise gate or session, the revise phase sees the comment (newer than every QA Report for the current head), sends the card back to review (move `qaRerunRevise`, `changesRequested` → `inReview`), clears the no-commit streak and launches nothing; the next review/QA pass then runs `check --local`. Without it, an unmoved head keeps posting `foreman-qa-fail-stands` every round. The same comment on a merged PR is the post-merge re-run (`pendingVerification` → `qaRerun`). Holds `qa-held-qa-local-boot-failed` and `qa-held-qa-local-seed-missing` (owner QA / Console), `qa-held-worker-data-unavailable`, `qa-held-attribution-unavailable` and `qa-errored` are tooling holds: deferred, nothing charged, nothing merged. Flag off or repo QA does not cover: unchanged.
+**QA before the merge (`qaBeforeMerge`, default off, EM#923).** For a `qaRepos` repo with the flag on, the order is review, QA, then SRE: the Tech Lead approves without merging (trailer `merged=no hold=qa-pending`, not a failure), QA runs `check --local` on that head (it boots the PR itself; it gets only the registry bearer; its report on the PR shows up to 8 screenshots, kept 30 days), and only a PASS has the Tech Lead merge before the SRE's dev verify. The merge is `review-pr --merge-approved <the full sha QA passed>`: merge only, never a new judgment. Trailer `hold=head-moved` (the PR head changed after QA) means no merge, nothing charged, and the card goes back to review for the new head; `hold=not-approved` is a charged hold. Only a consistent result is remembered (PASS with exit 0, FAIL with exit 1, marker keyed by the full head sha); an inconsistent one posts `verdict=INCONSISTENT`, holds on every retry, and is not a review round. The card stays `inReview` and shows `qaReviewing` while QA runs. A QA FAIL moves it to `changesRequested`, counts as a review round toward the review-rounds alert (a FAIL that stands on an unmoved head posts a `foreman-qa-fail-stands` comment, so each send-back is a round), and the revise session is handed QA's failing lines **only from a FAIL on the current head** (a FAIL on an older head is stale and is not handed over, and a later re-run PASS on the same head replaces its FAIL; `qaFailLinesForHead`); the SRE never sees it. **A FAIL that was QA's own defect (a QA fix has since merged) is cleared by a PR comment opening `**EM QA re-run` on the open PR:** when it is newer than the latest QA Report for that head, the next QA pass voids the reused verdict for that sha and runs `check --local` again instead of reusing the marker. It is spent by the fresh report it produces (so it runs once per comment; a later FAIL on the same sha stands again until you post another), and it is not a review round. **It works from `pr pending actions` too** (where the FAIL left the card, owned by the revise phase): before any revise gate or session, the revise phase sees the comment (newer than every QA Report for the current head), sends the card back to review (move `qaRerunRevise`, `changesRequested` → `inReview`), clears the no-commit streak and launches nothing; the next review/QA pass then runs `check --local`. Without it, an unmoved head keeps posting `foreman-qa-fail-stands` every round. The same comment on a merged PR is the post-merge re-run (`pendingVerification` → `qaRerun`). Holds `qa-held-qa-local-boot-failed` and `qa-held-qa-local-seed-missing` (owner QA / Console), `qa-held-worker-data-unavailable`, `qa-held-attribution-unavailable` and `qa-errored` are tooling holds: deferred, nothing charged, nothing merged. Flag off or repo QA does not cover: unchanged.
 
 **Builder preflight (on for every QA-covered repo).** After a build or revise session pushes, and before the card's label moves to review, the Foreman runs `qa.mjs preflight --local --repo R --ref <the pushed head sha>` (same secrets runner and registry bearer as the local QA run; 20-minute cap). It boots the branch, captures the pages the PR touches at every registry viewport and checks, with no model call, page-level horizontal overflow, elements clipped by `overflow:hidden`, and a pixel diff against QA's local baseline (information only). Exit 1 (findings): a fix session runs on the same branch with QA's finding lines, then preflight runs again, at most 2 fix rounds; a fix that pushes nothing ends the loop. Exit 3 (could not run), a timeout, an unreadable head or a repo QA does not cover never blocks: a could-not-run, or a finding that survives the rounds, is a PR comment opening `## Builder preflight`, and the PR goes to review. QA's own `--local` gate stays the independent check and is unchanged; a clean preflight does not skip it. Nothing for the EM to do unless the comment keeps appearing with the same could-not-run reason, which is a QA tooling defect to file on QA.
 
@@ -78,11 +80,7 @@ so it is kept (a seat escalating during its own run stays Blocked), and a
 ruling block a Paperclip outage lost is re-delivered on the next pass. Never fix a card by hand
 that the next pass would place: fix the issue.
 
-**Human-lane repos (`syncOnly`, stage `skill-deliver`).** Not a lifecycle stage: no card, label or PR. For each open
-`approved-for-human` issue in a `syncOnly` repo the Foreman pushes the current golden skills as one commit on
-`feature/<N>-<slug>` cut from `origin/<base>` (never when the base is current; an existing `feature/<N>-*` is left alone unless every commit on it is the Foreman's own delivery commit and no PR exists, then it is rebuilt on the current base), so the
-person's direct-mode session resumes it. EM input: none. Adding a human-lane repo to the Foreman means a `syncOnly`
-entry in `.ai-agent.json`, never an implement/review lane (`docs/skill-sync.md`).
+**Human-lane repos.** The Foreman has no role there: a repo the registry puts on the `human` delivery lane is not a Foreman repo and has no entry in `.ai-agent.json` (a `syncOnly` entry fails config load). EM input: none.
 
 **An `approved-for-human` issue on a Foreman-built repo.** It is a person's, not the Foreman's. Its Paperclip card is held by the one configured `paperclip.humanUserId` (one person today), and the Foreman does not implement it. So one repo can carry both Foreman-built (`approved`) and human-built (`approved-for-human`) issues; the builder lane is per issue, not per repo. EM input: none.
 
@@ -119,6 +117,21 @@ one comment on it: "This looks like the fix for #N; mark #N as blocked by this i
 this a sub-issue of #N, or it queues behind #N." It moves no card and is not a block. Add the
 link and the next pass builds the fix first.
 
+**A person's PR with no approved issue** (foreman#533). When an open feature PR names no open `approved` issue and at least one
+of its commits is a person's (not the Foreman's login, `trustedActors` or `backoff.skip.agentLogins`; a merge commit or a GitHub App counts like any other; a commit tied to
+no account is a person's), the Foreman raises the unstick kind `unlinked-pr` once for that PR, before any review, and holds the
+review until you answer. Write the issue from the PR, link it in the PR body with `Related to #N` and end the PR title with `(#N)`; the next pass adopts it when the PR's branch starts `foreman/` (any other branch: next paragraph). Never a closing keyword: where the base is the default branch it closes the card at merge, and the release then reads as work with no issue.
+Escalated or declined, the PR is reviewed with no issue, as an agent's is. One that names an open issue without `approved` is raised
+too, and stays held until the issue is approved or the PR is closed. With no EM configured, or commit authors that cannot be read,
+nothing is raised. An EM that cannot be reached after 3 calls does not hold the PR.
+
+**A person's PR on a branch the Foreman does not own** (foreman#45). A PR that names an approved issue from a branch that does not
+start `foreman/` covers the issue, so nothing is built twice, but no stage reviews or merges it. When a person wrote any of its
+commits, the build pass raises `unlinked-pr` once for it with a reason that says `SIDE BRANCH`. The EM re-homes it with
+`scripts/foreman/rehome-side-branch.mjs` (EM repo): the same head commit on `foreman/<issue>-<slug>`, a PR from there that names the issue
+with `Related to #N` and `(#N)` in the title, and the person's PR pointing at it instead of the issue. Never rewrite or push to their branch: with their commits unchanged, their PR shows merged when yours
+merges with a merge commit. An agent's own side branch is not raised.
+
 **An orphan feature PR the Tech Lead asked changes of** (foreman#135). A feature PR that names no issue (a commit a person
 pushed straight to the base branch, which the reconciler turned into a PR) holds the build queue, and no stage revises it: revise is
 issue-driven. While it is under review the Tech Lead decides it and the queued issues wait. Once its current review verdict is
@@ -136,7 +149,7 @@ itself when its check turns true):
 | `verify-no-pr` | `pr merged` with no merged PR closing the issue | `mergedPrFound` | link the PR or fix the label history |
 | `verify-held` | dev verification failed, waiting out back-off | `specEdited`, `correctionMerged` | none — wait |
 | `verify-exhausted` | dev verification spent its attempts | `specEdited`, `correctionMerged` (an issue that corrects it, linked as below, had its PR merged to base after the hold: re-verifies, forcing the SRE to run again), `baseAdvanced`, `holdNoLongerCharged`, and for a deploy failure (`dev-verify-failed`, `deploy=…`) `srePassedSince` (the SRE's newer PASS evidence for the merge: `pr approved` with no new run) and `deployRepaired` (a newer SUCCESS dev deployment on the merge SHA, or any status newer than the hold in the dev deployment's history showing a redeploy began (Railway reuses one GitHub deployment per SHA and can leave a stale `failure` as the newest status, SLA-4625): re-verifies, forcing the SRE, which reads Railway, to decide) | edit the spec, or file the fix linked to the held issue and let it merge; a repaired environment needs nothing |
-| `revision-exhausted` | revise failed twice | `prHeadMoved` | rule on scope or file the fix |
+| `revision-exhausted` | revise failed twice | `prHeadMoved`, `rulingPosted` (an `**EM scope ruling` PR comment newer than the moment the retries ran out: clears the failure count and the stopped/escalated state and buys one more revise on the unchanged head) | rule on scope or file the fix |
 | `revision-stalemate` | revise made no commit twice on the same PR head (kept across restarts and idle passes; cleared by a push, the PR closing, or an `**EM scope ruling` PR comment newer than the last no-commit round, which buys one more revise) | `prHeadMoved`, `rulingPosted` | rule on scope |
 
 A hold that stands on one PR (`revision-exhausted`, `revision-stalemate`, and the unstick kind `needs-ruling`) also ends
@@ -151,7 +164,7 @@ retried on `backoff.releaseRetry` (5 min → 2 h) — wait.
 
 - **`predeploy-stop` re-checks itself.** The Foreman records the stop on the release PR
   (`predeployStop`: time, issues, head, the SRE's reason). No sooner than
-  `backoff.predeployStopRecheckMs` (default 24 h) after the last STOP, it asks the SRE to run the
+  `backoff.predeployStopRecheckMs` (default 24 h) after the last STOP, or as soon as the SRE checkout moves to new code when the STOP's gap class is `tooling-gap` or `spec-defect` (once per change), it asks the SRE to run the
   pre-deploy check again (read-only; the SRE's deploy returns `owner-hold` without validating while an issue is `blocked`, so the Foreman lifts its own `blocked` first and puts it back on anything but a merge). A **PROMOTE** merges the release, and the Foreman lifts `blocked` from
   those issues itself and goes on as usual. A **repeat STOP** keeps `blocked`, restarts the 24 h clock and posts
   **no** comment when the SRE's diagnosis (verdict text and gap class, never the evidence URL) is the same as the last one; it comments only when the reason changed. You
@@ -160,7 +173,13 @@ retried on `backoff.releaseRetry` (5 min → 2 h) — wait.
   other account ever applied) is never retried, and neither are `merge-refused-repeatedly` and
   `merge-blocked-check`. A re-check that ends in a Tech Lead refusal, `merge-refused-repeatedly` or `merge-blocked-check` puts `blocked` back and ends the timed retry (the record is deleted: a person decides). An `owner-hold` or a transient failure puts `blocked` back and keeps the record. A `predeploy-stop` raised before this record existed has none: lift it by hand once.
 
-Build-side refusals (no card move; one comment each): a missing or invalid `## Acceptance`,
+Build-side refusals (no card move; one comment each): an issue filed by, or approved by, an account the repo's `trustedActors` list does not name (hold
+`untrusted-actor`; one comment names the actor and the list; no `blocked` label and no block to lift:
+waiting for a trusted account is the hold). An unlisted **author** never builds, whoever approves it: file
+the request as a new issue to Slashbin's standard. An unlisted **approver** is released by re-approving
+(a trusted account re-applying `approved` releases it next cycle). A failed author or approver read builds
+nothing and says nothing until it succeeds),
+a missing or invalid `## Acceptance`,
 an unmet Pre-Flight readiness fence, an unmerged blocked-by link (silent), a dead blocker
 (closed with no PR: dependents are blocked and the EM is told). Each needs the spec or the
 blocker fixed, then nothing — the next poll picks it up.
@@ -170,7 +189,7 @@ blocker fixed, then nothing — the next poll picks it up.
 The `unstick` stage asks the EM plugin (`src/plugins/em.ts`, which runs `bin/em.mjs unstick`) about each stuck item, by kind (`UNSTICK_KINDS`,
 `src/unstick.ts`): `skip`, `divergence`, `verify-held`, `verify-exhausted`, `verify-no-pr`,
 `revision-exhausted`, `revision-stalemate`, `needs-ruling`, `dead-zone`, `deploy-failed`,
-`release-gate`, `rework-decision`, `unrelated-error`, `epic-ready-to-close`, `dependency-batch-loop`, `unlinked-fix`, `epic-decompose`, `corrective-chain`, `check-defect`, `landed-changes-requested`. Verify holds become candidates only after their attempts are spent,
+`release-gate`, `rework-decision`, `unrelated-error`, `epic-ready-to-close`, `dependency-batch-loop`, `unlinked-fix`, `epic-decompose`, `corrective-chain`, `check-defect`, `stalled`, `landed-changes-requested`, `unlinked-pr`. Verify holds become candidates only after their attempts are spent,
 except `rework-decision`: the first visual QA FAIL, or the first charged verification failure that returned a
 verdict, is called in the same cycle, with the PR, the files it touched, the verdict and the evidence links in
 the reason. It is one call per failure (a retry that fails the same way keeps the first evidence); a charged
@@ -192,7 +211,10 @@ or the operator-hold label (each means a person must act; the EM's `NOT_DUE` lis
 releases itself when it closes), and either has no child or is at a feature boundary: every filed child closed while the epic's
 numbered `**Decomposition plan` comment still lists unfiled features (the close gate's rule, EM#1074). Both tests are the EM's own (`epic-coverage.mjs`, `scripts/lib/epic-children.mjs`, `scripts/lib/epic-plan.mjs`, `scripts/lib/epic-decompose.mjs`),
 never copied here: the Foreman asks `bin/em.mjs decompose-candidates --json` (a board scan, so at most every 30 minutes,
-and not at all while a call is open) and gets `[{epic, approvedAt, after?, requeue?}]`, oldest approval first (`after` is the last-filed child at a boundary). An epic whose Paperclip card is `blocked` is left out of that list (the EM reads the card, `scripts/paperclip/blocked-epic-cards.mjs`; the Foreman cannot, its card index is per configured repo), so a blocked card is never dispatched and nothing retries it. An EM escalation or timeout leaves the epic's card blocked on its owner; the card leaving `blocked` is the only re-queue, shown as `requeue: n` (the EM's count of its own escalation markers) which makes a new question, not a timer or attempt counter. It raises the oldest epic that has
+and while a call is open only with the stall clock on) and gets `[{epic, approvedAt, after?, requeue?, stalled?}]` (`after` is the last-filed child at a boundary). A `stalled`
+entry is a third trigger: an open card under the epic, in a repo the EM builds, that nobody has touched for 2 business days.
+Its `after` is that card and when it was last touched, and the call asks the EM to move that card, not to break the epic
+down. Stalled entries are asked after all the others, each group oldest approval first. An epic whose Paperclip card is `blocked` is left out of that list (the EM reads the card, `scripts/paperclip/blocked-epic-cards.mjs`; the Foreman cannot, its card index is per configured repo), so a blocked card is never dispatched and nothing retries it. An EM escalation or timeout leaves the epic's card blocked on its owner; the card leaving `blocked` is the only re-queue, shown as `requeue: n` (the EM's count of its own escalation markers) which makes a new question, not a timer or attempt counter. It raises the first one that has
 no question yet, one at a time, repo-level (issue 0) on the first repo that runs stages; `dedupeKey` is the epic, the time of its
 last `labeled approved` event and, at a boundary, the last-filed child, so a re-approval or the next boundary is a new question and a standing one is never asked twice. One call is open across all epics (`decomposeInFlight`, read from the repo record, so a restart never starts a second); the next starts only after the EM's verdict is recorded. The EM runs
 `/decompose-epic <N>` under its one-feature-at-a-time rule and answers on the epic: acted only if a child exists afterwards (at a boundary: a child newer than `after`),
@@ -208,13 +230,22 @@ has a third corrective: a same-repo issue #N is blocked by, filed after #N's PR 
 off (a `Dark flag`, so it stops holding the release) or redesigns the remaining work as one issue (#353:
 nine correctives in 24 hours held its release).
 `landed-changes-requested` fires when commits reach a lane repo's base branch without an approved PR and the Tech Lead's
-range review asks for changes (dark behind `FOREMAN_LANDED_REVIEW`, off unless set: off, it reads, calls and writes nothing;
-slashbin-ai-foreman#393). The reconcile stage, last, compares `origin/<baseBranch>` after its fetch with the repo record's
+range review asks for changes (on by default since EM#4646; `FOREMAN_LANDED_REVIEW=0` turns it off, and off it reads, calls
+and writes nothing; slashbin-ai-foreman#393). The reconcile stage, last, compares `origin/<baseBranch>` after its fetch with the repo record's
 `landedHead`. With none it records the head and asks nothing (no backfill). When they differ it runs the Tech Lead's
 `review-landed --repo --base --from <landedHead> --to <head>` once per range; the Tech Lead owns the provenance rule. COVERED or
 APPROVE records the head. REQUEST_CHANGES raises one notice (subject 0, `dedupeKey` `<from>..<to>`), then records the head, then
 posts one warn event. Any other outcome (exit 1/2/3, the 20-minute timeout, a trailer for another range) leaves the record and asks
-again next pass. The base branch is never blocked; the EM files the corrective. The EM accepts the kind before the flag is set.
+again next pass. The base branch is never blocked; the EM files the corrective.
+
+**A release held by `blocked` is read for fix-forward first (EM#4646).** The release stage reads each held issue's GitHub
+"blocked by" links (`src/phases/fix-forward.ts`). A held issue with none: the hold reads as before, and past the stall clock's
+bound the EM is told to `revert`. Fix cards linked and one still unmerged: nobody is asked; the stall resolves and the log
+names the cards it waits on. Every fix card merged, on the Foreman's own Tech Lead refusal (not a person's `blocked`): the
+Foreman runs `review-landed --from <production head> --to <release head>` once per release head; APPROVE or COVERED lifts
+its `blocked` with a comment, and the next pass asks for the promotion approval again. A refusal, a person's `blocked` or
+another stop is reported to the EM as `re-review`. **To fix forward, the EM links each fix card as "blocked by" on the held
+release card;** an unlinked fix card is invisible to this read.
 `check-defect` fires when one verifier check defers dev verification on two different PRs (dark behind `FOREMAN_CHECK_DEFECT`,
 off unless set: off, it writes and raises nothing; slashbin-ai-foreman#366). Failed verdicts never count: they are findings about the
 change. Its subject is the lowest affected issue, `dedupeKey` the check id (`<owner/repo>:<slug>`) plus the sorted affected list, so a newly
@@ -241,6 +272,8 @@ every kind in `nextStep`: a `failed` entry whose 3 attempts are spent is called 
 (`SPENT_QUESTION_REARM_MS`) one call each time, the wait doubling (1 h, 2 h, 4 h, up to 24 h; `SPENT_QUESTION_REARM`), never a fresh burst of 3; the first burst running out gives one give-up notice. Delivered entries (`invoked`, `escalated`,
 `declined`) are never re-armed this way.
 
+**One pass is bounded.** An unstick pass starts no new EM session after 30 minutes (`UNSTICK_PASS_BUDGET_MS`, `src/phases/unstick.ts`); the questions not asked wait for the next pass, which asks the least recently asked first, fresh ones before retries.
+
 **Kind contract.** At startup the Foreman runs `bin/em.mjs kinds --json` and compares it with
 `UNSTICK_KINDS`; a kind the EM does not publish is logged as an error. If the EM rejects a kind
 (`unknown kind '<kind>'; nothing written`, exit 3), the entry is recorded `failed`, not `declined`,
@@ -251,7 +284,7 @@ After 3 failed calls (`UNSTICK_MAX_ATTEMPTS`) the Foreman posts a give-up commen
 logged). **That comment means the EM failed its stage** — a give-up is never the first the owner hears
 of a stuck card.
 
-**An `invoked` answer on an issue is a handoff, not a resolution** (a repo-level alert, issue 0, has no issue to watch: once the EM took it, it is delivered and never recalled; for the two notice kinds, `unrelated-error` and `epic-ready-to-close`, that delivery also leaves a receipt on the repo record (`receipts`, key to time) and deletes the entry, and `raiseAll` skips a receipted key. Each kind's lifecycle, `notice`, `handoff` or `blocker`, is declared in `UNSTICK_LIFECYCLES` in `src/unstick.ts`). If the question still stands, the Foreman
+**An `invoked` answer on an issue is a handoff, not a resolution** (a repo-level alert, issue 0, has no issue to watch: once the EM took it, it is delivered and never recalled; for the three notice kinds, `unrelated-error`, `epic-ready-to-close` and `landed-changes-requested`, that delivery also leaves a receipt on the repo record (`receipts`, key to time) and deletes the entry, and `raiseAll` skips a receipted key. Each kind's lifecycle, `notice`, `handoff` or `blocker`, is declared in `UNSTICK_LIFECYCLES` in `src/unstick.ts`). If the question still stands, the Foreman
 calls `unstick` again after `backoff.handoff` (10 min, 30 min, 90 min), then posts a second kind of
 give-up — "the EM took this hold but nothing moved" — @ the same owner, about 7 h after the first
 call. So on a re-call, check whether the seat you handed to is still alive before handing again: a
@@ -260,7 +293,7 @@ seat that ran out of tokens leaves a blocked card and nothing else (SLA-3693, 20
 **A refusal is not a failure.** When `em.mjs unstick`'s output ends in the runner's limit message
 (out of tokens, rate-limited; the patterns are the Foreman's `runner` config), the outcome is
 `refused`: no attempt is spent, the pass stops calling, and the call is made again once the stated
-reset (or the upstream back-off window) has passed.
+reset (or the upstream back-off window) has passed. A run that fails on GitHub's API rate limit for the EM's account (not exit 0, 2 or 3) is `refused` the same way, the pause lasting to the account's reset or 15 minutes when it cannot be read (`src/plugins/em.ts`).
 
 ## 4. Release: how work reaches production
 
@@ -314,9 +347,11 @@ reads the unresolved stalls: each escalation delay, the count open past the boun
 The unstick pass reports two causes. `handoff-gave-up` opens when a handoff gives up (the spent-question path or the
 handoff watch), started at the question's `since`, and resolves when no question stands on the issue. `epic-unanswered`
 opens for each epic the EM lists as due (`afterClosedAt`, else `approvedAt`) on the host repo's record under the epic's
-number, and resolves when the epic is no longer in a scan's list. The repo record's `epicStalls` index names the epics
-with an open stall, so a restart resolves them without remembering the previous scan. A scan runs while an
-`epic-decompose` call is open only if that index is non-empty.
+number, and resolves when the epic is no longer in a scan's list. An epic whose current breakdown question was never
+asked is queued, not stalled: it opens none, and one it already holds is resolved. A `stalled` entry (§3) opens one only once the
+EM's call for it has spent its attempts and the card is still listed (queued behind the breakdowns is not stalled). The repo record's `epicStalls` index names the epics
+with an open stall, so a restart resolves them without remembering the previous scan. A scan also runs while an
+`epic-decompose` call is open, so the epic just asked gets its stall while the call is pending, refused or retrying.
 
 It also reports stage stalls (`src/stage-stalls.ts`) for a card that waits where no phase fails, read from the work
 source's snapshot, owned per the process map: `stage-approved` and `stage-prod-verify-held` (resolver `Foreman`: it
@@ -325,7 +360,11 @@ seat), and `stage-pending-verification`, `stage-awaiting-release`, `stage-releas
 (resolver `unstickEscalationOwner`: the outcome gate and the release are the EM's). Each starts on the first pass that
 sees the card at the stage and resolves on the first that sees it elsewhere or closed; the repo record's `stageStalls`
 index finds a closed card's stall. None opens on a card another unresolved stall already covers (its own record, or
-named in a release stall's `affected`). A pass that cannot read the open issues or the stages opens and resolves
+named in a release stall's `affected`), nor on a `releasing` card whose merged release waits on a time the SRE named that
+is still ahead (`wait-until-…`: it is live and re-verified then; past that time it stalls as before), nor on a card at
+the outcome gate whose `release-gate` question the EM answered `escalated` or `declined`, or took while `grant-state`
+reports the repo held out of production (`repoHold`) and the card ungranted, or took with the shipped-dark label already on the card (it waits on what that answer
+named, and a label or grant change asks the gate again). A pass that cannot read the open issues or the stages opens and resolves
 none of them; a stall already open keeps aging, and the sweep still raises it past the bound, since its card was last
 seen waiting. Resolving a stall drops its `stalled` question, and the pass re-reads that card before it delivers anything.
 

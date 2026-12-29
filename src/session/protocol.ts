@@ -284,6 +284,8 @@ export function extractStreamResult(stdout: string): string | undefined {
  * by src/refusal.ts (`detectUpstreamLimit`): this module only parses, it imports nothing.
  */
 export interface UpstreamLimit {
+  /** `policy_block`: holds one card, not the runner (src/refusal.ts). */
+  kind?: "policy_block";
   reason: string;
   resetAtMs?: number;
 }

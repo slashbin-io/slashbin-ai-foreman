@@ -408,3 +408,40 @@ test("the implement phase aligns local base before the sync and the session", as
   const start = src.indexOf("await resolveStartRef(repoConfig, skillSync)");
   assert.ok(start > src.indexOf("skillSync = await rt.skillSync.syncSkillsForIssue(") && start < src.indexOf("await implementApprovedIssues("), "the start ref is resolved after the sync, before the session");
 });
+
+test("seat runtime: a checkout behind its upstream is fast-forwarded (branch read from upstream)", async () => {
+  ss.resetSeatAlignThrottle();
+  const repo = makeRepo(tmp, CURRENT);
+  const seed = join(tmp, "seed");
+  put(seed, "seat.txt", "merged seat fix\n");
+  git(seed, "add", "-A"); git(seed, "commit", "--quiet", "-m", "seat fix");
+  git(seed, "push", "--quiet", "origin", "develop");
+  const l = logger();
+  await ss.alignSeatRuntime("sre", repo, l);
+  assert.equal(git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "origin/develop"));
+  assert.ok(l.lines.some((x) => x.includes("fast-forwarded")));
+});
+
+test("seat runtime: ahead or dirty is warned with path and reason, never thrown; ask within the window is shared", async () => {
+  ss.resetSeatAlignThrottle();
+  const ahead = makeRepo(tmp, CURRENT);
+  put(ahead, "local.txt", "x\n"); git(ahead, "add", "-A"); git(ahead, "commit", "--quiet", "-m", "local");
+  const l = logger();
+  await ss.alignSeatRuntime("tech-lead", ahead, l);
+  assert.ok(l.lines.some((x) => x.startsWith("warn:") && x.includes(ahead) && x.includes("commit(s) origin/develop does not")));
+  ss.resetSeatAlignThrottle();
+  const dirty = makeRepo(mkTmp("seat-dirty-"), CURRENT);
+  put(dirty, "README.md", "edited\n");
+  const l2 = logger();
+  await ss.alignSeatRuntime("qa", dirty, l2);
+  assert.ok(l2.lines.some((x) => x.startsWith("warn:") && x.includes(dirty) && x.includes("uncommitted")));
+  const l3 = logger();
+  await ss.alignSeatRuntime("qa", dirty, l3);
+  assert.equal(l3.lines.length, 0, "throttled: no second run inside the window");
+});
+
+test("the orchestrator aligns seat runtimes before dispatching a stage", () => {
+  const src = readFileSync(join(root, "src/orchestrator.ts"), "utf8");
+  const a = src.indexOf("await alignSeatRuntime(seat, path, base)");
+  assert.ok(a > 0 && a < src.indexOf("switch (stage.type)"));
+});

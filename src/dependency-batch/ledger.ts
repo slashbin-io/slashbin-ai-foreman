@@ -22,6 +22,8 @@ export type BatchOutcome = "landed" | "partial" | "refused";
 export interface BatchHistory {
   /** The PRs of the batch, so a landed issue can find what to retire. */
   prs: DependencyPrRef[];
+  /** The alert refs of the batch (`DependencyBatch.alerts`); absent on a PR-only batch. */
+  alerts?: string[];
   /** ISO time of each filing of this batch, oldest first. */
   filings: string[];
   /** The issues filed for it. */
@@ -39,6 +41,12 @@ export interface BatchHistory {
 export interface DependencyBatchLedger {
   /** The history of `batch`: `{}`-like `undefined` when never filed, `null` when the ledger cannot be read. */
   historyOf(repo: RepoConfig, batch: DependencyBatch): Promise<BatchHistory | undefined | null>;
+  /**
+   * The alert refs already put to a builder: in a batch that ended, or in one filed with an issue in the last 7 days.
+   * Alerts are read from the default branch, so one stays open after its fix merges to the base branch, and one with no
+   * compatible fix stays open for good; without this each change to the set would file them again. `null` when unreadable.
+   */
+  alertsAlreadyFiled(repo: RepoConfig, now: Date): Promise<ReadonlySet<string> | null>;
   /** Record a filing of `batch` at `at`. False when it could not be saved (and then nothing may be filed). */
   recordFiling(repo: RepoConfig, batch: DependencyBatch, at: Date): Promise<boolean>;
   /** Attach the issue filed for `batch`. */
@@ -51,6 +59,17 @@ export interface DependencyBatchLedger {
 
 /** Entries that never reached a terminal outcome and have not been filed for this long are dropped. */
 const STALE_OPEN_ENTRY_MS = 7 * 24 * 60 * 60_000;
+
+/** The rule behind `alertsAlreadyFiled`, over a ledger's entries. A filing with no issue attached never reached a builder. Pure. */
+export function filedAlertRefs(entries: Iterable<BatchHistory>, now: Date): Set<string> {
+  const refs = new Set<string>();
+  for (const h of entries) {
+    const last = h.filings[h.filings.length - 1];
+    const recent = last !== undefined && now.getTime() - Date.parse(last) <= STALE_OPEN_ENTRY_MS;
+    if (h.outcome || (h.issues.length > 0 && recent)) for (const ref of h.alerts ?? []) refs.add(ref);
+  }
+  return refs;
+}
 
 /** The ledger on the repo's record in the work source (GitHub: the Foreman's record comment, via GitHubRecordStore). */
 export class RecordStoreDependencyBatchLedger implements DependencyBatchLedger {
@@ -66,6 +85,11 @@ export class RecordStoreDependencyBatchLedger implements DependencyBatchLedger {
     return table === null ? null : table[batch.key];
   }
 
+  async alertsAlreadyFiled(repo: RepoConfig, now: Date): Promise<ReadonlySet<string> | null> {
+    const table = await this.table(repo);
+    return table === null ? null : filedAlertRefs(Object.values(table), now);
+  }
+
   private change(repo: RepoConfig, batch: DependencyBatch, edit: (h: BatchHistory) => void, now: Date): Promise<boolean> {
     return this.records.updateRepoRecord(repo, (d) => {
       const table: Record<string, BatchHistory> = {};
@@ -74,7 +98,7 @@ export class RecordStoreDependencyBatchLedger implements DependencyBatchLedger {
         const stale = h.outcome === undefined && last !== undefined && now.getTime() - Date.parse(last) > STALE_OPEN_ENTRY_MS;
         if (!stale || k === batch.key) table[k] = h;
       }
-      const history: BatchHistory = structuredClone(table[batch.key] ?? { prs: [...batch.prs], filings: [], issues: [] });
+      const history: BatchHistory = structuredClone(table[batch.key] ?? { prs: [...batch.prs], ...(batch.alerts.length > 0 ? { alerts: [...batch.alerts] } : {}), filings: [], issues: [] });
       edit(history);
       table[batch.key] = history;
       d.dependencyBatches = table;
@@ -93,7 +117,7 @@ export class RecordStoreDependencyBatchLedger implements DependencyBatchLedger {
     const table = await this.table(repo);
     if (table === null) return null;
     for (const history of Object.values(table)) {
-      if (history.issues.includes(issue)) return { batch: DependencyBatch.fromRefs(history.prs), history };
+      if (history.issues.includes(issue)) return { batch: DependencyBatch.fromRefs(history.prs, history.alerts), history };
     }
     return undefined;
   }
