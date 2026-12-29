@@ -185,6 +185,8 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
 
   /** repo → the issues the last full eligibility pass held for an invalid Acceptance, with the reason: the board's view of the hold. */
   private readonly acceptanceHeld = new Map<string, WaitingItem[]>();
+  /** Per repo, the last pick's answer for each approved issue: what holds it, or null. Replaced whole when a pick ends. */
+  private readonly picked = new Map<string, Map<number, string | null>>();
 
   /** `identity` is the Foreman login, shared with the code host; a test gets its own. */
   constructor(private readonly identity: ForemanIdentity = new ForemanIdentity()) {
@@ -234,6 +236,18 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
     }
   }
 
+  /** Each issue an open PR into the base branch implements, and that PR, from the same cached list as `releaseIssues`. */
+  private async featurePrs(repoConfig: RepoConfig, logger: Logger): Promise<Map<number, number>> {
+    try {
+      return new Map((await getOpenPrs(repoConfig.githubRepo, repoConfig.repoPath))
+        .filter((p) => p.baseRefName === repoConfig.baseBranch)
+        .flatMap((p) => extractImplementedIssues({ title: p.title, body: p.body }).map((n): [number, number] => [n, p.number])));
+    } catch (err) {
+      logger.debug(`cards: ${repoConfig.githubRepo} feature PRs not read: ${err instanceof Error ? err.message : String(err)}`);
+      return new Map();
+    }
+  }
+
   /**
    * Every card the repo has, for an observer that owns them all: each open
    * issue with its stage (null: not approved) and title, `inRelease` read from
@@ -251,8 +265,12 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
     const signoff = await this.signoffHeld(repoConfig, open.some((i) => labelsOf(i).includes(repoConfig.lifecycleLabels.releasePending)), logger);
     const holds = await this.cardReads.holdReasons(repo, repoConfig.repoPath, blockedLabel,
       open.filter((i) => labelsOf(i).includes(blockedLabel)).map((i) => i.number), logger);
+    const prs = await this.featurePrs(repoConfig, logger);
+    const picked = this.picked.get(repo);
     const out: SnapshotCard[] = open.map((i) => {
       const hold = holds.get(i.number);
+      const pr = prs.get(i.number);
+      const pick = picked?.get(i.number);
       const stage = issueStage(labelsOf(i), release.has(i.number), repoConfig.lifecycleLabels, repoConfig.triggerLabel, blockedLabel, signoff !== null, repoConfig.github.prodHold !== null);
       return {
         item: { issueNumber: i.number, repo },
@@ -263,6 +281,8 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
         ...(hold ? { hold } : {}),
         labels: labelsOf(i),
         ...(stage === "awaitingSignoff" && signoff ? { signoff } : {}),
+        ...(pr ? { pr } : {}),
+        ...(stage === "approved" && pick !== undefined ? { pickup: { reason: pick } } : {}),
       };
     });
     const closed = (await this.cardReads.recentlyClosed(repo, repoConfig.repoPath, logger))
@@ -734,8 +754,8 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
     }
   }
 
-  /** Trigger-labelled, not `blocked`, no lifecycle label. Throws on gh failure. */
-  private async eligible(config: RepoConfig, logger: Logger): Promise<number[]> {
+  /** Trigger-labelled, not `blocked`, no lifecycle label. Throws on gh failure. `picked` collects what holds each. */
+  private async eligible(config: RepoConfig, logger: Logger, picked = new Map<number, string | null>()): Promise<number[]> {
     const issues = (await getOpenIssues(config.githubRepo, config.repoPath, logger))
       .filter((i) => hasLabel(i, config.triggerLabel) || carriesBothBuilderLabels(i.labels.map((l) => l.name), config.triggerLabel));
 
@@ -747,16 +767,16 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
         // Held, not skipped, unless a block or lifecycle label already owns the issue (case-insensitive trigger match).
         const inFlight = labels.includes(config.github.blockedLabel) || Object.values(config.lifecycleLabels).some((l) => labels.includes(l));
         if (!inFlight) {
-          held.push({
-            item: { issueNumber: issue.number, repo: config.githubRepo },
-            reason: `carries both \`${config.triggerLabel}\` and \`${HUMAN_LANE_LABEL}\`; remove one. Owner: the operator.`,
-          });
+          const reason = `carries both \`${config.triggerLabel}\` and \`${HUMAN_LANE_LABEL}\`; remove one. Owner: the operator.`;
+          held.push({ item: { issueNumber: issue.number, repo: config.githubRepo }, reason });
+          picked.set(issue.number, reason);
         }
         continue;
       }
       if (!isApprovedUnbuilt(config, labels)) continue;
-      if (await this.waitsOnBlocker(config, issue.number, logger, held)) continue;
-      actionable.push(issue.number);
+      const hold = await this.waitsOnBlocker(config, issue.number, logger, held);
+      picked.set(issue.number, hold);
+      if (hold === null) actionable.push(issue.number);
     }
     this.acceptanceHeld.set(config.githubRepo, held);
     return actionable;
@@ -801,11 +821,11 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   }
 
   /**
-   * True while a GitHub "blocked by" issue of `num` has not merged to the base
+   * What holds the issue, or null: a GitHub "blocked by" issue of `num` has not merged to the base
    * branch (dependencies.ts). An unreadable dependency list holds the issue too:
    * a stall is logged and visible, a build out of order is neither.
    */
-  private async waitsOnBlocker(config: RepoConfig, num: number, logger: Logger, held: WaitingItem[] = []): Promise<boolean> {
+  private async waitsOnBlocker(config: RepoConfig, num: number, logger: Logger, held: WaitingItem[] = []): Promise<string | null> {
     const key = `${config.githubRepo}#${num}`;
     const { hold, announce } = await this.holdOf(config, num);
     if (hold === null) {
@@ -813,7 +833,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       this.holdCommented.delete(`${key}|readiness`);
       this.holdCommented.delete(`${key}|acceptance`);
       this.holdCommented.delete(`${key}|trust`);
-      return false;
+      return null;
     }
     if (announce?.kind === "acceptance") held.push({ item: { issueNumber: num, repo: config.githubRepo }, reason: hold });
     if (announce) {
@@ -826,7 +846,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       this.blockerHoldAnnounced.set(key, hold);
       logger.info(`Holding #${num}: ${hold}`);
     }
-    return true;
+    return hold;
   }
 
   /**
@@ -836,11 +856,12 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
    */
   private async selectUncovered(config: RepoConfig, logger: Logger): Promise<number[]> {
     const repo = config.githubRepo;
+    const picked = new Map<number, string | null>();
+    let actionable: number[] = [];
 
     try {
-      const actionable = await this.eligible(config, logger);
-
-      if (actionable.length === 0) return [];
+      actionable = await this.eligible(config, logger, picked);
+      if (actionable.length === 0) { this.picked.set(repo, picked); return []; }
 
       // Loop detection: check if all actionable issues already have a PR (open or merged)
       // that references them. If so, skip — the Foreman already did the work.
@@ -869,6 +890,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       for (const pr of allPrs) {
         for (const n of extractImplementedIssues({ title: pr.title, body: pr.body })) {
           covered.add(n);
+          if (picked.get(n) === null) picked.set(n, `PR #${pr.number} already covers it, so it is not built again`);
         }
       }
 
@@ -885,12 +907,9 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       if (sideBranch.size > 0) {
         const held = this.acceptanceHeld.get(repo) ?? [];
         for (const [issue, prNumber] of sideBranch) {
-          held.push({
-            item: { issueNumber: issue, repo },
-            reason: `covered only by PR #${prNumber}, whose head is not a Foreman branch, so nothing will review or merge it. Owner: the EM — close it or re-home it onto a \`${config.branchPrefix ?? "foreman/"}\` branch`,
-            skipped: true,
-            sideBranchPr: prNumber,
-          });
+          const reason = `covered only by PR #${prNumber}, whose head is not a Foreman branch, so nothing will review or merge it. Owner: the EM — close it or re-home it onto a \`${config.branchPrefix ?? "foreman/"}\` branch`;
+          held.push({ item: { issueNumber: issue, repo }, reason, skipped: true, sideBranchPr: prNumber });
+          picked.set(issue, reason);
         }
         this.acceptanceHeld.set(repo, held);
         const key = [...sideBranch].map(([i, n]) => `${i}:${n}`).sort().join(",");
@@ -900,6 +919,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
           logger.warn(`${repo}: approved issue(s) ${[...sideBranch].map(([i, n]) => `#${i} (PR #${n})`).join(", ")} covered only by a side-branch PR; held for the EM`);
         }
       } else this.coveredSkipAnnounced.delete(`side:${repo}`);
+      this.picked.set(repo, picked);
 
       const uncovered: number[] = [];
       for (const issueNum of actionable) {
@@ -925,6 +945,9 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
       }
       return [];
     } catch (err) {
+      // Past `eligible`, the unread part is the PR list: say so, never that nothing holds them.
+      for (const n of actionable) if (picked.get(n) === null) picked.set(n, "its linked PRs could not be read, so it is not built this pass");
+      if (actionable.length > 0) this.picked.set(repo, picked);
       if (isBackoffRefusal(err)) {
         logger.debug("Failed to check for approved issues — GitHub back-off active");
         return [];

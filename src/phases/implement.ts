@@ -478,13 +478,21 @@ export async function tryBatchImplementation(
   const { skip, repoFailure } = config.backoff;
   const repoLogger = logger.child({ cycle: cycleNumber, repo: repoName, phase: "implement" });
 
+  // What the board says keeps an approved issue from being built: its own reason first, then the repo's. Set at every exit.
+  const ownWait = new Map<number, string>();
+  const boardWait = (reason: string | null, except: readonly number[] = []) =>
+    rt.memory.buildWait.set(repoName, (n) => ownWait.get(n) ?? (except.includes(n) ? null : reason));
+
   await deliverPendingHandoffs(rt, repoConfig, config, repoLogger);
   await reviseCoveredApproved(rt, repoConfig, repoLogger);
   await advanceHumanMerged(rt, repoConfig, config, repoLogger, events);
 
   // Claude is backing off (or its one half-open probe is already out): no
   // per-repo events — the back-off module has already said so, once.
-  if (isUpstreamBlocked(runnerName())) return null;
+  if (isUpstreamBlocked(runnerName())) {
+    boardWait("Not started: the agent runner is backing off");
+    return null;
+  }
 
   // A repo whose sessions keep failing pauses (backoff.repoFailure). When the
   // pause ends the count restarts, but the pause count is kept: tripping again
@@ -493,6 +501,7 @@ export async function tryBatchImplementation(
   if (failures >= repoFailure.maxFailures) {
     if (rt.memory.failurePause.waiting(repoName)) {
       repoLogger.debug(`Skipping ${repoName} — ${failures} consecutive failures, paused (pause ${rt.memory.failurePause.count(repoName)})`);
+      boardWait(`Paused: the last ${failures} build sessions on this repo failed`);
       return null;
     }
     repoLogger.info(`Failure pause over for ${repoName} — retrying`);
@@ -521,6 +530,7 @@ export async function tryBatchImplementation(
   const acceptanceHolds = [...heldWork(repoConfig)];
   await raiseSideBranchHolds(rt, repoConfig, config, acceptanceHolds, repoLogger);
   if (offered.length === 0) {
+    boardWait(null);
     // Nothing offered, so nothing waits: observers clear this repo's waits.
     await emit(rt, { kind: "waiting", repo: repoConfig.githubRepo, items: acceptanceHolds }, null, repoLogger);
     // Reset failure count when there's no work (issues were resolved externally)
@@ -538,8 +548,10 @@ export async function tryBatchImplementation(
   if (recordsOfHandOff.unavailable.size > 0) {
     repoLogger.warn(`Records unreadable, leaving these alone this cycle: ${[...recordsOfHandOff.unavailable].map((n) => `#${n}`).join(", ")}`);
     handOff = handOff.filter((n) => !recordsOfHandOff.unavailable.has(n));
+    for (const n of recordsOfHandOff.unavailable) ownWait.set(n, "Its Foreman record could not be read, so it is not built this pass");
   }
   if (handOff.length === 0) {
+    boardWait(null);
     await emit(rt, { kind: "waiting", repo: repoConfig.githubRepo, items: acceptanceHolds }, null, repoLogger);
     repoLogger.info(`All actionable issues already implemented (state filter) — skipping`);
     if (failures > 0) rt.memory.failureCount.set(repoName, 0);
@@ -670,6 +682,7 @@ export async function tryBatchImplementation(
   }
   const actionableIssues = await codeHost().discoveryBatch(repoConfig, handOff, repoLogger, config.buildBatchSize, (n) => labels.get(n) ?? []);
   if (actionableIssues.length === 0) {
+    boardWait(null);
     if (failures > 0) rt.memory.failureCount.set(repoName, 0);
     return null;
   }
@@ -679,6 +692,7 @@ export async function tryBatchImplementation(
   // re-detect the same committed issues and loop without making progress.
   if (await codeHost().hasPendingRevisions(repoConfig, repoLogger)) {
     repoLogger.debug(`Skipping ${repoName} implementation — PR awaiting revision`);
+    boardWait(`Queued behind ${featurePr ? `open Foreman PR #${featurePr.number}` : "an open PR"}, which is awaiting revision`, featurePr?.issueNumbers);
     return null;
   }
 
@@ -704,6 +718,7 @@ export async function tryBatchImplementation(
   const mergedRecords = await rt.records.loadIssueRecords(repoConfig, merged);
   if (mergedRecords.unavailable.size > 0) {
     repoLogger.warn(`Dev verification holds unreadable for ${[...mergedRecords.unavailable].map((n) => `#${n}`).join(", ")} — not building this cycle`);
+    boardWait(`Not built this pass: the dev verification record of ${[...mergedRecords.unavailable].map((n) => `#${n}`).join(", ")} could not be read`);
     return null;
   }
   const verifyHolds = fieldTable(mergedRecords, "verifyHeld");
@@ -719,7 +734,13 @@ export async function tryBatchImplementation(
       if (!verifyHolds[n]) continue;
       const chain = await correctiveChainHold(rt, repoConfig, n, verifyHolds[n], repoLogger);
       if (chain.state === "released") switchedOff.add(n);
-      if (chain.state === "stopped") { stoppedHolders.add(n); for (const c of chain.correctives) stoppedCorrectives.add(c); }
+      if (chain.state === "stopped") {
+        stoppedHolders.add(n);
+        for (const c of chain.correctives) {
+          stoppedCorrectives.add(c);
+          ownWait.set(c, `Not built: a corrective of #${n}'s stopped chain; the EM redesigns or switches it off`);
+        }
+      }
     }
   }
   const holding = merged.filter((n) => !switchedOff.has(n));
@@ -777,16 +798,24 @@ export async function tryBatchImplementation(
       await surfaceOrphanPr(rt, repoConfig, featurePr, handOff, fresh, repoLogger);
     }
     if (failures > 0) rt.memory.failureCount.set(repoName, 0);
+    boardWait(`Queued behind ${holder}`, featurePr?.issueNumbers);
     return null;
   }
 
   // Every candidate was a stopped chain's corrective: nothing to build.
-  if (actionableIssues.length === 0) return null;
+  if (actionableIssues.length === 0) {
+    boardWait(null);
+    return null;
+  }
 
   events?.push({ message: `Picked up ${actionableIssues.length} issue(s) on ${repoConfig.githubRepo}: ${actionableIssues.map(n => `#${n}`).join(", ")}`, level: "info" });
 
   // Invoke the skill — one Claude session implements all approved issues
-  if (!tryAcquire(runnerName())) return null;
+  if (!tryAcquire(runnerName())) {
+    boardWait("Not started: the agent runner is backing off");
+    return null;
+  }
+  boardWait(`Queued behind the build of ${actionableIssues.map((n) => `#${n}`).join(", ")}`, actionableIssues);
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoName);
   rt.builds.started(repoName);

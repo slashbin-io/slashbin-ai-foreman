@@ -35,8 +35,13 @@ A card always has every key: `number`, `title`, `url`, `stage`, `labels`, `hold`
 `waitReason`, `signoff` (`pr`, `url`, `unsigned`), `pr`, and `agent` (`seat`, `phase`, `startedAt`); one that
 does not apply is `null`. Its stage is the running session's, else an announced hold's, else the one its labels say.
 
+An approved card that is not being built says why in `hold.action`, in the picker's own words: the readiness line,
+blocker, trust or acceptance hold it waits on, or the build or open PR it is queued behind. A check that could not
+be read says so. When the reason names a card on this board, its current column follows in brackets, so a wait that
+is met in practice shows. The card's stage stays `approved`.
+
 A change's `type` is `stage`, `session`, `hold`, `unhold`, `pr`, `merged`, `promoted` or `release`. A hold,
-release or wait the Foreman repeats every cycle is sent once, until it changes.
+release or wait the Foreman repeats every cycle is sent once, until it changes; the start and the end of one are one change each, also across a restart.
 
 A stage's `owner` is the seat that moves a card out of it, or `null` when that depends on the card.
 

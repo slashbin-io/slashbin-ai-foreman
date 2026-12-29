@@ -26,6 +26,8 @@ export class PhaseMemory {
   /** `<pr>:<head>:<issue>` already blocked for waiting behind an orphan PR whose review asked for changes (foreman#135). */
   readonly orphanBlocked = new Set<string>();
   readonly queuedBehind = new Map<string, Map<number, string>>();
+  /** Per repo, what the last implement pass said keeps an approved issue from being built; null for nothing. Read by the board snapshot. */
+  readonly buildWait = new Map<string, (issue: number) => string | null>();
   /** `phase:owner/repo#pr` already logged as paused by the blocked label, so a standing hold logs once. */
   readonly blockedPauseNoted = new Set<string>();
 

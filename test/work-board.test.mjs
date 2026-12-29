@@ -85,7 +85,7 @@ const send = async (...events) => {
 // A pass already in flight ends first; the second flush sends what arrived during it.
 const settle = async () => { await plugin.observer.flush(); await plugin.observer.flush(); };
 const of = (kind) => got.map((g) => g.m).filter((m) => m.kind === kind);
-const latest = (n) => of("snapshot").at(-1).cards.find((c) => c.number === n);
+const latest = (n) => of("snapshot").findLast((m) => m.repo === R).cards.find((c) => c.number === n);
 const queued = () => readFileSync(join(dir, "work-board", "changes.jsonl"), "utf8").split("\n").filter(Boolean);
 
 test("off, or on without its environment: nothing is sent and the missing names are said once", async () => {
@@ -208,7 +208,7 @@ test("an outage: history is resent in order after a restart, snapshots only at t
   assert.equal(warns.length, 1);
   assert.match(warns[0], /send failed: HTTP 503/);
   const ids = queued().map((l) => JSON.parse(l).eventId);
-  assert.equal(ids.length, 2);
+  assert.equal(ids.length, 3);
 
   plugin.stop();
   appendFileSync(join(dir, "work-board", "changes.jsonl"), '{"v":1,"kind":"chan'); // torn by a crash
@@ -216,8 +216,8 @@ test("an outage: history is resent in order after a restart, snapshots only at t
   await send({ kind: "promoted", item: item(1) });
   status = 202;
   await send(snap([card(1, "merged")]));
-  assert.deepEqual(of("change").map((c) => c.type), ["pr", "merged", "promoted"]);
-  assert.deepEqual(of("change").slice(0, 2).map((c) => c.eventId), ids, "a resend keeps its event id");
+  assert.deepEqual(of("change").map((c) => c.type), ["pr", "merged", "stage", "promoted"]);
+  assert.deepEqual(of("change").slice(0, 3).map((c) => c.eventId), ids, "a resend keeps its event id");
   assert.equal(of("snapshot").length, 1);
   assert.equal(latest(1).pr, 7, "the PR is remembered across the restart");
   assert.deepEqual(queued(), []);
@@ -255,4 +255,173 @@ test("a changed config is picked up without losing the queue", async () => {
   const before = plugin.observer;
   plugin.reconfigure(cfg({ repos: [{ githubRepo: "o/new" }] }), { logger, configText: () => null });
   assert.equal(plugin.observer, before);
+});
+
+// ---- where a card stands: every producer path, not only an announced hold ----
+
+const waiting = (n, reason, extra = {}) => ({ item: item(n), reason, ...extra });
+const waits = (...items) => ({ kind: "waiting", repo: R, items });
+const lines = (n, ...types) => of("change").filter((c) => c.number === n && types.includes(c.type)).map((c) => [c.type, c.detail]);
+const restart = () => { plugin.stop(); start(); };
+
+for (const [name, extra, stage] of [["skipped", { skipped: true }, "blocked"], ["not skipped", { skipped: false }, "approved"], ["unmarked", {}, "approved"]]) {
+  test(`a card in the waiting set (${name}) shows its reason until the set no longer has it`, async () => {
+    start();
+    await send(snap([card(1, "approved"), card(2, "approved")]), waits(waiting(1, "its input is missing", extra)));
+    assert.equal(latest(1).stage, stage);
+    assert.equal(latest(1).hold.action, "its input is missing");
+    assert.equal(latest(2).hold, null);
+    await send(snap([card(1, "approved"), card(2, "approved")]), waits(waiting(1, "its input is missing", extra)));
+    assert.equal(latest(1).stage, stage, "an ordinary snapshot keeps it");
+    assert.equal(latest(1).hold.action, "its input is missing");
+    await send(waits(waiting(2, "another reason")));
+    assert.equal(latest(1).hold, null, "no longer in the set");
+    assert.equal(latest(1).stage, "approved");
+    await send(waits());
+    assert.equal(latest(2).hold, null, "an empty set clears it");
+    assert.deepEqual(lines(1, "hold", "unhold"), [["hold", "its input is missing"], ["unhold", "No longer waiting: its input is missing"]]);
+    got.forEach((g) => assertValid(g.m));
+  });
+}
+
+test("a dev verification's wait is on the card, redacted and cut, until it resumes or the card moves on", async () => {
+  start();
+  const merged = snap([card(1, "merged"), card(2, "merged")]);
+  await send(merged, { kind: "verifyWaiting", item: item(1), reason: `${KEY} ${"x".repeat(600)}` }, { kind: "verifyWaiting", item: item(2), reason: "deploy pending" });
+  assert.match(latest(1).hold.action, /^Dev verification is waiting: /);
+  assert.ok(latest(1).hold.action.length <= 500 && !latest(1).hold.action.includes(KEY));
+  restart();
+  await send(merged);
+  assert.equal(latest(2).hold.action, "Dev verification is waiting: deploy pending");
+  await send(session("verify", "started", [1]), snap([card(1, "merged"), card(2, "pendingVerification")]));
+  assert.equal(latest(1).hold, null, "resumed");
+  assert.equal(latest(2).hold, null, "moved on");
+  got.forEach((g) => assertValid(g.m));
+});
+
+test("a stage move is written once, whether a snapshot, an event or both show it", async () => {
+  start();
+  await send(snap([card(1, "approved"), card(2, "approved")]));
+  await send(snap([card(1, "approved"), card(2, "approved")]));
+  assert.deepEqual(lines(1, "stage"), [], "the first sight of a card is not a move");
+  await send(snap([card(1, "inReview"), card(2, "approved")]));
+  await send(snap([card(1, "inReview"), card(2, "approved")]));
+  await send({ kind: "transition", item: item(2), from: "approved", to: "inReview" }, snap([card(1, "inReview"), card(2, "inReview")]));
+  assert.deepEqual(lines(1, "stage"), [["stage", "approved → inReview"]]);
+  assert.deepEqual(lines(2, "stage"), [["stage", "approved → inReview"]]);
+  restart();
+  await send(snap([card(1, "merged"), card(2, "inReview")]));
+  await send(snap([card(2, "inReview")]));
+  assert.deepEqual(lines(1, "stage"), [["stage", "approved → inReview"], ["stage", "inReview → merged"]]);
+});
+
+test("a hold outlives a restart until the source says it is over", async () => {
+  start();
+  const held = [{ item: item(1), stage: "approved", detail: "", foremanHeld: true }];
+  await send(snap([card(1, "approved")], held), { kind: "blocked", item: item(1), reason: "needs an input" });
+  restart();
+  await send(snap([card(1, "approved")], held));
+  assert.deepEqual([latest(1).stage, latest(1).hold.action], ["blocked", "needs an input"]);
+  await send(snap([card(1, "approved")], [{ ...held[0], foremanHeld: false }]));
+  assert.deepEqual([latest(1).stage, latest(1).hold], ["approved", null]);
+  assert.deepEqual(lines(1, "hold", "unhold"), [["hold", "needs an input"], ["unhold", "No longer held: needs an input"]]);
+});
+
+test("a held dev verification found at startup, with no event, is blocked and says why", async () => {
+  start();
+  const held = { item: item(1), stage: "merged", detail: "", verifyHeld: true, heldReason: "the check failed twice" };
+  await send(snap([card(1, "merged"), card(2, "merged")], [held, { ...held, item: item(2), heldReason: undefined }]));
+  assert.deepEqual([latest(1).stage, latest(1).hold.action], ["blocked", "the check failed twice"]);
+  assert.equal(latest(2).hold.action, "Dev verification is held");
+  await send(snap([card(1, "merged")]));
+  assert.deepEqual([latest(1).stage, latest(1).hold], ["merged", null]);
+});
+
+test("a card whose PR the source already knows shows it with no event", async () => {
+  start();
+  await send(snap([card(1, "inReview", { pr: 12 })]));
+  assert.equal(latest(1).pr, 12);
+});
+
+// ---- an approved card that is not being built says why ----
+
+const pick = (n, reason) => card(n, "approved", { pickup: { reason } });
+
+for (const reason of ["its Pre-Flight waits on o/quiet#8 to be CLOSED", "blocked by #9", "Queued behind open Foreman PR #7", "its blockers could not be read (HTTP 502)"]) {
+  test(`an approved card says why it is not built: ${reason}`, async () => {
+    start();
+    for (let i = 0; i < 3; i++) await send(snap([pick(1, reason), pick(2, null)]));
+    restart();
+    await send(snap([pick(1, reason), pick(2, null)]));
+    assert.equal(latest(1).stage, "approved");
+    assert.deepEqual(latest(1).hold, { action: reason, commentUrl: null });
+    assert.equal(latest(1).waitReason, null);
+    assert.equal(latest(2).hold, null);
+    assert.deepEqual(lines(1, "hold", "unhold"), [["hold", reason]], "one line, not one per pass or restart");
+    await send(snap([card(1, "approved")]));
+    assert.equal(latest(1).hold.action, reason, "a pass that did not judge it leaves the last answer");
+    await send(snap([pick(1, null)]), snap([pick(1, null)]));
+    assert.equal(latest(1).hold, null);
+    assert.deepEqual(lines(1, "hold", "unhold"), [["hold", reason], ["unhold", `No longer waiting: ${reason}`]]);
+    got.forEach((g) => assertValid(g.m));
+  });
+}
+
+test("a wait that names another card says where that card stands, and follows it", async () => {
+  start();
+  const other = (stage) => ({ ...snap([]), repo: "o/quiet", cards: [{ ...card(8, stage), item: { issueNumber: 8, repo: "o/quiet" } }], items: [] });
+  await send(snap([pick(1, "waits on o/quiet#8 to be CLOSED"), pick(2, "blocked by #3"), card(3, "implementing"), pick(4, "waits on o/unknown#5")]), other("merged"));
+  const name = (id) => of("heartbeat")[0].stages.find((s) => s.id === id).name;
+  assert.equal(latest(2).hold.action, `blocked by #3 (o/r#3 is now at ${name("implementing")})`);
+  assert.equal(latest(1).hold.action, `waits on o/quiet#8 to be CLOSED (o/quiet#8 is now at ${name("merged")})`);
+  assert.equal(latest(4).hold.action, "waits on o/unknown#5", "an unknown card's place is not guessed");
+  await send(other("pendingVerification"));
+  assert.equal(latest(1).hold.action, `waits on o/quiet#8 to be CLOSED (o/quiet#8 is now at ${name("pendingVerification")})`);
+  assert.equal(lines(1, "hold").length, 1, "the other card's move is not this card's history");
+  await send(snap([pick(1, `o/quiet#8 ${"z".repeat(600)}`)]));
+  assert.ok(latest(1).hold.action.length <= 500 && latest(1).hold.action.endsWith(`${name("pendingVerification")})`));
+});
+
+test("a build that starts ends the wait", async () => {
+  start();
+  await send(snap([pick(1, "Queued behind the build of #2")]), session("implement", "started", [1]));
+  assert.deepEqual([latest(1).stage, latest(1).hold], ["implementing", null]);
+  assert.equal(lines(1, "unhold").length, 1);
+});
+
+// ---- the queue drains in time proportional to its length ----
+
+test("draining a backlog moves and rewrites O(n) queued changes, in order", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const fs = (await import("node:fs")).default;
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { shift, splice, slice } = Array.prototype;
+  const write = fs.writeFileSync, realFetch = globalThis.fetch;
+  const isQueue = (a) => a.length > 0 && a[0]?.kind === "change";
+  for (const n of [1000, 2000, 4000]) {
+    const sent = [];
+    const ids = Array.from({ length: n }, (_, i) => `c-${n}-${i}`);
+    const file = ids.map((eventId, i) => JSON.stringify({ v: 1, kind: "change", eventId, repo: R, number: 1, at: new Date(i).toISOString(), type: "merged" })).join("\n") + "\n";
+    mkdirSync(join(dir, "work-board"), { recursive: true });
+    writeFileSync(join(dir, "work-board", "changes.jsonl"), file);
+    let moved = 0, bytes = 0;
+    Array.prototype.shift = function () { if (isQueue(this)) moved += this.length; return shift.call(this); };
+    Array.prototype.splice = function (...a) { if (isQueue(this)) moved += this.length; return splice.apply(this, a); };
+    Array.prototype.slice = function (...a) { const r = slice.apply(this, a); if (isQueue(this)) moved += r.length; return r; };
+    fs.writeFileSync = (path, data, ...rest) => { if (String(path).includes("changes.jsonl")) bytes += data.length; return write(path, data, ...rest); };
+    syncBuiltinESMExports();
+    globalThis.fetch = async (_url, { body }) => { sent.push(JSON.parse(Buffer.from(body))); return new Response(null, { status: 202 }); };
+    try { start(); await settle(); }
+    finally {
+      globalThis.fetch = realFetch;
+      Object.assign(Array.prototype, { shift, splice, slice });
+      for (const k of ["shift", "splice", "slice"]) Object.defineProperty(Array.prototype, k, { enumerable: false });
+      fs.writeFileSync = write; syncBuiltinESMExports();
+    }
+    assert.deepEqual(sent.filter((m) => m.kind === "change").map((m) => m.eventId), ids);
+    assert.deepEqual(queued(), []);
+    assert.ok(moved <= 2 * n, `${n} queued: ${moved} moved`);
+    assert.ok(bytes <= 2 * file.length, `${n} queued: ${bytes} bytes rewritten of ${file.length}`);
+    plugin.stop();
+  }
 });

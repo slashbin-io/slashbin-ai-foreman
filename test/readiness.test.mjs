@@ -151,7 +151,8 @@ else if (a[0] === "api" && a[1] === "graphql") {
     pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) },
     nodes: all.slice(start, end) } } } } });
 }
-else if (a[0] === "api" && /\\/dependencies\\/blocked_by$/.test(a[1])) out("[]");
+else if (a[0] === "api" && /\\/dependencies\\/blocked_by$/.test(a[1])) { if (S.blockersError) fail("gh: Forbidden (HTTP 403)"); out(S.blockers || []); }
+else if (a[0] === "pr" && a[1] === "list") { if (S.prsError) fail("gh: Forbidden (HTTP 403)"); out(S.prs || []); }
 else if (a[0] === "api" && /^repos\\/example\\/repo\\/issues\\/\\d+$/.test(a[1])) {
   if ((a[a.indexOf("--jq") + 1] || "").includes(".user.login")) { if (S.authorError) fail("gh: Server Error (HTTP 500)"); out(S.author === undefined ? "em-bot" : S.author); }
   else out(S.body);
@@ -440,4 +441,46 @@ test("trustedActors set: an unreadable author builds nothing and says nothing", 
   authoredBy("trusted-one");
   assert.deepEqual(await eligible(await connector("au5")), [7], "retried next cycle");
   withTrusted(undefined);
+});
+
+// ---- the picker's judgement travels on the card, so a board can say why nothing is being built ----
+
+const fresh = (body) => { rmSync(stateFile(), { force: true }); reset(["approved"], body); };
+const pickupOf = async (c, cfg = config().repos[0]) => {
+  await c.selectUncovered(cfg, logger);
+  return (await c.cards(cfg, logger)).find((k) => k.item.issueNumber === 7);
+};
+
+test("the card carries the picker's own answer: held and why, or nothing holds it", async () => {
+  trustedActors = undefined;
+  fresh(block("issue_closed: o/m#12"));
+  const c = await connector("pickup");
+  assert.equal("pickup" in (await c.cards(config().repos[0], logger)).find((k) => k.item.issueNumber === 7), false, "not judged yet is not 'nothing holds it'");
+  assert.match((await pickupOf(c)).pickup.reason, /o\/m#12/);
+  setState({ body: block() });
+  assert.deepEqual((await pickupOf(c)).pickup, { reason: null });
+  setState({ body: "no acceptance" });
+  assert.match((await pickupOf(c)).pickup.reason, /## Acceptance/);
+  setState({ body: block(), blockers: [{ number: 9, state: "open", labels: [{ name: "approved" }], repository_url: "https://api.github.com/repos/example/repo" }] });
+  assert.match((await pickupOf(c)).pickup.reason, /#9/);
+});
+
+test("a read that failed is said, never shown as nothing holding the card", async () => {
+  for (const [patch, want] of [
+    [{ blockersError: true }, /blockers could not be read/],
+    [{ prsError: true }, /linked PRs could not be read/],
+    [{ body: HELD_BODY, fileError: true }, /unreadable|could not be read/],
+  ]) {
+    fresh(block());
+    setState(patch);
+    assert.match((await pickupOf(await connector(`unread-${Object.keys(patch)}`))).pickup.reason, want);
+  }
+});
+
+test("a card with an open PR names it, and an approved one says the PR already covers it", async () => {
+  fresh(block());
+  setState({ prs: [{ number: 31, title: "Seven", body: "Closes #7", headRefName: "foreman/7", baseRefName: config().repos[0].baseBranch, url: "https://github.com/example/repo/pull/31" }] });
+  const card = await pickupOf(await connector("covered"));
+  assert.equal(card.pr, 31);
+  assert.match(card.pickup.reason, /PR #31/);
 });

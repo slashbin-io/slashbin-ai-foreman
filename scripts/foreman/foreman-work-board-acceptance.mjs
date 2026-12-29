@@ -5,7 +5,10 @@
  *   node scripts/foreman/foreman-work-board-acceptance.mjs
  * Matrix: a blocked card says why; a running session names its card and seat; the columns are the lifecycle's own;
  * a card waiting on a grant says so; an unchanged board is sent once; an outage and a restart lose no history and
- * keep its order; without the signing key nothing is sent.
+ * keep its order; an approved card that is not being built says why (readiness, blocked-by, queued, unreadable),
+ * says where a named card stands, clears when picked, and is written to history once, across a restart; switched off,
+ * or without the signing key, nothing is sent. What the picker itself answers is in test/readiness.test.mjs.
+ * STUB-ONLY: a real receiver would record these made-up cards as live board history.
  */
 import http from "node:http";
 import assert from "node:assert/strict";
@@ -13,6 +16,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkBoardPlugin } from "../../dist/plugins/work-board.js";
+import { observers, registerPlugin, startPlugins, stopPlugins } from "../../dist/plugins/registry.js";
 import { BASE_URL_ENV, keyEnv } from "../../dist/signed-post.js";
 import { STAGES } from "../../dist/lifecycle.js";
 import { setStateDir } from "../../dist/state-dir.js";
@@ -74,7 +78,50 @@ await send({ kind: "promoted", item: item(2) });
 status = 202;
 await send();
 check("an outage and a restart lose no history and keep its order", () => assert.deepEqual(of("change").slice(before).map((c) => c.type), ["pr", "merged", "promoted"]));
+
+// Approved cards the picker did not take: `pickup.reason` is its own answer for the pass (null = nothing holds it).
+const waits = { 11: "its Pre-Flight waits on #20 to be CLOSED", 12: "blocked by #21", 13: "Queued behind open Foreman PR #7", 14: "its blockers could not be read (HTTP 502)" };
+const waiting = (reasons) => {
+  const cards = [...Object.keys(waits).map((n) => ({ ...card(Number(n), "approved"), pickup: { reason: reasons[n] ?? null } })), card(20, "pendingVerification")];
+  return { kind: "snapshot", repo: R, cards, items: cards.map((c) => ({ item: c.item, stage: c.stage, detail: "" })) };
+};
+const history = (n) => of("change").filter((c) => c.number === n).map((c) => c.type);
+await send(waiting(waits));
+const column = of("heartbeat")[0].stages.find((c) => c.id === "pendingVerification").name;
+check("readiness wait: the card says why, and where the named card stands", () => {
+  assert.equal(latest(11).stage, "approved");
+  assert.equal(latest(11).waitReason, null);
+  assert.equal(latest(11).hold.action, `${waits[11]} (${R}#20 is now at ${column})`);
+});
+check("blocked-by: the card says why", () => assert.equal(latest(12).hold.action, waits[12]));
+check("queued: the card names the PR ahead of it", () => assert.equal(latest(13).hold.action, waits[13]));
+check("unreadable: the card says so, not that nothing holds it", () => assert.equal(latest(14).hold.action, waits[14]));
+await send(waiting(waits));
 p.stop();
+start();
+await send(waiting(waits), waiting(waits));
+check("restart: the reason stays and its start is written once", () => {
+  assert.ok(latest(11).hold.action.startsWith(waits[11]));
+  for (const n of Object.keys(waits)) assert.deepEqual(history(Number(n)), ["hold"]);
+});
+await send(waiting({}), waiting({}));
+check("wait cleared: no hold, and its end is written once", () => {
+  for (const n of Object.keys(waits)) { assert.equal(latest(Number(n)).hold, null); assert.deepEqual(history(Number(n)), ["hold", "unhold"]); }
+});
+p.stop();
+
+// Through the registry, as the daemon starts it: the same snapshot sends nothing off, and one message or more on.
+registerPlugin(new WorkBoardPlugin());
+const sentWhen = async (enabled) => {
+  const before = got.length;
+  await startPlugins({ ...cfg, workBoard: { enabled } }, { logger, configText: () => null });
+  for (const o of observers()) { await o.onEvent(snapshot(), logger); await o.flush(); await o.flush(); }
+  await stopPlugins();
+  return got.length - before;
+};
+const off = await sentWhen(false);
+const on = await sentWhen(true);
+check("switched off, nothing is sent", () => { assert.equal(off, 0); assert.ok(on > 0, "and the same events are sent when on"); });
 
 delete process.env[keyEnv("foreman-board")];
 const total = got.length;

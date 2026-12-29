@@ -214,6 +214,10 @@ export interface SnapshotCard {
   readonly labels?: readonly string[];
   /** Set on a card at `awaitingSignoff`: what holds it. */
   readonly signoff?: SignoffHold;
+  /** The open feature PR that implements it. Absent: none, or the PR list was not read. */
+  readonly pr?: number;
+  /** An approved card's last pick: what keeps it from being built, or null for nothing. Absent: not judged yet. */
+  readonly pickup?: { readonly reason: string | null };
 }
 
 /**
@@ -232,6 +236,8 @@ export interface SnapshotItem {
   readonly detail: string;
   /** A verify session gave up on it and holds it: the block stands at `merged`. */
   readonly verifyHeld?: boolean;
+  /** With `verifyHeld`: why, as recorded. */
+  readonly heldReason?: string;
   /**
    * Whether the Foreman's own state still holds this item (a skip, a review or
    * verify hold, a failed revision, an unstick entry, a branch block, a release
