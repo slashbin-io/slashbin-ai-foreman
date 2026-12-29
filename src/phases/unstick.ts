@@ -33,7 +33,7 @@ import { EM_UPSTREAM, isUpstreamBlocked, reportRunResult, tryAcquire } from "../
 import { backoffDelay } from "../backoff.js";
 import { EVENT_KINDS, lifecycleOf, noticeHandled, noticeTaken, nextDecompose, decomposeInFlight, decomposeTag, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
 import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
-import { report as reportStall, resolve as resolveStall, sweep as sweepStalls, unresolvedStalls, stallClockEnabled } from "../stall-clock.js";
+import { report as reportStall, resolve as resolveStall, nameAffected, sweep as sweepStalls, unresolvedStalls, stallClockEnabled } from "../stall-clock.js";
 import { isDeployFailureHold, devVerifyHolding } from "./verify.js";
 import { unlinkedFixPremise } from "./implement.js";
 import { codeHost } from "../plugins/registry.js";
@@ -331,6 +331,12 @@ async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, conf
   const same = index.size === indexed.size && [...index].every((n) => indexed.has(n));
   // Index first: a stall reported on a card the index does not hold would be lost once the card closes.
   const indexSaved = same || await rt.records.updateRepoRecord(repoConfig, (d) => { d.stageStalls = index.size > 0 ? [...index].sort((a, b) => a - b) : undefined; });
+  for (const { holder, cause, cards } of plan.own) {
+    let ok = false;
+    try { ok = await nameAffected(rt, repoConfig, holder, cause, cards.map((c) => `${repoConfig.githubRepo}#${c.issue}`)); }
+    catch (err) { log.warn(`Could not name ${cards.map((c) => `#${c.issue}`).join(", ")} in the ${cause} stall on #${holder}: ${err instanceof Error ? err.message : String(err)}`); }
+    if (ok) for (const c of cards) log.info(`stage-stall owner #${c.issue} ${c.stage} -> ${repoConfig.githubRepo}#${holder}:${cause}`);
+  }
   if (!indexSaved) log.warn("Could not save the stage-stall index; no stage stall is reported this pass");
   else for (const { issue, rule } of plan.report) {
     try {
@@ -339,6 +345,7 @@ async function trackStageStalls(rt: ForemanRuntime, repoConfig: RepoConfig, conf
         resolver: rule.resolver === "EM" ? config.unstickEscalationOwner ?? "EM" : rule.resolver,
         nextAction: rule.nextAction, resumptionCondition: rule.resumptionCondition,
       });
+      log.info(`stage-stall owner #${issue} ${stages.get(issue)} -> ${repoConfig.githubRepo}#${issue}:${rule.cause}`);
     } catch (err) {
       log.warn(`Could not report the ${rule.cause} stall on #${issue}: ${err instanceof Error ? err.message : String(err)}`);
     }
