@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { mkTmp } from "./tmp-dir.mjs";
 import { setStateDir as setStatePath } from "../dist/state-dir.js";
 import { tryUnstick, resetDecomposeThrottle } from "../dist/phases/unstick.js";
-import { UNSTICK_KINDS, EVENT_KINDS, epicDecomposeAlert, nextDecompose, decomposeInFlight, decomposeTag } from "../dist/unstick.js";
+import { RECEIPT_KEEP_MS, UNSTICK_KINDS, EVENT_KINDS, epicDecomposeAlert, nextDecompose, decomposeInFlight, decomposeTag } from "../dist/unstick.js";
 import { emUnstickMaxDurationMs } from "../dist/plugins/em.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
-import { memoryRecords } from "./issue-records.mjs";
+import { memoryRecords, repoRecordOf } from "./issue-records.mjs";
 import { ForemanRuntime } from "../dist/runtime.js";
 
 const LABEL = "engineering-manager";
@@ -81,6 +81,20 @@ else console.log("acted");`);
   assert.match(unsticks()[1][unsticks()[1].indexOf("--reason") + 1], /#12 was approved at 2026-11-02/);
   resetDecomposeThrottle();
   assert.equal(await tryUnstick(rt, host, config, logger, 3, {}), 0, "no epic is asked twice for one approval");
+  const answered = await repoRecordOf(rt, host);
+  assert.equal(answered.unstick, undefined, "an answered question keeps no entry");
+  assert.deepEqual(Object.keys(answered.receipts).sort(), [`0:epic-decompose:${decomposeTag(A)}`, `0:epic-decompose:${decomposeTag(B)}`]);
+
+  // Entries stored before receipts held them are moved on the next pass, and an expired receipt is dropped.
+  const old = new Date(Date.now() - RECEIPT_KEEP_MS - 60_000).toISOString();
+  await rt.records.updateRepoRecord(host, (d) => {
+    d.unstick = table(...["invoked", "declined", "escalated"].map((s, n) => ({ ...entry({ epic: 20 + n, approvedAt: "t" }, s, 1), lastCallAt: new Date().toISOString() })), entry({ epic: 30, approvedAt: "t" }, "failed", 3));
+    d.receipts = { ...d.receipts, "0:epic-decompose:40-t": old };
+  });
+  await tryUnstick(rt, host, config, logger, 4, {});
+  const moved = await repoRecordOf(rt, host);
+  assert.deepEqual(Object.keys(moved.unstick), ["0:epic-decompose:30-t"], "a question nobody answered keeps its entry");
+  assert.deepEqual([20, 21, 22, 40].map((n) => `0:epic-decompose:${n}-t` in moved.receipts), [true, true, true, false]);
 
   // Throttled: no second scan inside the window, and a repo that is not the host never asks.
   const asks = () => calls().filter((a) => a[0] === "decompose-candidates").length;

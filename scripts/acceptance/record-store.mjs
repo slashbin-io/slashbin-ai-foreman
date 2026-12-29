@@ -69,17 +69,18 @@ if (isComment && (S.failAll || S.failNext > 0)) {
   if (S.failNext > 0) S.failNext--;
   save(); process.stderr.write("error connecting to api.github.com\\n"); process.exit(1);
 }
-const body = (a.find((x) => x.startsWith("body=")) || "").slice(5);
+const bodyFile = (a.find((x) => x.startsWith("body=@")) || "").slice(6);
+const body = bodyFile ? fs.readFileSync(bodyFile, "utf8") : "";
 let m;
 if ((m = url.match(/\\/issues\\/(\\d+)\\/comments/)) && !a.includes("-X")) {
   save();
   process.stdout.write((S.board[m[1]] || []).filter((c) => c.body.startsWith(${JSON.stringify(MARKER)})).map((c) => JSON.stringify(c)).join("\\n"));
 } else if (m && a.includes("POST")) {
   const row = { id: 9000 + S.log.length, login: ${JSON.stringify(SELF)}, body };
-  (S.board[m[1]] = S.board[m[1]] || []).push(row); save(); process.stdout.write(String(row.id));
+  (S.board[m[1]] = S.board[m[1]] || []).push(row); save(); process.stdout.write("HTTP/2.0 201 Created\\n\\n" + JSON.stringify({ id: row.id }));
 } else if ((m = url.match(/\\/issues\\/comments\\/(\\d+)$/)) && a.includes("PATCH")) {
   for (const rows of Object.values(S.board)) for (const c of rows) if (c.id === Number(m[1])) c.body = body;
-  save(); process.stdout.write("{}");
+  save(); process.stdout.write("HTTP/2.0 200 OK\\n\\n{}");
 } else { save(); process.stderr.write("fake gh: unexpected " + a.join(" ") + "\\n"); process.exit(1); }
 `);
 chmodSync(join(binDir, "gh"), 0o755);

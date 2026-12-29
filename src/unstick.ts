@@ -105,6 +105,27 @@ export const noticeTaken = (e: NoticeLike): boolean => isNotice(e) && (e.status 
 /** An outcome the EM just returned for a notice that ends it: taken, declined or escalated. Its entry becomes a receipt. */
 export const noticeHandled = (e: NoticeLike): boolean => noticeTaken(e) || (isNotice(e) && e.status === "escalated");
 
+/** A repo-level breakdown question the EM answered. It is never called again (`nextStep`), so only its tag still matters. */
+const decomposeAnswered = (e: NoticeLike): boolean => e.issue <= 0 && e.kind === "epic-decompose" && (e.status === "invoked" || e.status === "declined" || e.status === "escalated");
+
+/** A stored entry the unstick stage reduces to a receipt: a taken notice, or an answered breakdown question. */
+export const storedAsReceipt = (e: NoticeLike): boolean => noticeTaken(e) || decomposeAnswered(e);
+
+/** The same, for an outcome the EM has just returned. */
+export const outcomeAsReceipt = (e: NoticeLike): boolean => noticeHandled(e) || decomposeAnswered(e);
+
+/**
+ * How long a receipt is kept, so the repo record stays within a comment. A question that is still standing after
+ * this is asked once more.
+ */
+export const RECEIPT_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
+
+const DECOMPOSE_RECEIPT = "0:epic-decompose:";
+
+/** The breakdown questions already answered, as their tags. */
+export const answeredDecomposeTags = (receipts: Readonly<Record<string, string>> = {}): string[] =>
+  Object.keys(receipts).filter((k) => k.startsWith(DECOMPOSE_RECEIPT)).map((k) => k.slice(DECOMPOSE_RECEIPT.length));
+
 /** The kinds the Foreman sends that the receiver does not list. Pure: the whole of the contract check. */
 export function missingKinds(published: readonly string[], ours: readonly string[] = UNSTICK_KINDS): string[] {
   const have = new Set(published);
@@ -603,12 +624,13 @@ export function decomposeInFlight(table: Readonly<Record<string, UnstickEntry>>,
 /**
  * Which epic to hand the EM next: at most one at a time. Nothing while one is in flight; else the oldest approval that has no entry yet, whatever its status (an answered or
  * escalated epic is never asked again for the same approval). Stalled cards come after every breakdown (a long build
- * must not delay a newly approved epic), each group oldest approval first. `table` is the repo record's questions.
+ * must not delay a newly approved epic), each group oldest approval first. `table` is the repo record's questions,
+ * `receipts` its record of the answered ones.
  */
-export function nextDecompose(due: readonly DecomposeCandidate[], table: Readonly<Record<string, UnstickEntry>>, label: string, maxAttempts: number = UNSTICK_MAX_ATTEMPTS): Alert | null {
+export function nextDecompose(due: readonly DecomposeCandidate[], table: Readonly<Record<string, UnstickEntry>>, label: string, maxAttempts: number = UNSTICK_MAX_ATTEMPTS, receipts: Readonly<Record<string, string>> = {}): Alert | null {
   if (decomposeInFlight(table, maxAttempts)) return null;
   const mine = Object.values(table).filter((e) => e.kind === "epic-decompose");
-  const seen = new Set(mine.map((e) => e.tag));
+  const seen = new Set([...mine.map((e) => e.tag), ...answeredDecomposeTags(receipts)]);
   const next = [...due]
     .sort((x, y) => Number(x.stalled ?? false) - Number(y.stalled ?? false) || x.approvedAt.localeCompare(y.approvedAt))
     .find((c) => !seen.has(decomposeTag(c)));
@@ -653,7 +675,7 @@ export class EmHandoffs {
         fresh = 0;
         for (const a of group) {
           const key = unstickKey(subject, a.kind, a.dedupeKey || undefined);
-          if (subject <= 0 && lifecycleOf(a.kind) === "notice" && d.receipts?.[key]) continue; // delivered once: a receipt stands
+          if (subject <= 0 && d.receipts?.[key]) continue; // answered once: a receipt stands
           const standing = table[key];
           if (standing && a.dedupeKey) continue; // named question: kept as it is
           const next = openEntry(standing, { issue: subject, kind: a.kind, reason: a.reason, ...(a.dedupeKey ? { tag: a.dedupeKey } : {}) }, now);

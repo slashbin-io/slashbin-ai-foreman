@@ -34,7 +34,8 @@ function fakeIo({ fail = () => false } = {}) {
       const err = fail(args, calls.length);
       if (err) throw new Error(err);
       const url = args.find((a) => a.startsWith("repos/")) ?? "";
-      const bodyArg = args.find((a) => a.startsWith("body="))?.slice(5);
+      const bodyFile = args.find((a) => a.startsWith("body=@"))?.slice(6);
+      const bodyArg = bodyFile && readFileSync(bodyFile, "utf8");
       const m = url.match(/^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments/);
       if (m && !args.includes("-X")) {
         return (board.get(m[1]) ?? []).filter((c) => c.body.startsWith(RECORD_MARKER))
@@ -241,7 +242,8 @@ if (record && S.transient > 0) { S.transient--; save(); process.stderr.write("er
 save();
 if (a[0] === "api" && a[1] === "user") { process.stdout.write("${SELF}\\n"); process.exit(0); }
 const url = a.find((x) => x.startsWith("repos/")) || "";
-const body = (a.find((x) => x.startsWith("body=")) || "").slice(5);
+const bodyFile = (a.find((x) => x.startsWith("body=@")) || "").slice(6);
+const body = bodyFile ? fs.readFileSync(bodyFile, "utf8") : "";
 let m;
 if ((m = url.match(/issues\\/(\\d+)\\/comments/)) && !a.includes("-X")) {
   process.stdout.write((S.board[m[1]] || []).filter((c) => c.body.startsWith("${RECORD_MARKER}")).map((c) => JSON.stringify(c)).join("\\n"));
@@ -444,3 +446,25 @@ for (const [name, fail, want] of [
     assert.match(load.reason, want);
   });
 }
+
+// One command argument is capped at 128 KiB: passed as an argument, a larger body never reached gh (`spawn E2BIG`).
+const grown = () => ({
+  unstick: Object.fromEntries(Array.from({ length: 180 }, (_, n) => [`0:epic-decompose:${n}-t`, { issue: 0, kind: "epic-decompose", reason: "r".repeat(400), detail: "d".repeat(300), status: "invoked", attempts: 1, since: "2026-12-01T00:00:00Z", tag: `${n}-t` }])),
+  landedHead: "a".repeat(40),
+});
+
+test("a record larger than one command argument is saved through a real gh process", async () => {
+  setState({});
+  const record = grown();
+  assert.ok(recordBody(record).length > 131_072);
+  assert.equal(await activeWorkSource().saveRecord(issue(41), record, cfg), true);
+  assert.deepEqual(parseRecordBody(getState().board["41"][0].body), record);
+});
+
+test("an oversize record GitHub refuses fails loudly, naming its largest field", async () => {
+  const { io } = fakeIo({ fail: (args) => (args.includes("POST") ? "Body is too long" : false) });
+  const warned = [];
+  io.warn = (m) => warned.push(m);
+  assert.equal(await new GitHubRecordStore(io).saveRecord(issue(42), grown(), cfg), false);
+  assert.match(warned.at(-1), /record save failed .*Body is too long .*over the 65536 limit; largest field "unstick"/);
+});
