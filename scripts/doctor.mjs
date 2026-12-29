@@ -106,6 +106,14 @@ for (const [role, needs] of [["workSource", "select work from"], ["codeHost", "o
   else line("PASS", "shipper config", config.metrics?.enabled === true ? "receiver URL and both signing keys set" : "metrics off, nothing to ship");
 }
 
+// The work board sends nothing without its destination and key; the daemon still runs, with one warning.
+{
+  const { workBoardMissingEnv } = await import(join(root, "dist", "plugins", "work-board.js"));
+  const missing = config.workBoard.enabled ? workBoardMissingEnv() : [];
+  if (missing.length) line("FAIL", "work board", `workBoard is on but nothing is sent: set ${missing.join(" and ")} in the daemon's environment (docs/work-board.md).`);
+  else line("PASS", "work board", config.workBoard.enabled ? "receiver URL and signing key set" : "workBoard off, nothing to send");
+}
+
 // The daemon refuses to start (exit 78) when confineSessions is on and bubblewrap cannot start a sandbox (#404).
 // The same probe the start gate runs, without the gate's sweep: the doctor only reads.
 {

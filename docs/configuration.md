@@ -486,6 +486,14 @@ Type: object · Default: `{"enabled":false,"serviceName":"foreman"}`
 
 The otel observer plugin (docs/otel.md): one trace per agent session over OTLP/HTTP. Global. Off unless `enabled`. The destination and credentials are the standard OTEL_EXPORTER_OTLP_* environment variables, never this file.
 
+## Work board
+
+### `workBoard`
+
+Type: object · Default: `{"enabled":false}`
+
+The work-board observer plugin (docs/work-board.md): the Foreman's live state, sent as signed messages. Global. Off unless `enabled`. The destination and signing key are environment variables, never this file.
+
 ## Per-repo entries (`repos[]`)
 
 Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes:

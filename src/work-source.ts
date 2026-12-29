@@ -251,7 +251,11 @@ export async function publishSnapshot(rt: ForemanRuntime, repoConfig: RepoConfig
   const source = workSourceFor(repoConfig);
   const items = await source.snapshot(repoConfig, logger);
   // Every card, not only the lifecycle's, read only when an observer writes them all.
-  const cards = source.cards && wantsCards() ? await source.cards(repoConfig, logger) : undefined;
+  const cards = source.cards && wantsCards() ? (await source.cards(repoConfig, logger)).map((c) => {
+    // The picker's own hold first, then what holds the repo's whole queue.
+    const wait = c.stage === "approved" && !c.pickup?.reason ? rt.memory.buildWait.get(repoConfig.name)?.(c.item.issueNumber) : null;
+    return wait ? { ...c, pickup: { reason: wait } } : c;
+  }) : undefined;
   // Otherwise the closed items alone: a card the Foreman moved follows its issue to done.
   const closed = !cards && source.closed ? await source.closed(repoConfig, logger) : undefined;
   const numbers = items.map((i) => i.item.issueNumber);
@@ -270,7 +274,7 @@ export async function publishSnapshot(rt: ForemanRuntime, repoConfig: RepoConfig
   await emit(rt, {
     kind: "snapshot",
     repo: repoConfig.githubRepo,
-    items: items.map((i) => withReason({ ...(held[i.item.issueNumber] ? { ...i, verifyHeld: true } : i), foremanHeld: holds(i.item.issueNumber) })),
+    items: items.map((i) => withReason({ ...(held[i.item.issueNumber] ? { ...i, verifyHeld: true, heldReason: held[i.item.issueNumber].reason } : i), foremanHeld: holds(i.item.issueNumber) })),
     ...(cards ? { cards } : {}),
     ...(closed ? { closed } : {}),
     ...(read ? { states: (ns: readonly number[]) => read(repoConfig, ns, logger) } : {}),

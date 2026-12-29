@@ -11,6 +11,7 @@ for each one left off, **When off** says what the Foreman does instead. `npm run
 | Paperclip (`paperclip`) | `observer` | `paperclip.enabled`, with `companyId` and `agentId` |
 | Metrics (`metrics`) | `observer` | `metrics.enabled` |
 | OpenTelemetry (`otel`) | `observer` | `otel.enabled` |
+| Work board (`work-board`) | `observer` | `workBoard.enabled` |
 | Tech Lead (`tech-lead`) | `reviewer` | `techLeadPath` is set (and `reviewEnabled` turns the review stage on) |
 | SRE (`sre`) | `verifier`, `deployer` | `srePath` is set |
 | QA (`qa`) | `qa` | `qaPath` is set (covers `qaRepos`). It also needs `emRepoPath`, the Unstick agent's checkout, so turning QA on turns on Unstick too and needs its token |
@@ -55,6 +56,16 @@ Exports one trace per agent session to an OpenTelemetry-compatible tool you choo
 - **Config:** `otel.enabled`, `otel.serviceName`
 - **Env:** `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`
 - **When off:** Nothing is exported and no OTEL_* variable is read; the lifecycle is unchanged.
+
+## Work board (`work-board`)
+
+Sends every open card, its history and the lifecycle's columns to a board you host.
+
+- **Roles:** `observer`
+- **On when:** `workBoard.enabled`
+- **Config:** `workBoard.enabled`
+- **Env:** `SLASHBIN_EVENTS_SIGNING_KEY__FOREMAN_BOARD`
+- **When off:** Nothing is sent or queued; the lifecycle is unchanged.
 
 ## Tech Lead (`tech-lead`)
 

@@ -545,6 +545,14 @@ export const configSchema = z.object({
     // The `service.name` on every span.
     serviceName: z.string().min(1).default("foreman"),
   }).prefault({}),
+
+  // --- Work board ---
+  // The work-board observer plugin (docs/work-board.md): the Foreman's live state, sent as signed messages.
+  // Global. Off unless `enabled`. The destination and signing key are environment variables, never this file.
+  workBoard: z.object({
+    // Send snapshots, changes and heartbeats. Off by default.
+    enabled: z.boolean().default(false),
+  }).prefault({}),
 });
 
 // --- Types ---
@@ -556,6 +564,9 @@ export interface MetricsConfig { readonly enabled: boolean; readonly path?: stri
 
 /** The OpenTelemetry observer's settings (`otel` block). */
 export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string }
+
+/** The work-board observer's settings (`workBoard` block). */
+export interface WorkBoardConfig { readonly enabled: boolean }
 
 
 /** Configured names of the lifecycle labels. See `lifecycleLabelsSchema`. */
@@ -626,6 +637,8 @@ export interface RepoConfig {
   metrics: MetricsConfig;
   /** The OpenTelemetry observer's settings — the global value. */
   otel: OtelConfig;
+  /** The work-board observer's settings — the global value. */
+  workBoard: WorkBoardConfig;
   /** This repo's own skill-sync list; undefined follows skillSync.skills, [] opts out. */
   skillSyncSkills?: readonly string[];
   /** The fleet-wide lifecycle labels — the global value, never a per-repo one. */
@@ -740,6 +753,8 @@ export interface AgentConfig {
   metrics: MetricsConfig;
   /** The OpenTelemetry observer's settings (`otel` block). */
   otel: OtelConfig;
+  /** The work-board observer's settings (`workBoard` block). */
+  workBoard: WorkBoardConfig;
 }
 
 // --- Helpers ---
@@ -955,6 +970,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     dependabot: fileConfig.dependabot,
     metrics: fileConfig.metrics,
     otel: fileConfig.otel,
+    workBoard: fileConfig.workBoard,
   };
 
   // Remove undefined keys so Zod defaults apply
@@ -996,6 +1012,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     dependabot: Object.freeze({ securityOnly: parsed.dependabot.securityOnly }),
     metrics: Object.freeze({ enabled: parsed.metrics.enabled, path: parsed.metrics.path, retentionDays: parsed.metrics.retentionDays }),
     otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName }),
+    workBoard: Object.freeze({ enabled: parsed.workBoard.enabled }),
     epicRefLabel: parsed.epicRefLabel,
     epicRepo: parsed.epicRepo,
     prodGrantLabel: parsed.prodGrantLabel,
@@ -1188,5 +1205,6 @@ export function loadConfig(configPath?: string): AgentConfig {
     dependabot: globals.dependabot,
     metrics: globals.metrics,
     otel: globals.otel,
+    workBoard: globals.workBoard,
   });
 }

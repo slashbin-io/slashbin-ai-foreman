@@ -26,6 +26,8 @@ export class PhaseMemory {
   /** `<pr>:<head>:<issue>` already blocked for waiting behind an orphan PR whose review asked for changes (foreman#135). */
   readonly orphanBlocked = new Set<string>();
   readonly queuedBehind = new Map<string, Map<number, string>>();
+  /** Per repo, what the last implement pass said keeps an approved issue from being built; null for nothing. Read by the board snapshot. */
+  readonly buildWait = new Map<string, (issue: number) => string | null>();
   /**
    * Per repo, what held its one build on the implement stage's last pass (an open feature PR, or a merge awaiting dev
    * verification), absent when nothing did. Written when a pass ends, so a pass that returns early reads as free. The

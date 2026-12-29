@@ -17,7 +17,7 @@ import { runRepoPass } from "../dist/orchestrator.js";
 import { configureIssueCache, discoveryBatch } from "../dist/github.js";
 import { GitHubIssueConnector, issueStage } from "../dist/github-work-source.js";
 import { setStateDir as setStatePath } from "../dist/state-dir.js";
-import { addObserver, drainObservers } from "../dist/work-source.js";
+import { addObserver, drainObservers, publishSnapshot } from "../dist/work-source.js";
 import { createLogger } from "../dist/logger.js";
 import { startGitHubWorkSource } from "./agent-plugins.mjs";
 import { ForemanRuntime } from "../dist/runtime.js";
@@ -107,6 +107,19 @@ async function implementPrompt(repo, top = {}) {
   return prompt;
 }
 
+/** What the board is told keeps each approved card from being built, after the pass that just ran. */
+let ownsCards = false;
+addObserver({ onEvent() {}, wantsSnapshot: () => ownsCards, wantsCards: () => ownsCards });
+async function boardWaits(config) {
+  ownsCards = true;
+  try {
+    events.length = 0;
+    await publishSnapshot(rt, config.repos[0], logger);
+    await drainObservers();
+  } finally { ownsCards = false; }
+  return Object.fromEntries(events.findLast((e) => e.kind === "snapshot").cards.map((c) => [c.item.issueNumber, c.pickup?.reason]));
+}
+
 const numbersOf = (kind, evs) => evs.filter((e) => e.kind === kind && e.item).map((e) => e.item.issueNumber);
 
 test("the GitHub connector offers every eligible issue, uncapped, in gh order", async () => {
@@ -161,6 +174,8 @@ test("branch occupied by an open feature PR → the pick is queued (todo), not b
     assert.deepEqual(numbersOf("blocked", held.events), [], "nothing Blocked");
     const queued = held.events.filter((e) => e.kind === "transition" && e.to === "queued").map((e) => e.item.issueNumber);
     assert.deepEqual(queued, [5], "the one it will build next shows as queued, once");
+    const behindPr = await boardWaits(config);
+    for (const n of [1, 2, 3, 4, 5]) assert.equal(behindPr[n], "Queued behind open Foreman PR #9", `#${n} says what it is behind`);
     const again = await pass(config);
     assert.equal(again.events.filter((e) => e.kind === "transition").length, 0, "no note per cycle while it waits");
   } finally {
@@ -169,6 +184,17 @@ test("branch occupied by an open feature PR → the pick is queued (todo), not b
   const next = await pass(config);
   assert.ok(next.prompt?.includes("no others: #5."), "built the pass after the PR merged or closed");
   assert.deepEqual(numbersOf("claim", next.events), [5]);
+  const behindBuild = await boardWaits(config);
+  assert.equal(behindBuild[1], "Queued behind the build of #5");
+  assert.notEqual(behindBuild[5], "Queued behind the build of #5", "a card is not behind itself");
+});
+
+test("a held card keeps the picker's reason over the queue's", async () => {
+  const config = load({ skillPath: "builtin:", githubRepo: "example/ordered" });
+  await pass(config);
+  const waits = await boardWaits(config);
+  assert.match(waits[3], /#2/);
+  assert.equal(waits[1], "Queued behind the build of #5");
 });
 
 test("inline mode builds the same one-issue batch", async () => {

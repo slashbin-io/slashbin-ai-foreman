@@ -10,7 +10,8 @@ import type { WorkItem } from "../adapters.js";
 import type { PaperclipConfig } from "./config.js";
 import { statusName, type PaperclipBucket } from "./board.js";
 import { PaperclipClientError, type PaperclipClient } from "./client.js";
-import { commentsOf, redactComment, type CommentsConfig } from "./comments.js";
+import { commentsOf, type CommentsConfig } from "./comments.js";
+import { redactText } from "../redact.js";
 import type { HandoffLabels } from "./handoff.js";
 import { TEXT_CAP } from "./steps.js";
 
@@ -41,7 +42,7 @@ export class PaperclipEnv {
 
   /** A reason or detail fit to write: secrets redacted, one paragraph, capped. */
   clean(text: string): string {
-    const one = redactComment(String(text), this.secrets).replace(/\s+/g, " ").trim();
+    const one = redactText(String(text), this.secrets).replace(/\s+/g, " ").trim();
     return one.length > TEXT_CAP ? `${one.slice(0, TEXT_CAP - 1)}…` : one;
   }
 
