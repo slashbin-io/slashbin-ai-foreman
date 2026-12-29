@@ -2,7 +2,7 @@
 // function (phases/promote.ts) only wires them in order; each is unit-tested on
 // its own against a fake `DependencyHostPort`.
 
-import type { RepoConfig } from "../config.js";
+import { DEV_ONLY_LABEL, type RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { DependencyChange, PrSnapshot } from "../code-host.js";
 import type { GithubConventions } from "../config-schema/github.js";
@@ -126,15 +126,20 @@ export class BatchIssueComposer {
 
 /**
  * The labels a batch issue is filed with: the trigger label AND the production grant
- * (`prodGrantLabel`) on a pre-approved repo, none otherwise.
+ * (`prodGrantLabel`) on a pre-approved repo, the trigger label and the production hold
+ * (`dev-only`) on a develop-only one, none otherwise. Only `true` yields the grant.
  */
 export function batchIssueLabels(repoConfig: Pick<RepoConfig, "dependencyPreApproved" | "triggerLabel" | "prodGrantLabel">): string[] {
-  return repoConfig.dependencyPreApproved ? [repoConfig.triggerLabel, repoConfig.prodGrantLabel] : [];
+  switch (repoConfig.dependencyPreApproved) {
+    case true: return [repoConfig.triggerLabel, repoConfig.prodGrantLabel];
+    case "develop-only": return [repoConfig.triggerLabel, DEV_ONLY_LABEL];
+    default: return [];
+  }
 }
 
 /**
- * Step 4: the write. Carries the trigger and production-grant labels only on a pre-approved
- * repo (`dependencyPreApproved`), bare otherwise; the labels are the whole authorization,
+ * Step 4: the write. Carries the labels `batchIssueLabels` gives the repo's
+ * `dependencyPreApproved`, bare when it is off; the labels are the whole authorization,
  * in both directions. The issue always lands
  * on the repo's base branch, never production.
  */

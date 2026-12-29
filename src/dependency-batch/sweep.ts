@@ -2,7 +2,7 @@
 // Every decision lives in a collaborator; this class only sequences them and
 // keeps the ledger honest about what it filed.
 
-import type { RepoConfig } from "../config.js";
+import { DEV_ONLY_LABEL, type RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import { alertRef } from "./alerts.js";
 import type { DependencyBatch } from "./batch.js";
@@ -82,7 +82,9 @@ export class DependencyBatchSweep {
     logger.info(
       `Filed dependency batch issue #${number} for ${prs.length} PR(s) and ${alertGroups.length} alert group(s) on ${bases.join("/")}` +
       (majors > 0 ? ` — ${majors} major` : "") +
-      (repoConfig.dependencyPreApproved
+      (repoConfig.dependencyPreApproved === "develop-only"
+        ? ` — filed with "${repoConfig.triggerLabel}" and "${DEV_ONLY_LABEL}", queued to build on develop only, production held`
+        : repoConfig.dependencyPreApproved
         ? ` — filed with "${repoConfig.triggerLabel}" and "${repoConfig.prodGrantLabel}", queued to build and deliver to prod`
         : ` — awaiting "${repoConfig.triggerLabel}"`),
     );

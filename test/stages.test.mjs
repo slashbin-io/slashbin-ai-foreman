@@ -261,7 +261,7 @@ test("a stage left out of `stages` never runs", async () => {
 
 // --- Built-in dispatch keeps per-repo behaviour -------------------------------
 
-for (const pre of [true, false]) {
+for (const pre of [true, "develop-only", false]) {
   test(`dependabot stage: dependencyPreApproved=${pre} ${pre ? "files the batch with" : "files the batch without"} the trigger label`, async () => {
     arrange({ alerts: ["lodash"], openPrs: [{ number: 11, url: "u", title: "Bump lodash from 4.17.20 to 4.17.21", body: "", headRefName: "dependabot/npm/lodash", baseRefName: "develop" }] });
     const config = load({ stages: [{ type: "dependabot" }] }, { name: `dep-${pre}`, dependencyPreApproved: pre });

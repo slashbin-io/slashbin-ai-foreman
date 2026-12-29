@@ -491,7 +491,7 @@ The otel observer plugin (docs/otel.md): one trace per agent session over OTLP/H
 Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes:
 
 - `name`: The repo's short name: in logs, state, notifications and `--repo <name>`.
-- `dependencyPreApproved`: Owner standing authorization: file this repo's dependency batch issue already carrying the trigger label and the production grant label (`prodGrantLabel`). Opt-in per repo, default OFF. A repo without it files the batch unapproved, and nothing builds until a person approves it.
+- `dependencyPreApproved`: Owner standing authorization for this repo's dependency batch issue. true: file it already carrying the trigger label and the production grant label (`prodGrantLabel`). "develop-only": file it with the trigger label and `dev-only`, so it builds and stays out of production. Opt-in per repo, default OFF: the batch is filed unapproved, and nothing builds until a person approves it.
 - `skillSyncSkills`: The skills this repo's copy follows when skillSync is on, in place of skillSync.skills. [] opts the repo out of skill sync.
 - `syncOnly`: RETIRED and refused: a human-lane repo (registry lane `human`) is not a Foreman repo. The key is read only so a leftover entry fails config load (see the refinement below) instead of being dropped.
 

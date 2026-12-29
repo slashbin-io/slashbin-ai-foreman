@@ -159,7 +159,7 @@ Reconcile → Review → Verify → Promote → Release → Revise → Implement
    be read, only the PRs are filed. An alert that was in a batch that ended is never filed again unless its fixed version
    moves; one whose issue closed with no recorded outcome waits 7 days (`alertsAlreadyFiled`). GitHub keeps an alert open until the
    default branch has the fix, so without this each release gap would file it again. The issue is
-   filed with the trigger label and the production grant label (`prodGrantLabel`, default `approved for prod`) when the repo sets `dependencyPreApproved` (opt-in per repo, default off, so a newly onboarded repo needs a deliberate edit). Renovate
+   filed with the trigger label and the production grant label (`prodGrantLabel`, default `approved for prod`) when the repo sets `dependencyPreApproved` (opt-in per repo, default off, so a newly onboarded repo needs a deliberate edit). Set to `"develop-only"`, it is filed with the trigger label and `dev-only` instead, so it builds and stays out of production. Renovate
    instead of Dependabot: `github.dependencyBranchPrefixes: ["renovate/"]`.
    **A batch is its PRs at their head commits plus its alerts, and the repo record remembers what became of it** (`dependencyBatches`,
    `src/dependency-batch/`; foreman#230). A batch that ended is never filed again; a new Dependabot push is a new batch and is

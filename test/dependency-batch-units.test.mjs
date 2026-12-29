@@ -105,14 +105,16 @@ test("composer: title and body name every PR; the batch keys on head SHAs", () =
   const issue = new BatchIssueComposer(host).compose(repoConfig(), host.prs);
   assert.match(issue.title, /^chore\(deps\): validate and land 1 dependency update on `develop` \(1 major\)$/);
   assert.match(issue.body, /\| #627 \| @hono\/node-server \|/);
+  assert.match(issue.body, /^- \*\*Customer-facing copy:\*\* None/m);
   assert.equal(batchOf(host.prs).key, "627@sha1");
 });
-test("filer: pre-approved repos file with the trigger label and the production grant, others bare", async () => {
+test("filer: pre-approved repos file with the trigger label and the production grant, develop-only ones with the hold, others bare", async () => {
   const host = new FakeHost();
   const issue = { title: "t", body: "b", changes: [] };
   await new BatchIssueFiler(host).file(repoConfig(), issue, quiet);
   await new BatchIssueFiler(host).file(repoConfig({ dependencyPreApproved: false }), issue, quiet);
-  assert.deepEqual(host.filed.map((f) => f.labels), [["approved", "ship to prod"], []]);
+  await new BatchIssueFiler(host).file(repoConfig({ dependencyPreApproved: "develop-only" }), issue, quiet);
+  assert.deepEqual(host.filed.map((f) => f.labels), [["approved", "ship to prod"], [], ["approved", "dev-only"]]);
 });
 test("probe: sees an open batch issue and ignores a closed one", async () => {
   const host = new FakeHost();

@@ -377,7 +377,9 @@ async function runStage(
         const filed = await tryFileDependencyBatchIssue(rt, repoConfig, base, cycleNumber);
         if (filed) {
           events.push({
-            message: repoConfig.dependencyPreApproved
+            message: repoConfig.dependencyPreApproved === "develop-only"
+              ? `${repoConfig.githubRepo}: filed dependency batch issue #${filed}, pre-approved — queued to build on develop only, production held`
+              : repoConfig.dependencyPreApproved
               ? `${repoConfig.githubRepo}: filed dependency batch issue #${filed}, pre-approved with the production grant — queued to build and deliver to prod`
               : `${repoConfig.githubRepo}: filed dependency batch issue #${filed} — needs \`${repoConfig.triggerLabel}\` to build`,
             level: "info",

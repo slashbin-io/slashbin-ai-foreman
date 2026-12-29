@@ -409,6 +409,7 @@ export function buildDependencyBatchIssue(
       ? `- **Preconditions:** none. Each row names its manifest and the patched version.`
       : `- **Preconditions:** none. The PRs already exist and target \`${landingBranch}\` (or the legacy shared branch).`,
     `- **Dev-safety: read-only, no customer writes.** A dependency upgrade changes no request handler, no worker and no outbound integration by itself. The dev verification only reads the deployed app or works in a scratch copy; it writes to no external system.`,
+    `- **Customer-facing copy:** None — a dependency upgrade adds or changes no page text, label or message.`,
     ``,
     `## References`,
     ``,

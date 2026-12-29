@@ -199,4 +199,7 @@ test("requiredLabels adds the production grant label only for a pre-approved rep
   assert.ok(!requiredLabels(base).includes(base.prodGrantLabel));
   assert.ok(requiredLabels({ ...base, dependencyPreApproved: true }).includes(base.prodGrantLabel));
   assert.ok(requiredLabels({ ...base, dependencyPreApproved: true, prodGrantLabel: "ship it" }).includes("ship it"));
+  const held = requiredLabels({ ...base, dependencyPreApproved: "develop-only" });
+  assert.ok(held.includes("dev-only") && !held.includes(base.prodGrantLabel), "a develop-only repo carries the hold, never the grant");
+  assert.ok(!requiredLabels({ ...base, dependencyPreApproved: true }).includes("dev-only"));
 });
