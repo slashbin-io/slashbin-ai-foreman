@@ -2727,6 +2727,8 @@ const sreMovedAt = (ms) => {
 for (const [name, gap, movedMs, asked] of [
   ["a tooling-gap STOP is re-asked once the SRE's code changed after it", "tooling-gap", -60_000, true],
   ["a tooling-gap STOP waits while the SRE's code is older than it", "tooling-gap", -7_200_000, false],
+  ["a spec-defect STOP is re-asked once the SRE's code changed after it", "spec-defect", -60_000, true],
+  ["a spec-defect STOP waits while the SRE's code is older than it", "spec-defect", -7_200_000, false],
   ["a STOP about the release itself waits though the SRE's code changed", "real-defect", -60_000, false],
   ["a tooling-gap STOP waits when the SRE checkout cannot be read", "tooling-gap", null, false],
 ]) {
@@ -2735,7 +2737,7 @@ for (const [name, gap, movedMs, asked] of [
       world({ ...pending(), comments: { 100: [PV_COMMENT(1, "no probe for x", gap), PV_COMMENT(2, "no probe for x", gap)] } },
         { approve: [{ exit: 0 }, { exit: 0 }], deploy: [STOP(1), STOP(2)] });
       assert.equal(await run(), true);
-      assert.equal(/as soon as the SRE's code changes/.test(stopComments(5)[0]), gap === "tooling-gap");
+      assert.equal(/as soon as the SRE's code changes/.test(stopComments(5)[0]), gap !== "real-defect");
       withEvents(FOREMAN_LABELS);
       await ageStop(3_600_000);
       if (movedMs !== null) sreMovedAt(movedMs);

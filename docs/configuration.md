@@ -632,7 +632,7 @@ The release stage could not finish a release this pass for a passing reason: the
 
 ### `backoff.predeployStopRecheckMs`
 
-An open release PR whose SRE pre-deploy check said STOP (`hold=predeploy-stop`) has its issues labelled `blocked`. A fixed wait, not a growing one: no sooner than `predeployStopRecheckMs` after the last STOP the Foreman asks the SRE to run the pre-deploy check again (read-only: a STOP that still applies repeats, one that no longer applies promotes and the Foreman lifts `blocked` itself). A `tooling-gap` STOP is also asked about once the SRE's own code changes. Only this stop: a person's `blocked`, `merge-refused-repeatedly` and `merge-blocked-check` are never retried. Default 24 h.
+An open release PR whose SRE pre-deploy check said STOP (`hold=predeploy-stop`) has its issues labelled `blocked`. A fixed wait, not a growing one: no sooner than `predeployStopRecheckMs` after the last STOP the Foreman asks the SRE to run the pre-deploy check again (read-only: a STOP that still applies repeats, one that no longer applies promotes and the Foreman lifts `blocked` itself). A `tooling-gap` or `spec-defect` STOP is also asked about once the SRE's own code changes. Only this stop: a person's `blocked`, `merge-refused-repeatedly` and `merge-blocked-check` are never retried. Default 24 h.
 
 Default: `86400000` (24 h) · Env: `AI_AGENT_BACKOFF_PREDEPLOY_STOP_RECHECK_MS`
 
