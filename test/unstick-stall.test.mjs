@@ -636,6 +636,33 @@ test("a taken gate counts as answered when it was asked with the shipped-dark la
   assert.equal(gateAnswered(7, entry("invoked", dark), "dark launch"), false, "the configured label decides");
 });
 
+test("a taken gate counts as answered when it was asked with dev-only on an ungranted card", () => {
+  const entry = (status, labels, grant) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: releaseGateReason(labels, grant), status, attempts: 1, since: APPROVED } });
+  const ungranted = JSON.stringify({ granted: false, held: "label `dev-only`", missing: ["o/r#7 carries no `deliver-to-prod` label", "held: label `dev-only`"], ungrantedEpics: [] });
+  const labels = ["pr approved", "dev-only"];
+  assert.equal(gateAnswered(7, entry("invoked", labels, ungranted), "shipped dark"), true);
+  for (const status of ["pending", "refused", "held", "failed"]) assert.equal(gateAnswered(7, entry(status, labels, ungranted), "shipped dark"), false, status);
+  assert.equal(gateAnswered(7, entry("invoked", labels, JSON.stringify({ granted: true })), "shipped dark"), false, "granted: the gate must run");
+  assert.equal(gateAnswered(7, entry("invoked", labels, "{not json}"), "shipped dark"), false, "unreadable grant state");
+  assert.equal(gateAnswered(7, entry("invoked", ["pr approved"], ungranted), "shipped dark"), false, "asked before the label");
+  assert.equal(gateAnswered(7, entry("invoked", ["not dev-only"], ungranted), "shipped dark"), false, "a whole label, not a part of one");
+});
+
+test("an ungranted dev-only card the EM answered resolves its stage stall through the pass", async () => {
+  const w = world();
+  writeFileSync(openFile, '[{"number":7,"title":"t","labels":[{"name":"pr approved"},{"name":"dev-only"}]}]');
+  await withStages(() => ({ 7: "pendingVerification" }), async () => {
+    await w.pass(1);
+    assert.equal((await w.stall(7, "stage-pending-verification")).state, "open", "nobody has answered yet");
+    const reason = releaseGateReason(["pr approved", "dev-only"], JSON.stringify({ granted: false }));
+    await w.rt.records.updateIssueRecord(w.repo, 7, (d) => {
+      d.unstick = { ...d.unstick, "7:release-gate": { issue: 7, kind: "release-gate", reason, status: "invoked", attempts: 1, since: APPROVED } };
+    });
+    await w.pass(2);
+    assert.equal((await w.stall(7, "stage-pending-verification")).state, "resolved");
+  });
+});
+
 test("the pass reads the gate's answer off the card's record: a declined gate resolves the stall, a gate asked again stalls", async () => {
   const w = world();
   writeFileSync(openFile, '[{"number":7,"title":"t","labels":[]}]');
