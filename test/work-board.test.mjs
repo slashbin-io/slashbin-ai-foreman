@@ -451,3 +451,23 @@ test("draining a backlog moves and rewrites O(n) queued changes, in order", asyn
     plugin.stop();
   }
 });
+
+test("each review milestone is one history line at its own time, whichever report carries it, and again for the next review", async () => {
+  start();
+  const m = (milestone, at, detail) => ({ milestone, at: `2026-01-02T03:0${at}:00.000Z`, ...(detail ? { detail } : {}) });
+  const progress = (...milestones) => ({ kind: "reviewProgress", repo: R, pr: 7, items: [item(1)], milestones });
+  const first = [m("reading_began", 1), m("reading_complete", 2, "14 files"), m("depth_check_began", 2)];
+  await send(snap([card(1, "inReview")]), session("review", "started", [1]), progress(first[0]), progress(...first));
+  plugin.stop(); start(); // a restart says none of them twice
+  await send(progress(...first), session("review", "finished", [1], { report: { milestones: [...first, m("final_check_complete", 4)] } }));
+  await send(session("review", "started", [1], { runId: "run-2" }), progress(m("reading_began", 8)));
+  const lines = of("change").filter((c) => c.type === "session" && !/^review /.test(c.detail));
+  lines.forEach(assertValid);
+  assert.deepEqual(lines.map((c) => [c.at.slice(14, 16), c.agent, c.detail, c.stage ?? null]), [
+    ["01", "Tech Lead", "Reading began", null],
+    ["02", "Tech Lead", "Reading complete: 14 files", null],
+    ["02", "Tech Lead", "Depth check began", null],
+    ["04", "Tech Lead", "Final check complete", null],
+    ["08", "Tech Lead", "Reading began", null],
+  ]);
+});
