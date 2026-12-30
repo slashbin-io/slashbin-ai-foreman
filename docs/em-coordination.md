@@ -364,7 +364,7 @@ or reviewed, a build session in flight, an open feature PR, or a merge awaiting 
 named in a release stall's `affected`), nor on a `releasing` card whose merged release waits on a time the SRE named that
 is still ahead (`wait-until-…`: it is live and re-verified then; past that time it stalls as before), nor on a card at
 the outcome gate whose `release-gate` question the EM answered `escalated` or `declined`, or took while `grant-state`
-reports the repo held out of production (`repoHold`) and the card ungranted, or took with the shipped-dark label already on the card (it waits on what that answer
+reports the repo held out of production (`repoHold`) and the card ungranted, or took with `dev-only` on the ungranted card (it never ships), or took with the shipped-dark label already on the card (it waits on what that answer
 named, and a label or grant change asks the gate again). A pass that cannot read the open issues or the stages opens and resolves
 none of them; a stall already open keeps aging, and the sweep still raises it past the bound, since its card was last
 seen waiting. Resolving a stall drops its `stalled` question, and the pass re-reads that card before it delivers anything.

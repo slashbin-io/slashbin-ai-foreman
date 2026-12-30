@@ -43,16 +43,19 @@
 // A card at the outcome gate whose `release-gate` question the EM answered without signing (`gateAnswered`) is not
 // stalled: the gate ran, and it waits on what the answer named (a grant, a hold). That question is asked again when the
 // card's labels or grant change. A gate never asked, still pending, taken without an answer, or whose call failed is
-// not answered, so it still stalls. One taken answer does count: the EM's grant state says the whole repo is held out of
+// not answered, so it still stalls. Three taken answers do count. The first: the EM's grant state says the whole repo is held out of
 // production and the card has no grant of its own, so there is nothing to run until that state changes (2026-12-28: a card its owner held until a dev test was raised as "run the outcome gate").
-// The other: the question was asked with the shipped-dark label on the card, so its code is in production with its flag off
+// The second: the question was asked with the shipped-dark label on the card, so its code is in production with its flag off
 // and the EM took it to hold on its enablement, which no release gate can run (2026-12-29: a granted card held on its
 // switch-on was raised as "run the outcome gate" 95 minutes after the EM posted that hold).
+// The third: the question was asked with `dev-only` on an ungranted card. It never ships, so no gate run can move it
+// (2026-12-29: such a card was raised as "run the outcome gate" after the EM answered that it does not ship).
 //
 // Read from the work source's own snapshot, the stage the board shows. A stall starts when the unstick pass
 // first sees the card at the stage (the record keeps that start; nothing earlier is known), and resolves on
 // the first pass that sees the card anywhere else. Dark behind FOREMAN_STALL_CLOCK like every stall.
 
+import { DEV_ONLY_LABEL } from "./config.js";
 import type { StageOrDone } from "./lifecycle.js";
 import type { ProdRelease } from "./issue-records.js";
 import type { StallCause, StallRecord } from "./stall-clock.js";
@@ -142,16 +145,21 @@ function repoHeld(reason: string): boolean {
   return grant?.granted === false && typeof grant.repoHold === "string" && grant.repoHold !== "";
 }
 
+/** True when a release-gate reason was asked with `dev-only` on the card and its grant state says it is ungranted. */
+function devOnlyUngranted(reason: string): boolean {
+  return reasonLabels(reason).includes(DEV_ONLY_LABEL) && grantAnswer(reason)?.granted === false;
+}
+
 /**
  * True when the EM answered the card's `release-gate` question without signing it: `escalated`, `declined`, or `invoked`
- * on a card whose repo is held out of production (`repoHeld`) or that was asked about already carrying `shippedDarkLabel`
+ * on a card whose repo is held out of production (`repoHeld`), that is `dev-only` and ungranted (`devOnlyUngranted`), or that was asked about already carrying `shippedDarkLabel`
  * (in production, waiting on its enablement). Any other `invoked` is a gate the EM took and may have
  * dropped, and `held`, `refused` and `failed` are calls it never answered. Pure.
  */
 export function gateAnswered(issue: number, unstick: Readonly<Record<string, UnstickEntry>> | undefined, shippedDarkLabel: string): boolean {
   const entry = unstick?.[unstickKey(issue, "release-gate")];
   if (!entry) return false;
-  return entry.status === "escalated" || entry.status === "declined" || (entry.status === "invoked" && (repoHeld(entry.reason) || reasonLabels(entry.reason).includes(shippedDarkLabel)));
+  return entry.status === "escalated" || entry.status === "declined" || (entry.status === "invoked" && (repoHeld(entry.reason) || devOnlyUngranted(entry.reason) || reasonLabels(entry.reason).includes(shippedDarkLabel)));
 }
 
 /**
