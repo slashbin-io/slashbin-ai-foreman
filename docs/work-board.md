@@ -43,6 +43,9 @@ is met in practice shows. The card's stage stays `approved`.
 A change's `type` is `stage`, `session`, `hold`, `unhold`, `pr`, `merged`, `promoted` or `release`. A hold,
 release or wait the Foreman repeats every cycle is sent once, until it changes; the start and the end of one are one change each, also across a restart.
 
+A running review's milestones (reading, depth check, final check) are `session` changes by the Tech Lead, one each, at
+the time each was reached. Those reached after the last progress report follow when the review ends.
+
 A stage's `owner` is the seat that moves a card out of it, or `null` when that depends on the card.
 
 ## What is never sent

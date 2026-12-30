@@ -236,7 +236,7 @@ async function reviewPass(
   // Paperclip cannot edit one (review-progress.ts). Off the build path, never
   // fatal: emit queues for observers and swallows their errors.
   const progress = new ReviewProgressRelay((milestones) =>
-    wantsSessionReports() ? emit(rt, { kind: "reviewProgress", repo: repoConfig.githubRepo, pr: candidate.prNumber, items: session.items, milestones }, null, reviewLogger) : undefined);
+    emit(rt, { kind: "reviewProgress", repo: repoConfig.githubRepo, pr: candidate.prNumber, items: session.items, milestones }, null, reviewLogger));
   const onProgress = (m: Parameters<ReviewProgressRelay["push"]>[0]) => {
     reviewLogger.info(`Tech Lead PR #${candidate.prNumber}: ${REVIEW_MILESTONES[m.milestone]}${m.detail ? ` — ${m.detail}` : ""}`);
     progress.push(m);

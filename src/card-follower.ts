@@ -1,6 +1,7 @@
 import type { SessionEvent, SnapshotCard, SnapshotItem, WorkEvent, WorkItem } from "./adapters.js";
 import { SESSION_STAGE, type SessionStagePhase, type Stage } from "./lifecycle.js";
 import { prNumberFromUrl } from "./pr-url.js";
+import { REVIEW_MILESTONES, type ReviewMilestone } from "./review-progress.js";
 
 // Where each open card stands and what holds it, followed from the Foreman's events. Shared by the plug-ins that tell
 // something outside about it: the work board (plugins/work-board.ts) and work requests (plugins/work-requests.ts).
@@ -38,6 +39,8 @@ export interface Note {
    *  held. A ruling is owed until the Foreman says otherwise or works the card again. */
   hold?: { action: string; stage: Stage; at?: string; owner?: "sre" };
   wait?: Wait;
+  /** The last review's milestones already in the history, as `milestone@time`. */
+  milestones?: string[];
 }
 
 export const keyOf = (item: WorkItem): string => `${item.repo}#${item.issueNumber}`;
@@ -101,6 +104,9 @@ export abstract class CardFollower {
         }
         return this.publish(event.repo);
       }
+      case "reviewProgress":
+        for (const item of event.items) this.reached(item, event.milestones);
+        return;
       case "verifyWaiting": {
         const text = `Dev verification is waiting: ${event.reason}`;
         this.change(event.item, "session", { agent: SEAT.verify, detail: text }, "waiting");
@@ -219,6 +225,19 @@ export abstract class CardFollower {
     if (say) this.change(item, "hold", { ...(next.stage ? { stage: next.stage } : {}), detail: text });
   }
 
+  /** One history line per review milestone, at the time it was reached. Each report repeats the earlier ones. */
+  private reached(item: WorkItem, milestones: readonly ReviewMilestone[]): void {
+    const id = (m: ReviewMilestone): string => `${m.milestone}@${m.at}`;
+    const said = new Set(this.notes.get(keyOf(item))?.milestones);
+    const fresh = milestones.filter((m) => !said.has(id(m)));
+    if (!fresh.length) return;
+    for (const m of fresh) {
+      const detail = [REVIEW_MILESTONES[m.milestone], m.detail].filter(Boolean).join(": ");
+      this.change(item, "session", { agent: SEAT.review, detail, at: new Date(m.at).toISOString() });
+    }
+    this.note(item, (n) => { n.milestones = milestones.map(id); });
+  }
+
   private onSession(s: SessionEvent): void {
     const live = s.status === "started" || s.status === "handoff";
     const stage = sessionStage(s.phase);
@@ -235,6 +254,7 @@ export abstract class CardFollower {
         this.note(item, (n) => { delete n.said?.hold; delete n.said?.waiting; });
       }
       if (stage && s.pr) this.setPr(item, s.pr);
+      this.reached(item, s.report?.milestones ?? []); // those reached after the last progress report
       const untouched = !live && s.workedItems && !s.workedItems.some((w) => w.issueNumber === item.issueNumber);
       const detail = [`${s.phase} ${s.status}${s.reviewer ? ` (${s.reviewer})` : ""}`, untouched ? "not worked in this run" : s.detail ?? s.waitReason].filter(Boolean).join(": ");
       this.change(item, "session", { ...(stage ? { stage } : {}), agent: SEAT[s.phase], detail, at });

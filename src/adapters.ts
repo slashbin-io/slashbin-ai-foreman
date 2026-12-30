@@ -338,7 +338,7 @@ export interface WorkObserver {
   /**
    * Declared interests. Each costs the Foreman GitHub reads that serve no one
    * else, so an observer that omits one (or answers false) is never given it:
-   * `wantsSessionReports` is a session's goals, PR digest and review progress;
+   * `wantsSessionReports` is a session's goals and PR digest;
    * `wantsSnapshot` is the board snapshot each pass (`wantsCards` implies it).
    */
   wantsSessionReports?(): boolean;
