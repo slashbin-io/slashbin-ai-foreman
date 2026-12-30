@@ -606,6 +606,9 @@ export interface CodeHost {
   readIssueBody(config: RepoConfig, num: number): Promise<string>;
   readIssueState(config: RepoConfig, repo: string, num: number): Promise<"open" | "closed" | null>;
 
+  /** The issue of `repo` that `num` is a sub-issue of, or null when it has none there. Throws when the link cannot be read. */
+  parentOf(config: RepoConfig, num: number, repo?: string): Promise<number | null>;
+
   // The correction relation (slashbin-ai-foreman#267): which issue fixes which, translated from the host's own links.
   /**
    * Each of `issues`' relations: the issues it `corrects` (strongest signal first) and the issues its body

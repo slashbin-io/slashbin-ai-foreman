@@ -117,6 +117,12 @@ if (a[0] === "api") {
   if (method === "POST" && /\\/statuses\\//.test(path)) { (st.statuses = st.statuses || []).push({ sha: path.split("/").pop(), ...fields() }); save(); out(""); }
   if (method === "POST" && (m = /issues\\/(\\d+)\\/comments$/.exec(path))) { comment(m[1], fields().body); save(); out(""); }
   if ((m = /issues\\/(\\d+)\\/comments/.exec(path))) out((st.comments[m[1]] || []).map((c) => JSON.stringify(c)).join("\\n"));
+  if ((m = /issues\\/(\\d+)\\/parent$/.exec(path))) {
+    if (st.parentFail) fail("HTTP 502: Bad Gateway");
+    const p = (st.parents || {})[m[1]];
+    if (!p) fail("gh: No parent issue found (HTTP 404)");
+    out({ number: p.number, repository_url: "https://api.github.com/repos/" + p.repo });
+  }
   if (/\\/commits\\//.test(path)) out(st.prodHead);
   if (method === "GET" && flag("--jq") === ".state" && (m = /issues\\/(\\d+)$/.exec(path))) out((st.epicStates || {})[m[1]] || "open");
   if (method === "GET" && (m = /issues\\/(\\d+)$/.exec(path))) out((st.issues[m[1]] || {}).body || "");
@@ -431,6 +437,46 @@ test("a child whose body names another epic only as a sibling or predecessor rai
   assert.equal(e.length, 1);
   assert.match(e[0].reason, /engineering-manager #880/);
   assert.doesNotMatch(e[0].reason, /#12\b/);
+});
+
+// Console#2396: its evidence named a sibling epic in wording no exclusion list knows; its parent link named the right one.
+test("a child with a parent epic asks about that epic only, whatever else its body names", async () => {
+  world(pending(), { approve: { exit: 0, out: "approved" }, deploy: DEPLOYED("pass") });
+  setBodies({ 5: "Per-request webhooks use public keys and are a different source (engineering-manager #12)." });
+  setGh({ parents: { 5: { number: 880, repo: "acme/slashbin-engineering-manager" } } });
+  assert.equal(await run(), true);
+  assertClosedVerified(5);
+  const e = await epicEntries();
+  assert.equal(e.length, 1);
+  assert.match(e[0].reason, /rel#5 was closed .*engineering-manager #880/);
+});
+
+test("a child whose parent epic is closed raises no ask for another epic its body names", async () => {
+  world(pending(), { approve: { exit: 0, out: "approved" }, deploy: DEPLOYED("pass") });
+  setBodies({ 5: "## References\n- engineering-manager #12" });
+  setGh({ parents: { 5: { number: 880, repo: "acme/slashbin-engineering-manager" } }, epicStates: { 880: "closed" } });
+  assert.equal(await run(), true);
+  assertClosedVerified(5);
+  assert.equal((await epicEntries()).length, 0);
+});
+
+test("a parent outside the epic repo is no epic: the body's reference is used", async () => {
+  world(pending(), { approve: { exit: 0, out: "approved" }, deploy: DEPLOYED("pass") });
+  setBodies({ 5: "## References\n- engineering-manager #880" });
+  setGh({ parents: { 5: { number: 3, repo: "example/rel" } } });
+  assert.equal(await run(), true);
+  const e = await epicEntries();
+  assert.equal(e.length, 1);
+  assert.match(e[0].reason, /engineering-manager #880/);
+});
+
+test("a parent link that cannot be read closes nothing: the next pass asks again", async () => {
+  world(pending(), { approve: { exit: 0, out: "approved" }, deploy: DEPLOYED("pass") });
+  setBodies({ 5: "## References\n- engineering-manager #880" });
+  setGh({ parentFail: true });
+  await run().catch(() => {});
+  assert.equal(gh().issues[5].state.toLowerCase(), "open");
+  assert.equal((await epicEntries()).length, 0);
 });
 
 // foreman#220: a close that fails leaves the issue labelled `release pending`, so the release retries it; it never soaks

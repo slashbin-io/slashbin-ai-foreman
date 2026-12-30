@@ -41,8 +41,8 @@ export function bodyMentions(body: string, githubRepo: string): number[] {
   return out;
 }
 
-/** F's parent issue in this repo, or null. GitHub answers 404 when there is none. Throws on any other failure. */
-async function parentOf(config: RepoConfig, n: number): Promise<number | null> {
+/** F's parent issue in `repo` (this repo by default), or null. GitHub answers 404 when there is none. Throws on any other failure. */
+export async function parentOf(config: RepoConfig, n: number, repo: string = config.githubRepo): Promise<number | null> {
   let raw: string;
   try {
     raw = await ghAsync(["api", `repos/${config.githubRepo}/issues/${n}/parent`], config.repoPath);
@@ -52,7 +52,7 @@ async function parentOf(config: RepoConfig, n: number): Promise<number | null> {
   }
   const p = JSON.parse(raw || "null") as { number?: number; repository_url?: string } | null;
   if (typeof p?.number !== "number") return null;
-  if (!(await isOwnRow(p.repository_url, config.githubRepo, config.repoPath))) return null;
+  if (!(await isOwnRow(p.repository_url, repo, config.repoPath))) return null;
   return p.number;
 }
 

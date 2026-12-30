@@ -352,7 +352,7 @@ async function writable(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger
 }
 
 /**
- * Hand the EM the epics a child about to close in production belongs to: those its body names, or for a
+ * Hand the EM the epics a child about to close in production belongs to: its parent epic, else those its body names, or for a
  * fix those of the issue it corrects (`relationsOf`). Recorded BEFORE the child is closed, so the hand-off is durable when the
  * close is acknowledged. A failed read of the body or a failed save throws: nothing is closed, the pass fails
  * closed, and the next healthy pass finds the child still open and raises it again.
@@ -361,7 +361,10 @@ async function noteEpicClose(rt: ForemanRuntime, repoConfig: RepoConfig, n: numb
   // No epic label configured (`epicRefLabel`): epics are not tracked, so nothing is read or raised.
   const label = repoConfig.epicRefLabel;
   if (!label) return;
-  let epics = epicRefs(await codeHost().readIssueBody(repoConfig, n), label);
+  // The card's own parent link says which epic it belongs to. Its body is read only without one: a body also names
+  // epics it is not part of, in any wording.
+  const parent = repoConfig.epicRepo ? await codeHost().parentOf(repoConfig, n, repoConfig.epicRepo) : null;
+  let epics = parent !== null ? [parent] : epicRefs(await codeHost().readIssueBody(repoConfig, n), label);
   if (!epics.length) {
     // A fix belongs to the epics of the issue it corrects (its strongest link: `Relation`, src/adapters.ts).
     const origin = (await codeHost().relationsOf(repoConfig, [n], logger)).get(n)?.corrects[0];

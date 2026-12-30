@@ -202,7 +202,7 @@ the repo and PR it was first seen on, and the SRE's evidence links. It is repo-l
 The EM routes it to the owner: an issue on the owning repo, or an SRE change request for a credential or infra
 fault (2026-10-31: an expired dev Stripe key was excluded for 8 days with no owner, SRE#369).
 `epic-ready-to-close` fires when the release stage closes an issue after its production verification and that issue
-names an epic (`<epicRefLabel> #N` in its body; unset, this kind never fires; or in the body of the issue the issue it corrects names).
+belongs to an epic (its GitHub parent issue in `epicRepo`; without one, `<epicRefLabel> #N` in its body; `epicRefLabel` unset, this kind never fires; or in the body of the issue the issue it corrects names).
 It is repo-level (issue 0), once per epic and closed issue, and never holds the release. The EM runs its READY TO
 CLOSE check for the epic and closes it only if every child is done: closing is the hand-off to the PO, and nothing
 else makes it (foreman#151).

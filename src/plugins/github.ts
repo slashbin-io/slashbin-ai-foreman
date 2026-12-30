@@ -153,6 +153,7 @@ export function githubCodeHost(
     updatePromotionPR: promotion.updatePromotionPR,
     readIssueBody: readiness.readIssueBody,
     readIssueState: readiness.readIssueState,
+    parentOf: corrections.parentOf,
     relationsOf: corrections.relationsOf,
     correctorsOf: corrections.correctorsOf,
     foreignBlockerClosedSince: corrections.foreignBlockerClosedSince,
