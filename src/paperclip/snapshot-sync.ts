@@ -10,7 +10,7 @@
 import type { ItemState, SignoffHold, SnapshotCard, SnapshotItem, WorkItem } from "../adapters.js";
 import type { Logger } from "../logger.js";
 import { assigneeFor, BACKLOG_STATUS, HOLD_PREFIX, isHoldComment, stageTarget } from "./board.js";
-import { handoffNextLine } from "./handoff.js";
+import { handoffNextLine } from "../handoff.js";
 import { redactText } from "../redact.js";
 import type { PaperclipStage } from "./config.js";
 import type { PaperclipEnv } from "./env.js";

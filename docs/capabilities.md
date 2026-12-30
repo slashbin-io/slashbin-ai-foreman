@@ -12,6 +12,7 @@ for each one left off, **When off** says what the Foreman does instead. `npm run
 | Metrics (`metrics`) | `observer` | `metrics.enabled` |
 | OpenTelemetry (`otel`) | `observer` | `otel.enabled` |
 | Work board (`work-board`) | `observer` | `workBoard.enabled` |
+| Work requests (`work-requests`) | `observer` | `workRequests.enabled` |
 | Tech Lead (`tech-lead`) | `reviewer` | `techLeadPath` is set (and `reviewEnabled` turns the review stage on) |
 | SRE (`sre`) | `verifier`, `deployer` | `srePath` is set |
 | QA (`qa`) | `qa` | `qaPath` is set (covers `qaRepos`). It also needs `emRepoPath`, the Unstick agent's checkout, so turning QA on turns on Unstick too and needs its token |
@@ -66,6 +67,16 @@ Sends every open card, its history and the lifecycle's columns to a board you ho
 - **Config:** `workBoard.enabled`
 - **Env:** `SLASHBIN_EVENTS_SIGNING_KEY__FOREMAN_BOARD`
 - **When off:** Nothing is sent or queued; the lifecycle is unchanged.
+
+## Work requests (`work-requests`)
+
+Asks the agent you name for the action a card needs, through a work-request service you run, and closes the request when the card moves on.
+
+- **Roles:** `observer`
+- **On when:** `workRequests.enabled`
+- **Config:** `workRequests.enabled`, `workRequests.to`
+- **Env:** `FOREMAN_WORK_REQUESTS_URL`, `FOREMAN_WORK_REQUESTS_KEY`
+- **When off:** Nobody is asked; the lifecycle is unchanged.
 
 ## Tech Lead (`tech-lead`)
 

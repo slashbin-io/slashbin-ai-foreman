@@ -14,7 +14,7 @@ import { UNSTICK_KINDS, UNSTICK_MAX_ATTEMPTS } from "../dist/unstick.js";
 import { UNBLOCK_CHECKS } from "../dist/unblock.js";
 import { TOOLING_HOLDS, verifyHoldPlan } from "../dist/phases/verify.js";
 import { DEPLOY_STOPS } from "../dist/phases/release.js";
-import { HANDOFF_VARIANTS } from "../dist/paperclip/handoff.js";
+import { HANDOFF_VARIANTS } from "../dist/handoff.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const map = readFileSync(join(root, "docs", "em-coordination.md"), "utf8");
@@ -30,7 +30,7 @@ const groups = {
   "unblock check (src/unblock.ts UNBLOCK_CHECKS)": [...new Set(Object.values(UNBLOCK_CHECKS).flat())],
   "tooling hold (src/phases/verify.ts TOOLING_HOLDS)": TOOLING_HOLDS,
   "deploy stop (src/phases/release.ts DEPLOY_STOPS)": Object.keys(DEPLOY_STOPS),
-  "handoff variant (src/paperclip/handoff.ts HANDOFF_VARIANTS)": Object.keys(HANDOFF_VARIANTS),
+  "handoff variant (src/handoff.ts HANDOFF_VARIANTS)": Object.keys(HANDOFF_VARIANTS),
 };
 
 for (const [what, names] of Object.entries(groups)) {

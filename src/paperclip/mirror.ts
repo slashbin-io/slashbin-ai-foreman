@@ -71,7 +71,7 @@ import type { PaperclipConfig, PaperclipStage } from "./config.js";
 import { STATE_STAGE } from "../lifecycle.js";
 import type { Logger } from "../logger.js";
 import type { PaperclipBucket } from "./board.js";
-import { DEFAULT_HANDOFF_LABELS, type HandoffLabels } from "./handoff.js";
+import { DEFAULT_HANDOFF_LABELS, type HandoffLabels } from "../handoff.js";
 import type { PaperclipClient } from "./client.js";
 import type { RepoIdentity } from "./repo-identity.js";
 import type { ReviewMilestone } from "../review-progress.js";

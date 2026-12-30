@@ -429,7 +429,7 @@ carries a handoff block: **Next: `<role name>` — action needed** (or *no actio
 card*, at a stage the Foreman drives itself), then **Do**, **Why** (the stage's reason plus the
 last session's outcome and time), **Links** (issue, PR, evidence) and **Done when** (the signal
 the Foreman watches). The text for every stage is one table, `STAGE_HANDOFF` in
-`src/paperclip/handoff.ts`; label names come from `lifecycleLabels`. A session's start note
+`src/handoff.ts`; label names come from `lifecycleLabels`. A session's start note
 carries none: the session runs on the seat that already holds the card. On a card the Foreman
 owns (`ownsCards`), the description gets the same action as a third line,
 `Next: <role name> — <action>`. SLA-1550 (2026-10-15): a card reached the EM at

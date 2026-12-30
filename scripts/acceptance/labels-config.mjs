@@ -86,10 +86,10 @@ try {
   // The one sanctioned home for the names is the schema default in config.ts
   // (`.default("pr under review")` and its four siblings) — that is where the
   // issue puts them. Every other literal is a use that bypasses the config.
-  // paperclip/handoff.ts holds the second sanctioned copy: DEFAULT_HANDOFF_LABELS,
+  // handoff.ts holds the second sanctioned copy: DEFAULT_HANDOFF_LABELS,
   // the fallback the daemon overrides with the loaded names. Comments are prose.
   const isSchemaDefault = (f, line) => (f === "config.ts" && /\.default\("[^"]+"\)/.test(line))
-    || (f === join("paperclip", "handoff.ts") && /^\s+\w+: "[^"]+",$/.test(line))
+    || (f === "handoff.ts" && /^\s+\w+: "[^"]+",$/.test(line))
     || /^\s*(\/\/|\*|\/\*)/.test(line);
   for (const f of files) {
     const text = readFileSync(join(srcDir, f), "utf8");

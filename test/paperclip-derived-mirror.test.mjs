@@ -296,7 +296,7 @@ test("foreman#198: the awaitingSignoff card sits Blocked on the EM under its own
 });
 
 test("foreman#198: the handoff names the unsigned issues of the release, or the release PR when none is listed", async () => {
-  const { handoffComment } = await import("../dist/paperclip/handoff.js");
+  const { handoffComment } = await import("../dist/handoff.js");
   const named = handoffComment("awaitingSignoff", { repo: "example/r", issueNumber: 7, seat: "Foreman", pr: { number: 815, url: "https://x/815" }, unsigned: [802, 809] });
   assert.match(named, /action needed/);
   assert.match(named, /example\/r#802, example\/r#809/);

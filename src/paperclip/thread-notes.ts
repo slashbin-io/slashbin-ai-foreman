@@ -16,7 +16,7 @@ import { reviewProgressComment, sessionComment, sessionCommentEvent, untouched }
 import type { PaperclipStage } from "./config.js";
 import type { PaperclipEnv } from "./env.js";
 import { finishComment } from "./comments.js";
-import { handoffComment, type HandoffFacts, type HandoffVariant } from "./handoff.js";
+import { handoffComment, type HandoffFacts, type HandoffVariant } from "../handoff.js";
 import type { PaperclipComment } from "./client.js";
 import type { IndexPort, LeasePort, PlacementPort } from "./ports.js";
 import { fill, handoffTo, PAPERCLIP_STEPS, type Holds, type NoteOpts, type SessionPhase, type PaperclipStep } from "./steps.js";

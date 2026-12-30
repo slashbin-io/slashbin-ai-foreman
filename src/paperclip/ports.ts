@@ -9,7 +9,7 @@ import type { WorkEvent, WorkItem } from "../adapters.js";
 import type { PaperclipStage } from "./config.js";
 import type { Duplicate, NoteOpts, PaperclipStepMove, RowContent, CardContent } from "./steps.js";
 import type { SessionEvent, SignoffHold } from "../adapters.js";
-import type { HandoffFacts } from "./handoff.js";
+import type { HandoffFacts } from "../handoff.js";
 
 /** The card index: which task is the card for which issue, and what each card shows. */
 export interface IndexPort {

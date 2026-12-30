@@ -4,6 +4,7 @@ import { PaperclipPlugin } from "./paperclip.js";
 import { MetricsPlugin } from "./metrics.js";
 import { OtelPlugin } from "./otel.js";
 import { WorkBoardPlugin } from "./work-board.js";
+import { WorkRequestsPlugin } from "./work-requests.js";
 import { TechLeadPlugin } from "./tech-lead.js";
 import { SrePlugin } from "./sre.js";
 import { QaPlugin } from "./qa.js";
@@ -27,6 +28,7 @@ export function registerBuiltinPlugins(runtime: ForemanRuntime): void {
   registerPlugin(new MetricsPlugin());
   registerPlugin(new OtelPlugin());
   registerPlugin(new WorkBoardPlugin());
+  registerPlugin(new WorkRequestsPlugin());
   registerPlugin(new TechLeadPlugin());
   registerPlugin(new SrePlugin());
   registerPlugin(new QaPlugin());
