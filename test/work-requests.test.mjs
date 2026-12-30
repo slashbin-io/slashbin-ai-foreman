@@ -1,6 +1,7 @@
 import { test, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import fs, { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkRequestsPlugin } from "../dist/plugins/work-requests.js";
@@ -232,7 +233,7 @@ test("a repo the Foreman no longer watches has its requests withdrawn", async ()
 
 test("nothing is asked while what is owed cannot be saved", async () => {
   mkdirSync(join(dir, "work-requests"));
-  writeFileSync(join(dir, "work-requests", "requests.json"), "not json");
+  writeFileSync(join(dir, "work-requests", "request-000000000001.json"), "not json");
   chmodSync(join(dir, "work-requests"), 0o500);
   start();
   await send(snap(card(1, "pendingVerification")));
@@ -241,6 +242,56 @@ test("nothing is asked while what is owed cannot be saved", async () => {
   chmodSync(join(dir, "work-requests"), 0o700);
   await settle();
   assert.equal(svc.all().length, 1);
+});
+
+/** What is written to the requests' files while `run` goes on. */
+const measured = async (run) => {
+  const write = fs.writeFileSync, sizes = [];
+  fs.writeFileSync = (path, text, ...rest) => { if (!String(path).includes("notes.json")) sizes.push(text.length); return write(path, text, ...rest); };
+  syncBuiltinESMExports();
+  try { await run(); } finally { fs.writeFileSync = write; syncBuiltinESMExports(); }
+  return { bytes: sizes.reduce((a, b) => a + b, 0) };
+};
+
+test("the work of saving grows with the number of requests, not with its square, and none is left on disk at the end", async () => {
+  const bytes = [];
+  for (const n of [100, 200, 400]) {
+    start();
+    const cards = Array.from({ length: n }, (_, i) => card(i + 1, "pendingVerification", { title: "x".repeat(1000) }));
+    const asked = svc.all().length;
+    const m = await measured(() => send(snap(...cards)));
+    assert.equal(svc.all().length - asked, n);
+    bytes.push(m.bytes);
+    await send(snap());
+    assert.deepEqual(readdirSync(join(dir, "work-requests")).filter((f) => f.startsWith("request-")), []);
+    plugin.stop();
+  }
+  for (const i of [1, 2]) assert.ok(bytes[i] / bytes[i - 1] < 2.2, `bytes written for 100, 200 and 400 requests: ${bytes.join(", ")}`);
+});
+
+test("a release's request is written out once per snapshot, however many of its issues show it", async () => {
+  let built = 0; // writing a request out reads the label names once
+  start(Object.defineProperty(cfg(), "lifecycleLabels", { get() { built++; return DEFAULT_HANDOFF_LABELS; } }));
+  for (const n of [100, 200, 400]) {
+    const signoff = { pr: n, url: `https://github.com/${R}/pull/${n}`, unsigned: Array.from({ length: n }, (_, i) => i + 1) };
+    built = 0;
+    await send(snap(...signoff.unsigned.map((i) => card(i, "awaitingSignoff", { signoff }))));
+    assert.equal(built, 1, `${n} issues`);
+  }
+  assert.deepEqual(states(), ["cancelled", "cancelled", "requested"]);
+});
+
+test("the order asked survives a restart, and each request has one file", async () => {
+  start();
+  svc.mode = "down";
+  await send(snap(...Array.from({ length: 12 }, (_, i) => card(i + 1, "pendingVerification"))));
+  await restart();
+  svc.mode = "up";
+  await settle();
+  assert.deepEqual(svc.all().map((r) => Number(/#(\d+)/.exec(r.work)[1])), Array.from({ length: 12 }, (_, i) => i + 1));
+  await send(snap(...Array.from({ length: 13 }, (_, i) => card(i + 1, "pendingVerification"))));
+  assert.equal(svc.all().length, 13);
+  assert.equal(readdirSync(join(dir, "work-requests")).filter((f) => f.startsWith("request-")).length, 13);
 });
 
 test("secrets are taken out of what is asked", async () => {

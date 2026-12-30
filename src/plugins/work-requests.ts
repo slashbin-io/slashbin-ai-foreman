@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HUMAN_LANE_LABEL, type WorkEvent, type WorkObserver } from "../adapters.js";
 import { CardFollower, parseNotes, type Sourced } from "../card-follower.js";
@@ -30,6 +30,8 @@ interface Need { subject: string; ident: string; reason: string; args: Args }
 /** One request: what was asked, and what is owed on it. */
 interface Entry extends Need {
   repo: string;
+  /** Its own file, so saving one request costs the same however many are owed. Names sort in the order asked. */
+  file: string;
   /** A send was tried, so the service may hold it even with no answer. */
   tried?: boolean;
   id?: string;
@@ -42,14 +44,19 @@ interface Entry extends Need {
 
 const dir = (): string => join(stateDir(), "work-requests");
 const readState = (file: string): string => { try { return readFileSync(join(dir(), file), "utf8"); } catch { return ""; } };
-const readEntries = (): Entry[] => { try { const e = JSON.parse(readState("requests.json")) as Entry[]; return Array.isArray(e) ? e : []; } catch { return []; } };
+const REQUEST_FILE = /^request-(\d{12})\.json$/;
+const requestFiles = (): string[] => { try { return readdirSync(dir()).filter((f) => REQUEST_FILE.test(f)).sort(); } catch { return []; } };
+/** An unreadable file is passed over: its card asks again at the next snapshot. */
+const readEntry = (file: string): Entry[] => { try { const e = JSON.parse(readState(file)) as Entry; return e?.args ? [{ ...e, file }] : []; } catch { return []; } };
 /** A reason without its counts and times, so "attempt 2" is not a new reason. An issue number stays. */
 const gist = (reason: string): string => reason.replace(/(?<![#\d])\d+/g, "");
 const OPEN = new Set(["requested", "accepted", "needs_input"]);
 
 class WorkRequestsObserver extends CardFollower implements WorkObserver {
-  private readonly entries = readEntries();
-  private dirty = false;
+  private readonly entries: Set<Entry>;
+  /** Changed since they were last on disk. */
+  private readonly unsaved = new Set<Entry>();
+  private lastFile: number;
   private diskFailed = false;
   private failing = false;
   /** Nothing is sent before this: the service refused the key. */
@@ -61,6 +68,9 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
 
   constructor(private config: AgentConfig, private readonly logger: Logger) {
     super(parseNotes(readState("notes.json")));
+    const files = requestFiles();
+    this.entries = new Set(files.flatMap(readEntry));
+    this.lastFile = Number(REQUEST_FILE.exec(files.at(-1) ?? "")?.[1] ?? 0);
     this.configure(config);
     void this.pump();
   }
@@ -82,7 +92,7 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     // Only a snapshot shows where every card came to rest; the events before it may pass through a stage in seconds.
     if (event.kind === "snapshot" && event.cards) this.reconcile(event.repo);
     if (this.notesDirty) this.notesDirty = !this.write("notes.json", JSON.stringify([...this.notes]));
-    this.save();
+    this.saveAll();
     void this.pump();
   }
 
@@ -104,23 +114,33 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
       stages.set(subject, stage as Stage);
       if (agent) busy.add(subject); // a session is on it: where the card goes is known when that ends
       else {
-        const need = this.needOf(repo, card);
-        if (need && !needs.has(need.subject)) needs.set(need.subject, need);
+        // Known before anything is written out: a release's text names every issue it waits on, and each of them leads here.
+        const asked = this.subjectOf(repo, card, stage);
+        const need = needs.has(asked) ? null : this.needOf(repo, card, asked);
+        if (need) needs.set(asked, need);
       }
     }
-    for (const e of this.entries.filter((x) => x.repo === repo)) {
+    for (const e of this.entries) {
+      if (e.repo !== repo) continue;
       const need = needs.get(e.subject);
       if (need?.ident === e.ident) {
         needs.delete(e.subject);
         const again = e.end !== undefined;
         delete e.end;
-        if (again || gist(need.reason) !== gist(e.reason)) { e.next = need; delete e.retryAt; this.dirty = true; }
+        if (again || gist(need.reason) !== gist(e.reason)) { e.next = need; delete e.retryAt; this.unsaved.add(e); }
       } else if (need || !busy.has(e.subject)) {
         const stage = stages.get(e.subject);
         this.end(e, stage ? `${e.subject} moved on: ${STAGE_MEANING[stage]}` : `${e.subject} is closed, or no longer waits on this.`);
       }
     }
-    for (const need of needs.values()) { this.entries.push({ repo, ...need }); this.dirty = true; }
+    for (const need of needs.values()) this.add({ repo, file: this.newFile(), ...need });
+  }
+
+  private newFile(): string { return `request-${String(++this.lastFile).padStart(12, "0")}.json`; }
+
+  private add(e: Entry): void {
+    this.entries.add(e);
+    this.unsaved.add(e);
   }
 
   private end(e: Entry, reason: string): void {
@@ -128,11 +148,16 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     e.end = { reason: this.text(reason) ?? "No longer needed.", at: Date.now() };
     delete e.next;
     delete e.retryAt;
-    this.dirty = true;
+    this.unsaved.add(e);
+  }
+
+  /** What a card's request is about: a release waits on one sign-off however many of its issues show it, so it is asked for once. */
+  private subjectOf(repo: string, card: Sourced, stage: string): string {
+    return stage === "awaitingSignoff" && card.signoff ? `${repo} release PR #${card.signoff.pr}` : `${repo}#${card.number}`;
   }
 
   /** What the card needs of an agent, or null: the Foreman drives the stage, nobody is configured for it, or a person holds the card. */
-  private needOf(repo: string, card: Sourced): Need | null {
+  private needOf(repo: string, card: Sourced, subject: string): Need | null {
     if (card.labels.some((l) => l.toLowerCase() === HUMAN_LANE_LABEL)) return null;
     const { stage: at, hold } = this.standing(repo, card);
     const stage = at as Stage;
@@ -145,9 +170,7 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     const to = (variant === "deployFailed" ? asked.deployFailed : undefined) ?? asked[stage as WorkRequestNeed];
     if (!to) return null;
 
-    // A release waits on one sign-off however many of its issues show it, so it is asked for once.
     const signoff = stage === "awaitingSignoff" ? card.signoff : null;
-    const subject = signoff ? `${repo} release PR #${signoff.pr}` : `${repo}#${card.number}`;
     const pr = signoff ? { number: signoff.pr, url: signoff.url } : note?.pr ? { number: note.pr } : undefined;
     const facts: HandoffFacts = {
       repo, issueNumber: card.number, seat: to, ...(pr ? { pr } : {}), ...(signoff ? { unsigned: signoff.unsigned } : {}),
@@ -191,14 +214,12 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
       if (e.end && !e.tried) return this.drop(e);
       if (!e.tried && e.next) { Object.assign(e, e.next); delete e.next; }
       e.tried = true; // on disk before the send: the same key and words again give the same request
-      this.dirty = true;
-      if (!this.save()) return false;
+      if (!this.save(e)) return false;
       const asked = await this.call(e, "request_work", { ...e.args });
-      if (!asked.ok) { if (asked.refused) { delete e.tried; this.dirty = true; this.save(); } return asked.goOn; }
+      if (!asked.ok) { if (asked.refused) { delete e.tried; this.save(e); } return asked.goOn; }
       if (typeof asked.value.id !== "string") return this.fail("the answer names no request");
       e.id = asked.value.id;
-      this.dirty = true;
-      this.save();
+      this.save(e);
     }
     if (!e.end && !e.next) return true;
 
@@ -208,7 +229,7 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     const { end, next } = e; // the card may have moved while the service answered
     if (!end && !next) return true;
     if (OPEN.has(state)) {
-      if (!end) { e.reason = next!.reason; delete e.next; this.dirty = true; this.save(); return true; }
+      if (!end) { e.reason = next!.reason; delete e.next; this.save(e); return true; }
       if (state === "accepted" && Date.now() < end.at + RETURN_MS) return true;
       const cancelled = await this.call(e, "close_request", { requestId: e.id, outcome: "cancel", reason: end.reason });
       if (!cancelled.ok) return cancelled.goOn;
@@ -216,18 +237,26 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
       const closed = await this.call(e, "close_request", { requestId: e.id, outcome: "done" });
       if (!closed.ok) return closed.goOn;
     }
-    // The need may have come back while the old request was closing.
+    // The need may have come back while the old request was closing: the new request takes the old one's file, in one write.
     const again = e.end ? undefined : e.next;
-    if (again) this.entries.push({ repo: e.repo, ...again });
-    return this.drop(e);
+    if (!again) return this.drop(e);
+    this.forget(e);
+    const fresh: Entry = { repo: e.repo, file: e.file, ...again };
+    this.add(fresh);
+    this.save(fresh);
+    return true;
   }
 
-  private drop(e: Entry): true {
-    const at = this.entries.indexOf(e);
-    if (at >= 0) this.entries.splice(at, 1);
+  private forget(e: Entry): void {
+    this.entries.delete(e);
+    this.unsaved.delete(e);
     this.told.delete(e.args.requestKey);
-    this.dirty = true;
-    this.save();
+  }
+
+  /** A file that cannot be removed is only read again at the next start, and settled then. */
+  private drop(e: Entry): true {
+    this.forget(e);
+    this.disk(() => rmSync(join(dir(), e.file), { force: true }));
     return true;
   }
 
@@ -240,7 +269,7 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     if (answer.ok) return answer;
     if (answer.kind === "refused") {
       e.retryAt = Date.now() + REFUSED_MS;
-      this.dirty = true;
+      this.unsaved.add(e);
       const why = this.text(answer.error) ?? "no reason given";
       if (this.told.get(e.args.requestKey) !== why) this.logger.warn(`work-requests: ${e.subject}: ${tool} was refused: ${why}`);
       this.told.set(e.args.requestKey, why);
@@ -256,17 +285,30 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     return false;
   }
 
-  private save(): boolean {
-    if (this.dirty) this.dirty = !this.write("requests.json", JSON.stringify(this.entries));
-    return !this.dirty;
+  private save(e: Entry): boolean {
+    const saved = this.write(e.file, JSON.stringify(e));
+    if (saved) this.unsaved.delete(e);
+    else this.unsaved.add(e);
+    return saved;
+  }
+
+  /** Saves what changed, stopping at the first write the disk refuses. */
+  private saveAll(): void {
+    for (const e of this.unsaved) if (!this.save(e)) return;
   }
 
   private write(file: string, text: string): boolean {
-    if (this.stopped) return false; // the files may already belong to the next observer
-    try {
+    return this.disk(() => {
       mkdirSync(dir(), { recursive: true });
       writeFileSync(join(dir(), `${file}.tmp`), text);
       renameSync(join(dir(), `${file}.tmp`), join(dir(), file));
+    });
+  }
+
+  private disk(change: () => void): boolean {
+    if (this.stopped) return false; // the files may already belong to the next observer
+    try {
+      change();
       this.diskFailed = false;
       return true;
     } catch (err) {

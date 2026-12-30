@@ -59,7 +59,7 @@ A refusal is a result with `isError: true` and the reason as text.
 
 ## Failure
 
-- What is owed is in `work-requests/requests.json` in the state directory, saved before it is sent. After an outage or
+- What is owed is in `work-requests/` in the state directory, one `request-<number>.json` per request, saved before it is sent. After an outage or
   a restart it is sent again with the same key, so nothing is asked twice. If it cannot be saved, nothing new is asked.
 - A failed send is tried again on the next event, or within 30 seconds. The first failure logs
   `work-requests: send failed: ...` once per outage; recovery logs `work-requests: sending recovered`.
