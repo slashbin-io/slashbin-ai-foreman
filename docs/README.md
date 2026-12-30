@@ -52,6 +52,7 @@ its own section contents and links back here.
 | [Architecture](architecture.md) | Which plugin fills which role, how the core reaches GitHub and Paperclip, and what can I import? |
 | [Metrics](metrics.md) | How do I record and read how long work spends in each stage? |
 | [Work board](work-board.md) | How do I show the Foreman's live cards, holds and history on a board I host? |
+| [Work requests](work-requests.md) | How does the Foreman ask an agent for the action a card needs, outside Paperclip? |
 | [Cache self-heal design](implemented-cache-self-heal.md) | Why was the implemented-work cache changed? This is a historical design note. |
 
 For contributor context, see [CLAUDE.md](../CLAUDE.md). For the included execution

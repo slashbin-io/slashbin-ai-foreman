@@ -114,6 +114,14 @@ for (const [role, needs] of [["workSource", "select work from"], ["codeHost", "o
   else line("PASS", "work board", config.workBoard.enabled ? "receiver URL and signing key set" : "workBoard off, nothing to send");
 }
 
+// Work requests ask nobody without an address, a key and an agent; the daemon still runs, with one warning.
+{
+  const { workRequestsProblems } = await import(join(root, "dist", "work-requests-client.js"));
+  const problems = config.workRequests.enabled ? workRequestsProblems(config.workRequests) : [];
+  if (problems.length) line("FAIL", "work requests", `workRequests is on but nobody is asked: ${problems.join(" and ")} (docs/work-requests.md).`);
+  else line("PASS", "work requests", config.workRequests.enabled ? "address and key set, and at least one agent named" : "workRequests off, nobody to ask");
+}
+
 // The daemon refuses to start (exit 78) when confineSessions is on and bubblewrap cannot start a sandbox (#404).
 // The same probe the start gate runs, without the gate's sweep: the doctor only reads.
 {

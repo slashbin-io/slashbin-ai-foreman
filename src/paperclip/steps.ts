@@ -8,7 +8,7 @@ import type { PaperclipCommentEvent, PaperclipStage } from "./config.js";
 import type { PaperclipBucket as Bucket } from "./board.js";
 import type { Stage } from "../lifecycle.js";
 import { FOREMAN_BLOCKED_PREFIX, type SESSION_STAGE } from "./board.js";
-import type { HandoffVariant } from "./handoff.js";
+import type { HandoffVariant } from "../handoff.js";
 
 export type { PaperclipBucket } from "./board.js";
 

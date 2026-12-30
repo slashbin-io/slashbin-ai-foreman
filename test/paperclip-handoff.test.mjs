@@ -1,9 +1,9 @@
-// The handoff table (src/paperclip/handoff.ts): every stage says what its holder
+// The handoff table (src/handoff.ts): every stage says what its holder
 // does and when it is done. SLA-1550, 2026-10-15: a card reached the EM with
 // only "Dev verification passed" and "approved", and the release gate sat.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { STAGE_HANDOFF, DEFAULT_HANDOFF_LABELS, handoffComment, handoffNextLine } from "../dist/paperclip/handoff.js";
+import { STAGE_HANDOFF, DEFAULT_HANDOFF_LABELS, handoffComment, handoffNextLine } from "../dist/handoff.js";
 import { STAGES } from "../dist/lifecycle.js";
 import { defaultLifecycleLabels } from "../dist/config.js";
 import { DEFAULT_GITHUB_CONVENTIONS } from "../dist/config-schema/github.js";

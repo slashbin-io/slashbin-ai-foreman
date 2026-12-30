@@ -12,7 +12,7 @@ import { statusName, type PaperclipBucket } from "./board.js";
 import { PaperclipClientError, type PaperclipClient } from "./client.js";
 import { commentsOf, type CommentsConfig } from "./comments.js";
 import { redactText } from "../redact.js";
-import type { HandoffLabels } from "./handoff.js";
+import type { HandoffLabels } from "../handoff.js";
 import { TEXT_CAP } from "./steps.js";
 
 export class PaperclipEnv {

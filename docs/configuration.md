@@ -494,6 +494,14 @@ Type: object · Default: `{"enabled":false}`
 
 The work-board observer plugin (docs/work-board.md): the Foreman's live state, sent as signed messages. Global. Off unless `enabled`. The destination and signing key are environment variables, never this file.
 
+## Work requests
+
+### `workRequests`
+
+Type: object · Default: `{"enabled":false,"to":{}}`
+
+The work-requests observer plugin (docs/work-requests.md): asks an agent for the action a card needs. Global. Off unless `enabled`. The service's address and key are environment variables, never this file.
+
 ## Per-repo entries (`repos[]`)
 
 Each entry is one repo. Besides the keys marked *Per repo* above, an entry takes:

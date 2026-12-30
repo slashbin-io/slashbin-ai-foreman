@@ -67,6 +67,7 @@ For a single repo, set fields at the root level:
 | `maxConcurrentSessions`, `trustManagedRepos`, `confineSessions` | `AI_AGENT_MAX_CONCURRENT_SESSIONS`, `AI_AGENT_TRUST_MANAGED_REPOS`, `AI_AGENT_CONFINE_SESSIONS` | `0` (no ceiling) / `true` / `true` | Fleet-wide ceiling on session stages; mark managed checkouts trusted in Claude Code's config; run every builder session in a bubblewrap fence ([security.md](security.md)) |
 | `otel` | — | `enabled: false`, `serviceName: "foreman"` | One trace per agent session over OTLP/HTTP. See [otel.md](otel.md) |
 | `workBoard` | — | `enabled: false` | Every open card, its history and the lifecycle's columns, sent to a board you host. See [work-board.md](work-board.md) |
+| `workRequests` | — | `enabled: false`, `to: {}` | Which agent is asked for the action a card needs, by stage. See [work-requests.md](work-requests.md) |
 | `qaPath`, `qaRepos`, `qaGate`, `qaBeforeMerge`, `qaSecretsRunner`, `qaBearerKey` | `AI_AGENT_QA_PATH` (`qaPath` only) | unset / `[]` / `false` / `false` | The QA stage: the checkout it runs from, the repos it covers, and whether it holds or precedes the merge. `qaGate` and `qaBeforeMerge` need `qaPath` |
 | `epicRefLabel` | — | none | Label an issue body's `## References` names its epic by. Unset: bodies are not read for an epic |
 | `dependabot.securityOnly` | — | `true` | Only security Dependabot PRs are batched, plus every critical/high alert with a published fix |

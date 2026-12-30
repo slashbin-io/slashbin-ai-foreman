@@ -121,6 +121,9 @@ The built-in plugins:
   per agent session over OTLP/HTTP and never decides anything ([otel.md](otel.md)).
 - **Work board** (`work-board.ts`) is an observer, off unless `workBoard.enabled`. It sends every open
   card, its history and the lifecycle's columns to a board you host ([work-board.md](work-board.md)).
+- **Work requests** (`work-requests.ts`) is an observer, off unless `workRequests.enabled`. It asks the agent
+  configured for a stage for the action a card needs, and closes the request when the card moves on
+  ([work-requests.md](work-requests.md)). It and the work board follow the cards through `src/card-follower.ts`.
 - **Agents**, each on when its path key is set: the Tech Lead is the `reviewer`
   (`tech-lead.ts`, `techLeadPath`), the SRE the `verifier` and `deployer` (`sre.ts`,
   `srePath`), slashbin_ai_qa the `qa` (`qa.ts`, `qaPath`, covering `qaRepos`) and the EM

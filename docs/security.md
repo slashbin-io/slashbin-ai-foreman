@@ -40,8 +40,8 @@ its own `TECHLEAD_GITHUB_KEY` — plus `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL
 set (a fenced session gets none of `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TMPDIR`: each names a host path the fence hides), `FOREMAN_TRIGGER_LABEL`, `FOREMAN_LIFECYCLE_LABELS`, `FOREMAN_BLOCKED_LABEL`,
 `FOREMAN_SHIPPED_DARK_LABEL`, `FOREMAN_PRIORITY_LABELS`, an implement session's branch variables
 (`FOREMAN_BRANCHES` and related), a custom stage's `FOREMAN_STAGE_*`, and the names in the top-level `sessionEnv` list. `sessionEnv` may
-not name `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, or the Foreman's, EM's, Tech Lead's or SRE's own token, nor, with `confineSessions` on, `HOME`, `CLAUDE_CONFIG_DIR` or `SSH_AUTH_SOCK` (`src/config.ts`). Values of `FOREMAN_GITHUB_TOKEN`, `EM_GITHUB_TOKEN`,
-`TECHLEAD_GITHUB_KEY`, `SRE_GITHUB_KEY`, the company-record shipper signing keys (the work board's included) and `sessionEnv` names (8+ characters) are replaced by
+not name `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, or the Foreman's, EM's, Tech Lead's or SRE's own token, or the work-request key, nor, with `confineSessions` on, `HOME`, `CLAUDE_CONFIG_DIR` or `SSH_AUTH_SOCK` (`src/config.ts`). Values of `FOREMAN_GITHUB_TOKEN`, `EM_GITHUB_TOKEN`,
+`TECHLEAD_GITHUB_KEY`, `SRE_GITHUB_KEY`, `FOREMAN_WORK_REQUESTS_KEY`, the company-record shipper signing keys (the work board's included) and `sessionEnv` names (8+ characters) are replaced by
 `[REDACTED:<NAME>]` in the Foreman's own transcripts under `logs/`, its log lines and
 the errors it returns. The Claude CLI's own session log under `~/.claude/projects/` is
 not touched — that is where the 2026-10-01 leak landed, and the allowlist is what keeps

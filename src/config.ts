@@ -7,6 +7,7 @@ import { enabledFor } from "./plugins/registry.js";
 import {
   paperclipConfigSchema, mergePaperclip, leniencyForDisabled, resolvePaperclipConfig, type PaperclipConfig,
 } from "./config-schema/paperclip.js";
+import { WORK_REQUEST_NEEDS, type WorkRequestNeed } from "./handoff.js";
 import { githubConventionsSchema, freezeGithubConventions, type GithubConventions } from "./config-schema/github.js";
 import { backoffConfigSchema, mergeBackoff, type BackoffConfig } from "./backoff.js";
 import { runnerConfigSchema, type RunnerConfig } from "./refusal.js";
@@ -553,6 +554,17 @@ export const configSchema = z.object({
     // Send snapshots, changes and heartbeats. Off by default.
     enabled: z.boolean().default(false),
   }).prefault({}),
+
+  // --- Work requests ---
+  // The work-requests observer plugin (docs/work-requests.md): asks an agent for the action a card needs.
+  // Global. Off unless `enabled`. The service's address and key are environment variables, never this file.
+  workRequests: z.object({
+    // Ask and close requests. Off by default.
+    enabled: z.boolean().default(false),
+    // The agent to ask, by its name in the service, for each stage it must act at. A stage left out asks nobody;
+    // `deployFailed` (a failed dev deploy) left out asks the `blocked` agent.
+    to: z.partialRecord(z.enum(WORK_REQUEST_NEEDS), z.string().trim().min(1)).default({}),
+  }).prefault({}),
 });
 
 // --- Types ---
@@ -567,6 +579,9 @@ export interface OtelConfig { readonly enabled: boolean; readonly serviceName: s
 
 /** The work-board observer's settings (`workBoard` block). */
 export interface WorkBoardConfig { readonly enabled: boolean }
+
+/** The work-requests observer's settings (`workRequests` block). */
+export interface WorkRequestsConfig { readonly enabled: boolean; readonly to: Readonly<Partial<Record<WorkRequestNeed, string>>> }
 
 
 /** Configured names of the lifecycle labels. See `lifecycleLabelsSchema`. */
@@ -639,6 +654,8 @@ export interface RepoConfig {
   otel: OtelConfig;
   /** The work-board observer's settings — the global value. */
   workBoard: WorkBoardConfig;
+  /** The work-requests observer's settings — the global value. */
+  workRequests: WorkRequestsConfig;
   /** This repo's own skill-sync list; undefined follows skillSync.skills, [] opts out. */
   skillSyncSkills?: readonly string[];
   /** The fleet-wide lifecycle labels — the global value, never a per-repo one. */
@@ -755,17 +772,19 @@ export interface AgentConfig {
   otel: OtelConfig;
   /** The work-board observer's settings (`workBoard` block). */
   workBoard: WorkBoardConfig;
+  /** The work-requests observer's settings (`workRequests` block). */
+  workRequests: WorkRequestsConfig;
 }
 
 // --- Helpers ---
 
 /**
  * Names `sessionEnv` may not carry: the four `gh` reads a token from, and the
- * Foreman's, EM's, Tech Lead's and SRE's own. A session's token is assigned, never inherited.
+ * Foreman's, EM's, Tech Lead's and SRE's own, the work-request key included. A session's token is assigned, never inherited.
  */
 const SESSION_ENV_FORBIDDEN: readonly string[] = [
   "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-  "FOREMAN_GITHUB_TOKEN", "EM_GITHUB_TOKEN", "TECHLEAD_GITHUB_KEY", "SRE_GITHUB_KEY",
+  "FOREMAN_GITHUB_TOKEN", "EM_GITHUB_TOKEN", "TECHLEAD_GITHUB_KEY", "SRE_GITHUB_KEY", "FOREMAN_WORK_REQUESTS_KEY",
 ];
 
 /** Names `sessionEnv` may not carry while `confineSessions` is on: each reaches the host past the fence. */
@@ -971,6 +990,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     metrics: fileConfig.metrics,
     otel: fileConfig.otel,
     workBoard: fileConfig.workBoard,
+    workRequests: fileConfig.workRequests,
   };
 
   // Remove undefined keys so Zod defaults apply
@@ -1013,6 +1033,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     metrics: Object.freeze({ enabled: parsed.metrics.enabled, path: parsed.metrics.path, retentionDays: parsed.metrics.retentionDays }),
     otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName }),
     workBoard: Object.freeze({ enabled: parsed.workBoard.enabled }),
+    workRequests: Object.freeze({ enabled: parsed.workRequests.enabled, to: Object.freeze({ ...parsed.workRequests.to }) }),
     epicRefLabel: parsed.epicRefLabel,
     epicRepo: parsed.epicRepo,
     prodGrantLabel: parsed.prodGrantLabel,
@@ -1206,5 +1227,6 @@ export function loadConfig(configPath?: string): AgentConfig {
     metrics: globals.metrics,
     otel: globals.otel,
     workBoard: globals.workBoard,
+    workRequests: globals.workRequests,
   });
 }

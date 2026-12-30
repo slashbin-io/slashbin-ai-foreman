@@ -15,8 +15,8 @@
 // no handoff, since the Foreman is the one acting. Pure: the mirror decides when
 // a handoff is due, this decides what it says.
 
-import type { Stage } from "../lifecycle.js";
-import { centralStamp } from "../review-progress.js";
+import type { Stage } from "./lifecycle.js";
+import { centralStamp } from "./review-progress.js";
 
 /** One stage's handoff: what the holder does, and when it is done. */
 export interface StageHandoff {
@@ -163,7 +163,7 @@ export const STAGE_HANDOFF: Readonly<Record<Stage, StageHandoff>> = Object.freez
   },
   prodVerifyHeld: {
     act: true,
-    todo: "Sort the hold: read the newest production-verification comment on {issue}. A wait (`wait-until-…` within 24 hours, no traffic yet, a soak) needs nothing, the Foreman re-verifies on a back-off. A check observable only after the next 24 hours is a scheduled Paperclip follow-up, not an open card: the card closes on everything observable now. A check that could not observe the outcome is a verifier defect: file it. Production actually broken: file a new corrective issue. Never re-verify by hand.",
+    todo: "Sort the hold: read the newest production-verification comment on {issue}. A wait (`wait-until-…` within 24 hours, no traffic yet, a soak) needs nothing, the Foreman re-verifies on a back-off. A check observable only after the next 24 hours is a scheduled follow-up, not an open card: the card closes on everything observable now. A check that could not observe the outcome is a verifier defect: file it. Production actually broken: file a new corrective issue. Never re-verify by hand.",
     next: "sort the prod-verification hold on {issue}",
     why: "deployed to production, but prod verification held or failed (`{prodVerifyHeld}`)",
     done: "a prod re-verification passes and the issue closes, or the corrective issue is filed",
@@ -213,6 +213,12 @@ export const HANDOFF_VARIANTS = Object.freeze({
   },
 } satisfies Record<string, StageHandoff>);
 export type HandoffVariant = keyof typeof HANDOFF_VARIANTS;
+
+/** What a work request can ask an agent for: each stage whose holder must act, and a failed dev deploy. */
+export const WORK_REQUEST_NEEDS = Object.freeze([
+  "pendingVerification", "awaitingRelease", "awaitingSignoff", "prodVerifyHeld", "needsRuling", "blocked", "deployFailed",
+] as const satisfies ReadonlyArray<Stage | HandoffVariant>);
+export type WorkRequestNeed = (typeof WORK_REQUEST_NEEDS)[number];
 
 /** What a handoff names beyond its stage: the card's issue, its PR, and the fact that moved it. */
 export interface HandoffFacts {
@@ -290,6 +296,11 @@ export function handoffComment(stage: Stage, f: HandoffFacts, labels: HandoffLab
     `- **Links:** ${links}`,
     `- **Done when:** ${fill(h.done, v)}`,
   ].join("\n");
+}
+
+/** The signal that ends the handoff, on its own. */
+export function handoffDone(stage: Stage, f: HandoffFacts, labels: HandoffLabels = DEFAULT_HANDOFF_LABELS, variant?: HandoffVariant): string {
+  return fill((variant ? HANDOFF_VARIANTS[variant] : STAGE_HANDOFF[stage]).done, varsOf(f, labels));
 }
 
 /** The card description's line under `stage <stage>`: `Next: <seat> — <the action in a few words>`. */
