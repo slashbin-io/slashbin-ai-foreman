@@ -220,7 +220,7 @@ last `labeled approved` event and, at a boundary, the last-filed child, so a re-
 `/decompose-epic <N>` under its one-feature-at-a-time rule and answers on the epic: acted only if a child exists afterwards (at a boundary: a child newer than `after`),
 else escalated. It replaces the Paperclip decompose-stage assignment (EM#2124 chat bridge looped todo/blocked; 12 epics overdue on 2026-11-17).
 `unlinked-fix` fires when a held dev verification #N holds the repo's queue, nothing corrects #N, and an approved
-issue's body mentions #N (§2). Its subject is that issue, once per issue and #N (`dedupeKey` #N), standing until the
+issue's body mentions #N (§2) while not itself blocked by #N (then it builds on #N and is never its fix). Its subject is that issue, once per issue and #N (`dedupeKey` #N), standing until the
 issue closes. The EM confirms it is the fix and adds the link (#N blocked by it, or it a sub-issue of #N), or rules it
 is not and writes nothing.
 `corrective-chain` fires when a held dev verification #N (the issue the build-first check would build fixes for)

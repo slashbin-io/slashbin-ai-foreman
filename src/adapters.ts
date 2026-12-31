@@ -17,12 +17,14 @@ export interface WorkItem {
 /**
  * How one work item relates to others, in domain terms (slashbin-ai-foreman#267). `corrects`: the items this one
  * fixes, strongest signal first; a held verification lets the items that correct it build ahead of the queue.
- * `mentions`: the items its description names, which never make it a fix. Only a work-source plugin fills it, from
+ * `mentions`: the items its description names, which never make it a fix. `waitsFor`: the items it is itself blocked
+ * by, so it builds on them and cannot be their fix. Only a work-source plugin fills it, from
  * its own native links (GitHub: blocked-by, sub-issue, the legacy title); the core never reads a title for it.
  */
 export interface Relation {
   corrects: readonly number[];
   mentions: readonly number[];
+  waitsFor?: readonly number[];
 }
 
 /**

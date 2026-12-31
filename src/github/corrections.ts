@@ -6,7 +6,8 @@
 //   2. F is a sub-issue of N.
 //   3. F's title says `follow-up to #N`: kept so everything already filed still works.
 // `mentions`: the issues of this repo F's body names (`#N`, `repo#N`, `owner/repo#N`). A mention never makes F a fix;
-// the core uses it only to say that F looks like one (unlinked-fix). A new signal is added here and nowhere else.
+// the core uses it only to say that F looks like one (unlinked-fix).
+// `waitsFor`: the issues F is "blocked by". F builds on them, so it is not their fix, whatever its body names. A new signal is added here and nowhere else.
 // "This repo" is the configured name or the canonical one GitHub reports (a transferred repo), case-insensitively.
 
 import type { Relation } from "../adapters.js";
@@ -58,7 +59,8 @@ async function parentOf(config: RepoConfig, n: number): Promise<number | null> {
 
 /**
  * Each of `issues`' relations. `corrects` is the union, strongest first, of the issues it blocks (this repo's rows
- * only), its parent and its title's `follow-up to #N`; `mentions` is what its body names in this repo. Throws when
+ * only), its parent and its title's `follow-up to #N`; `mentions` is what its body names in this repo;
+ * `waitsFor` is what it is blocked by (this repo's rows only). Throws when
  * a link or a body cannot be read: a missing link read as "no link" would be a guess.
  */
 export async function relationsOf(config: RepoConfig, issues: readonly number[], logger: Logger): Promise<Map<number, Relation>> {
@@ -72,7 +74,8 @@ export async function relationsOf(config: RepoConfig, issues: readonly number[],
     const parent = await parentOf(config, n);
     const corrects = [...new Set([...blocks, ...(parent === null ? [] : [parent]), ...titleCorrects(titles.get(n) ?? "")])].filter((m) => m !== n);
     const mentions = bodyMentions(await readIssueBody(config, n), config.githubRepo).filter((m) => m !== n);
-    out.set(n, { corrects, mentions });
+    const waitsFor = await keepOwn(await blockersOf(config.githubRepo, n, config.repoPath), config);
+    out.set(n, { corrects, mentions, waitsFor });
   }
   return out;
 }

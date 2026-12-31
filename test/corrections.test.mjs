@@ -87,8 +87,8 @@ test("relationsOf: blocks (this repo only), parent, title, strongest first; a mi
     assert.deepEqual(r.get(11).corrects, [10], "the other repo's #10 is not ours");
     assert.deepEqual(r.get(12).corrects, [10]);
     assert.deepEqual(r.get(13).corrects, [10]);
-    assert.deepEqual(r.get(14), { corrects: [], mentions: [] });
-    assert.deepEqual(r.get(16), { corrects: [], mentions: [10, 3, 4, 1000] });
+    assert.deepEqual(r.get(14), { corrects: [], mentions: [], waitsFor: [] });
+    assert.deepEqual(r.get(16), { corrects: [], mentions: [10, 3, 4, 1000], waitsFor: [] });
   });
 });
 
@@ -246,6 +246,19 @@ test("no signal: the mentioning issue queues; unlinked-fix is raised once across
       assert.deepEqual(await fixesForHold(h.rt, cfg, 10, 10, QUEUE, h.logger), [16]);
     });
     assert.equal(h.comments.length, 1);
+  } finally {
+    setCodeHost(null);
+  }
+});
+
+test("an issue that waits for the held one is built on it, not its fix: nothing is raised", async () => {
+  const h = harness();
+  try {
+    await withGh(fakeGh(UNTITLED, { "body_16.txt": "Preconditions: #10", "blockedby_16.json": JSON.stringify([{ number: 10, state: "open", labels: [] }]) }), async (cfg) => {
+      assert.deepEqual(await fixesForHold(h.rt, cfg, 10, 10, QUEUE, h.logger), []);
+    });
+    assert.equal(h.comments.length, 0);
+    assert.equal(h.docs.size, 0);
   } finally {
     setCodeHost(null);
   }
