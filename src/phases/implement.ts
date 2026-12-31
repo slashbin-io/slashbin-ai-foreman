@@ -204,13 +204,14 @@ export function unlinkedFixComment(held: number): string {
 /**
  * Whether the `unlinked-fix` question on `item` about `holder` still has its premise (slashbin-ai-foreman#397): `holder`
  * is still the held verification (`held`; undefined when unknown, which proves
- * nothing) and the item still mentions it without correcting it (`relation`; undefined when unread, which also proves
+ * nothing) and the item still mentions it without correcting it or waiting for it: an item blocked by `holder` is the
+ * next piece built on it, never its fix, and the link asked for would be a cycle (`relation`; undefined when unread, which also proves
  * nothing). Only a premise known to be false returns false, so an unreadable fact keeps the question. Pure, exported for tests.
  */
 export function unlinkedFixPremise(holder: number, held: number | null | undefined, relation: Relation | undefined): boolean {
   if (held !== undefined && held !== holder) return false;
   if (relation === undefined) return true;
-  return relation.mentions.includes(holder) && !relation.corrects.includes(holder);
+  return relation.mentions.includes(holder) && !relation.corrects.includes(holder) && !relation.waitsFor?.includes(holder);
 }
 
 /**

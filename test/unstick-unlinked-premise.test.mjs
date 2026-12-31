@@ -69,6 +69,8 @@ test("premise helper: false only when known false", () => {
   assert.equal(unlinkedFixPremise(5, 6, undefined), false);
   assert.equal(unlinkedFixPremise(5, undefined, { corrects: [], mentions: [] }), false);
   assert.equal(unlinkedFixPremise(5, undefined, { corrects: [5], mentions: [5] }), false);
+  assert.equal(unlinkedFixPremise(5, 5, { corrects: [], mentions: [5], waitsFor: [5] }), false, "an item that waits for the holder is built on it, not its fix");
+  assert.equal(unlinkedFixPremise(5, 5, { corrects: [], mentions: [5], waitsFor: [6] }), true, "waiting for another item proves nothing");
   assert.equal(unlinkedFixPremise(5, undefined, undefined), true, "nothing known keeps the question");
 });
 
