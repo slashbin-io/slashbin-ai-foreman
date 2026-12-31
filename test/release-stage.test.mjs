@@ -1132,6 +1132,22 @@ test("a `release pending` issue the production release shipped joins that releas
 
 });
 
+test("an issue its record does not list is not blocked while the release is still recorded as deploying, then joins it", async () => {
+  // The release merged, but saving that failed (GitHub back-off), so the record still said deploying with #5 alone.
+  world({ issues: [issue(5, "release pending"), issue(9, "release pending")],
+    prs: [mergedPr(100, "### Issues included\n- #5: Issue 5\n- #9: Issue 9\n\n---\nsigned", MERGE, 20)], compareFiles: 0, prodHead: MERGE }, { prod: VERIFY(100) });
+  await seedRelease(rt, repo, { pr: 100, headSha: HEAD, issues: [5], phase: "deploying", attempts: 0, since: new Date().toISOString() });
+  await run();
+  assert.ok(!gh().issues[9].labels.includes("blocked"), "not blocked");
+  assert.deepEqual(commentsOn(9), [], "and nobody is told no release carries it");
+  assertClosedVerified(5);
+
+  rt.memory.lastAdoptScan.clear();
+  await run();
+  assert.match(commentsOn(9)[0], /^\*\*Joined release PR #100\.\*\*/);
+  assertClosedVerified(9);
+});
+
 test("an issue orphaned after its release passed rejoins it, and the release is verified again with it named", async () => {
   world({
     issues: [{ number: 5, title: "Issue 5", state: "CLOSED", labels: ["approved"] }, issue(9, "release pending")],

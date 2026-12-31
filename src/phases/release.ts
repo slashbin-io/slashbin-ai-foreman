@@ -1067,6 +1067,12 @@ async function blockOrphans(rt: ForemanRuntime, repoConfig: RepoConfig, config: 
   }
   const orphans = pending.filter((i) => !blockedSet.has(i.number) || readBlocked.has(i.number)).map((i) => i.number);
   if (orphans.length === 0) return;
+  // A release still recorded as deploying may have merged since, carrying these. What it shipped is known once this
+  // pass has read where its PR ended up, so nothing is blocked before then; the next scan joins them to it.
+  if (releases.some((r) => r.phase === "deploying")) {
+    logger.info(`Release orphans: a release is recorded as deploying; ${orphans.map((n) => `#${n}`).join(", ")} left alone this scan`);
+    return;
+  }
   if (await codeHost().findOpenPromotionPR(repoConfig.githubRepo, repoConfig.productionBranch, repoConfig.baseBranch, repoConfig.repoPath, logger)) return;
   const diff = await codeHost().countBranchDiffFiles(repoConfig.githubRepo, repoConfig.productionBranch, repoConfig.baseBranch, repoConfig.repoPath, logger);
   if (diff !== 0) return;  // promote opens a release PR for them next pass
