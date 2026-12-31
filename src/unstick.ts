@@ -245,6 +245,15 @@ export function notBeforeSuffix(notBefore: string | null | undefined, now: Date 
 }
 
 /**
+ * The labels a release-gate reason counts: all of an issue's labels but the ones an answer to the gate itself puts on.
+ * `ownerWaitLabel` never counts: the EM adds it when it asks the owner, so counting it asked every escalated question
+ * twice. `blockedLabel` does not count while the entry is held on our own policy hold (`heldOnIt`), which adds it. Pure.
+ */
+export function releaseGateLabels(labels: readonly string[], github: { readonly blockedLabel: string; readonly ownerWaitLabel: string | null }, heldOnIt: boolean): string[] {
+  return labels.filter((l) => l !== github.ownerWaitLabel && !(heldOnIt && l === github.blockedLabel));
+}
+
+/**
  * The release-gate reason for one issue: the stable text, the issue's labels (sorted), and the EM's own
  * `em.mjs grant-state` answer when it gave one (opaque: the Foreman does not know where a grant can live). A grant
  * landing anywhere changes the answer, so the reason changes, `nextStep` calls the EM again and its answered-marker

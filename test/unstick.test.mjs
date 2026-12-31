@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  UNSTICK_KINDS, UNSTICK_MAX_ATTEMPTS, derivedCandidates, needsCall, nextStep, handoffGiveUpComment, openEntry, unstickKey, releaseGateReason, releaseGateCandidateReason, releaseNotBefore,
+  UNSTICK_KINDS, UNSTICK_MAX_ATTEMPTS, derivedCandidates, needsCall, nextStep, handoffGiveUpComment, openEntry, unstickKey, releaseGateReason, releaseGateCandidateReason, releaseGateLabels, releaseNotBefore,
 } from "../dist/unstick.js";
 import { applyOutcome } from "../dist/phases/unstick.js";
 import { DEFAULT_BACKOFF } from "../dist/backoff.js";
@@ -265,6 +265,20 @@ test("releaseGateReason: the EM's grant-state answer changes the reason though t
   const answered = { issue: 201, kind: "release-gate", reason: no, status: "invoked", attempts: 1, since: "t", lastCallAt: new Date(0).toISOString(), recalls: 2 };
   assert.equal(nextStep(answered, { issue: 201, kind: "release-gate", reason: yes }, 1, H0), "call");
   assert.equal(nextStep(answered, { issue: 201, kind: "release-gate", reason: no }, 1, H0) === "call", false);
+});
+
+test("releaseGateLabels: the label the gate's own escalation adds is not a new question; the owner's yes still is", () => {
+  const github = { blockedLabel: "blocked", ownerWaitLabel: "owner-wait" };
+  const no = '{"granted": false, "missing": ["o/r#7 carries no `deliver-to-prod` label"]}';
+  const reason = (labels, grant, gh = github) => releaseGateCandidateReason(releaseGateLabels(labels, gh, false), grant);
+  const asked = reason(["approved", "pr approved"], no);
+  const escalated = { issue: 7, kind: "release-gate", reason: asked, status: "escalated", attempts: 1, since: "t", lastCallAt: new Date(0).toISOString() };
+  const next = (r) => nextStep(escalated, { issue: 7, kind: "release-gate", reason: r }, 1, H0);
+  assert.notEqual(next(reason(["approved", "pr approved", "owner-wait"], no)), "call");
+  assert.equal(next(reason(["approved", "pr approved", "owner-wait"], no, { ...github, ownerWaitLabel: null })), "call", "unset: every label counts, as before");
+  assert.equal(next(reason(["approved", "deliver-to-prod", "pr approved", "owner-wait"], '{"granted": true}')), "call");
+  assert.deepEqual(releaseGateLabels(["a", "blocked"], github, false), ["a", "blocked"], "someone else's block counts");
+  assert.deepEqual(releaseGateLabels(["a", "blocked"], github, true), ["a"], "our own policy hold does not");
 });
 
 test("releaseGateCandidateReason: no grant answer keeps the prior reason; with no prior it drops the grant part", () => {

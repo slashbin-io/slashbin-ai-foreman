@@ -31,7 +31,7 @@ import type { UnstickOutcome, Unsticker } from "../plugins/contract.js";
 import { fieldTable, type IssueRecord, type IssueRecords, type RepoRecord } from "../issue-records.js";
 import { EM_UPSTREAM, isUpstreamBlocked, reportRunResult, tryAcquire } from "../upstream-backoff.js";
 import { backoffDelay } from "../backoff.js";
-import { EVENT_KINDS, lifecycleOf, outcomeAsReceipt, storedAsReceipt, answeredDecomposeTags, RECEIPT_KEEP_MS, nextDecompose, decomposeInFlight, decomposeTag, releaseGateCandidateReason, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
+import { EVENT_KINDS, lifecycleOf, outcomeAsReceipt, storedAsReceipt, answeredDecomposeTags, RECEIPT_KEEP_MS, nextDecompose, decomposeInFlight, decomposeTag, releaseGateCandidateReason, releaseGateLabels, releaseNotBefore, UNSTICK_MAX_ATTEMPTS, SPENT_QUESTION_REARM, handoffGiveUpComment, unstickGiveUpComment, derivedCandidates, nextStep, openEntry, prHoldPr, unstickKey, type DecomposeCandidate, type UnstickCandidate, type UnstickEntry } from "../unstick.js";
 import { asActiveRun, isShutdownRequested, itemOf } from "./common.js";
 import { report as reportStall, resolve as resolveStall, nameAffected, sweep as sweepStalls, unresolvedStalls, stallClockEnabled } from "../stall-clock.js";
 import { isDeployFailureHold, devVerifyHolding } from "./verify.js";
@@ -595,9 +595,8 @@ export async function tryUnstick(
       const { prApproved, readyForProd } = repoConfig.lifecycleLabels;
       for (const i of issues) {
         if (codeHost().hasLabel(i, prApproved) && !codeHost().hasLabel(i, readyForProd)) {
-          // Our own policy hold adds `blocked`; that label is not a new question while the entry is held on it.
           const heldOnIt = loaded.records.get(i.number)?.unstick?.[unstickKey(i.number, "release-gate")]?.status === "held";
-          const names = i.labels.map((l) => l.name).filter((n) => !(heldOnIt && n === repoConfig.github.blockedLabel));
+          const names = releaseGateLabels(i.labels.map((l) => l.name), repoConfig.github, heldOnIt);
           // The EM answers where a grant can live (`grantState`); the Foreman only carries its answer in the reason.
           // One call per issue, in turn. No answer keeps the last reason, so a flaky read is not a new question.
           const grantState = unsticker.grantState ? await unsticker.grantState(repoConfig, config, i.number, log) : null;

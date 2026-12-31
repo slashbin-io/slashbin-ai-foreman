@@ -31,6 +31,10 @@ export const githubConventionsSchema = z.object({
   // gate, and the promotion-stall note skips it. Sessions get it as
   // FOREMAN_SHIPPED_DARK_LABEL.
   shippedDarkLabel: name.default("shipped dark"),
+  // The label the EM's release-gate answer puts on an issue while it waits on the owner, and takes off once
+  // they answer; null when the EM uses none. It is the gate's own output, so it never counts as a change that
+  // re-calls the gate. The owner's yes changes the grant answer, which does.
+  ownerWaitLabel: name.nullable().default(null),
   // The order the implement session picks among several approved issues,
   // highest first. Each tier is the labels an issue must all carry; an issue
   // takes the first tier it matches. Sessions get it as FOREMAN_PRIORITY_LABELS
