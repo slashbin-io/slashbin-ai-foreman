@@ -71,7 +71,7 @@ async function harness() {
     const merged = () => h.merged.map((m) => m.issueNumber);
     const impl = {
       findIssuesAwaitingVerify: async () => merged(),
-      getOpenIssues: async () => [1, 2].map((number) => ({ number, title: `issue ${number}`, labels: merged().includes(number) ? [{ name: "pr merged" }] : [] })),
+      getOpenIssues: async () => [1, 2].map((number) => ({ number, title: `issue ${number}`, labels: h.labels?.[number] ?? (merged().includes(number) ? [{ name: "pr merged" }] : []) })),
       findIssuesMergedToBase: async () => h.merged.map((m) => ({ ...m, prUrl: "", mergedAt: "2026-11-18T00:00:00Z" })),
       issueLastEditedAt: async () => null,
       forgetOpenPrs: () => {},
@@ -329,6 +329,42 @@ test("a verdict on an escalated stall unblocks the card; a launch error does not
       assert.equal(h.log.filter((e) => e.kind === "unblocked" && e.n === 1).length, unblocked);
     } finally { done(); }
   }
+});
+
+test("a PR just passed is not verified again while the issue read still shows pr merged", async () => {
+  const h = await harness();
+  try {
+    h.verdict = PASS;
+    await verify(h);
+    h.verdict = { ...DEFER, reason: "registry-unavailable" };
+    await verify(h); // the label moved, but the read is stale: issue 1 still looks merged
+    assert.deepEqual(h.asked, [11], "asked once");
+    assert.equal(await stallOf(h), undefined, "no stall on a verified card");
+    h.rt.memory.verifyPassedAt.set("r#11", Date.now() - HOUR);
+    await verify(h);
+    assert.deepEqual(h.asked, [11, 11], "a later return to pr merged is verified again");
+  } finally { done(); }
+});
+
+test("a verify-deferred stall on a card past dev verification is resolved and unblocks it; one still merged stands", async () => {
+  process.env.FOREMAN_CHECK_DEFECT = "1";
+  const h = await harness();
+  try {
+    await seed(h.rt, REPO, 1, { stalls: escalated() });
+    await h.rt.records.updateRepoRecord(REPO, (d) => { d.checkDefects = { "o/r:evidence-check-failed": {
+      checkId: "o/r:evidence-check-failed", canonicalRepo: "o/r", check: "evidence-check-failed", state: "suspected", suspectedAt: ago(HOUR),
+      affected: [{ repo: "o/r", issue: 1, pr: 11 }], defect: null, filedAt: null, closedAt: null } }; });
+    await verify(h);
+    assert.equal((await stallOf(h)).state, "escalated", "still pr merged: it stands");
+    h.merged = [];
+    h.labels = { 1: [{ name: "pr approved" }] };
+    await verify(h);
+    assert.equal((await stallOf(h)).state, "resolved");
+    assert.equal(h.log.filter((e) => e.kind === "unblocked" && e.n === 1).length, 1);
+    assert.deepEqual((await h.rt.records.loadRepoRecord(REPO)).checkDefects ?? {}, {}, "the suspicion ends with it");
+    await verify(h);
+    assert.equal(h.log.filter((e) => e.kind === "unblocked" && e.n === 1).length, 1, "once");
+  } finally { delete process.env.FOREMAN_CHECK_DEFECT; done(); }
 });
 
 test("a PR a filed defect released does not keep the front of the queue", () => {

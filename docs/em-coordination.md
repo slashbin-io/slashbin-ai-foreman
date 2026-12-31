@@ -371,6 +371,7 @@ seen waiting. Resolving a stall drops its `stalled` question, and the pass re-re
 
 Two phases report to it, and the old tooling-hold clock (`toolingHeld`) is gone. A deferred verifier check (`src/phases/verify.ts`) opens
 `verify-deferred`; an `escalated` one frees the repo for the next issue (the PR is still re-asked, uncharged), and a pass, a charged
-verdict or a filed `check-defect` resolves it. A stopped corrective chain (`src/phases/corrective-chain.ts`) opens
+verdict or a filed `check-defect` resolves it. So does the card leaving `pr merged`: the verify stage never picks it again, and a PR
+passed less than 5 minutes ago is not verified again (the issue read can lag the label move). A stopped corrective chain (`src/phases/corrective-chain.ts`) opens
 `corrective-chain-stopped` beside its unchanged raise; the holder's `Dark flag` resolves it. The flag must be on wherever the daemon
 runs: with it unset nothing escalates, so a held repo would wait with no bound.

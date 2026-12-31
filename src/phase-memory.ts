@@ -106,6 +106,8 @@ export class PhaseMemory {
   readonly verifyDefer = new BackoffTracker();
   /** `repo#pr` whose exhausted deploy-failure hold was released because the environment was repaired: its next SRE run is forced (the SRE would otherwise replay its cached failure). */
   readonly verifyForce = new Set<string>();
+  /** `repo#pr` → when this process advanced its dev verification (ms). The open-issue read can still show `pr merged` just after the label moved (verify.ts `VERIFY_PASS_SETTLE_MS`). */
+  readonly verifyPassedAt = new Map<string, number>();
 
   // --- Release stage ---
 
