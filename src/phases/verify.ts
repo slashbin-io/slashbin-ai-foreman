@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { Relation, SessionEvent } from "../adapters.js";
-import type { DeploymentView, IssueTextRow } from "../code-host.js";
+import type { DeploymentView, IssueTextRow, MergedIssueRef } from "../code-host.js";
 import type { BlockKind } from "../unblock.js";
 import { emit, advance } from "../work-source.js";
 import { roleFor } from "../plugins/registry.js";
@@ -440,7 +440,14 @@ export async function tryVerify(
   }
   if (waiting.length === 0) return false;
 
-  const refs = await codeHost().findIssuesMergedToBase(repoConfig, waiting, vlog);
+  // A failed read is not "no merged PR": it held three cards that way during a GitHub back-off (2026-12-30).
+  let refs: MergedIssueRef[];
+  try {
+    refs = await codeHost().findIssuesMergedToBase(repoConfig, waiting, vlog, { throwOnFailure: true });
+  } catch (err) {
+    vlog.info(`Merged PRs unreadable, not verifying ${waiting.map((n) => `#${n}`).join(", ")} this pass: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+    return false;
+  }
   // The blocked verify holds, re-checked: a merged PR now closes a
   // "no merged PR" hold; an edited spec reopens any failed one at once, with a
   // fresh attempt count, because retrying an unchanged spec cannot pass; a merged

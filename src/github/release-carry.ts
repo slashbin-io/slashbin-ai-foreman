@@ -27,6 +27,7 @@ import type { Logger } from "../logger.js";
 import { formatGhError, getOpenIssues, hasLabel } from "./cache.js";
 import { commentOnIssue } from "./ci-gate.js";
 import { ghAsync } from "./gh.js";
+import { mergedPrsArgs, parseMergedPrs } from "./merged-prs.js";
 import { MERGED_PR_WINDOW } from "./release.js";
 import { hasCommentContaining } from "./pr-comments.js";
 import { extractImplementedIssues, type PrCommit } from "./discovery.js";
@@ -111,13 +112,11 @@ async function readPr(prViews: PrViews, repo: string, pr: number, cwd: string): 
 /** Fill `prViews` for every wanted PR that one merged-PR listing holds. Never throws. */
 export async function prefetchMerged(prViews: PrViews, wanted: ReadonlySet<number>, repo: string, base: string, cwd: string): Promise<void> {
   try {
-    const listed = JSON.parse((await ghAsync(["pr", "list", "--repo", repo, "--state", "merged", "--base", base,
-      "--json", "number,state,title,body,headRefName,commits", "--limit", String(MERGED_PR_WINDOW)], cwd)) || "[]") as (Partial<PrView> & { number: number })[];
+    const listed = parseMergedPrs(await ghAsync(mergedPrsArgs(repo, base, MERGED_PR_WINDOW), cwd));
     for (const v of listed) {
       if (!wanted.has(v.number) || v.state !== "MERGED") continue;
       prViews.set(`${repo}#${v.number}`, {
-        state: v.state, title: v.title ?? "", body: v.body ?? "", headRefName: v.headRefName ?? "",
-        commits: Array.isArray(v.commits) ? v.commits : [],
+        state: v.state, title: v.title, body: v.body, headRefName: v.headRefName, commits: v.commits,
       });
     }
   } catch { /* each merge is read on its own below */ }

@@ -4,8 +4,9 @@
 import type { LifecycleLabels, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import { closedPrVersion, dropIssueSnapshot, findOpenForemanPrs, formatGhError, getOpenIssues, ghKeyed, hasLabel, type IssueSnapshot } from "./cache.js";
-import { extractImplementedIssues, type PrCommit } from "./discovery.js";
+import { extractImplementedIssues } from "./discovery.js";
 import { ghAsync } from "./gh.js";
+import { mergedPrsArgs, parseMergedPrs } from "./merged-prs.js";
 import { isApprovedUnbuilt } from "../lifecycle.js";
 import { getReferencedIssuesFromOpenPR } from "./pr.js";
 
@@ -43,41 +44,28 @@ export type { MergedIssueRef, StuckMergedIssue, ReviewOutcome } from "../code-ho
  *     (a gate rejected it); surface to the EM instead.
  *
  * Conservative: returns [] on any lookup failure — under-advancing is safe
- * (status quo), over-advancing marks unbuilt work as done.
+ * (status quo), over-advancing marks unbuilt work as done. A caller that acts on an
+ * ABSENCE ("no merged PR closes it") passes `throwOnFailure`: there [] would be a claim.
  */
 export async function findIssuesMergedToBase(
   config: RepoConfig,
   candidates: number[],
   logger: Logger,
+  opts: { throwOnFailure?: boolean } = {},
 ): Promise<MergedIssueRef[]> {
   if (candidates.length === 0) return [];
   try {
     // The merged set only grows when a PR merges, which the fleet state sees.
-    const json = await ghKeyed(`merged:${config.githubRepo}:${config.baseBranch}`, async () => await closedPrVersion(config.githubRepo), [
-      "pr", "list",
-      "--repo", config.githubRepo,
-      "--state", "merged",
-      "--base", config.baseBranch,
-      "--json", "number,url,title,body,commits,mergedAt",
-      "--limit", "30",
-    ], config.repoPath);
-    const prs = JSON.parse(json || "[]") as {
-      number: number;
-      url: string;
-      title?: string;
-      body?: string;
-      commits?: PrCommit[];
-      mergedAt?: string;
-    }[];
+    const json = await ghKeyed(`merged:${config.githubRepo}:${config.baseBranch}`, async () => await closedPrVersion(config.githubRepo), mergedPrsArgs(config.githubRepo, config.baseBranch, 30), config.repoPath);
+    const prs = parseMergedPrs(json);
 
     const wanted = new Set(candidates);
     const hits = new Map<number, MergedIssueRef>();
     for (const pr of prs) {
-      const commits = pr.commits ?? [];
       const closed = extractImplementedIssues({
-        title: pr.title || "",
-        body: pr.body || "",
-        commits,
+        title: pr.title,
+        body: pr.body,
+        commits: pr.commits,
         strict: true,
       });
       for (const n of closed) {
@@ -100,7 +88,8 @@ export async function findIssuesMergedToBase(
     }
     return [...hits.values()].sort((a, b) => a.issueNumber - b.issueNumber);
   } catch (err) {
-    logger.warn("findIssuesMergedToBase: gh pr list failed — advancing nothing", {
+    if (opts.throwOnFailure) throw err;
+    logger.warn("findIssuesMergedToBase: merged PRs not read — advancing nothing", {
       ...formatGhError(err),
       repo: config.githubRepo,
     });

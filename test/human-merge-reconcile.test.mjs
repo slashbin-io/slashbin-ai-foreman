@@ -54,7 +54,9 @@ if (a[0] === "issue") {
   if (a[1] === "close") { is.state = "CLOSED"; save(); out(""); }
   if (a[1] === "comment") { (st.comments[a[2]] = st.comments[a[2]] || []).push(flag("--body")); save(); out(""); }
 }
-if (a[0] === "pr" && a[1] === "list") out(flag("--state") === "merged" ? st.merged.filter((p) => p.baseRefName === flag("--base")) : []);
+if (a[0] === "pr" && a[1] === "list") out([]);
+const base = a[1] === "graphql" && /states: MERGED, baseRefName: "([^"]+)"/.exec(a.join(" "));
+if (base) out({ data: { repository: { pullRequests: { nodes: st.merged.filter((p) => p.baseRefName === base[1]).map((p) => ({ ...p, commits: { nodes: [] } })) } } } });
 if (a[0] === "api") {
   const m = /issues\\/(\\d+)\\/comments/.exec(a[1]);
   if (m) out((st.comments[m[1]] || []).map((b) => JSON.stringify(b)).join("\\n"));
