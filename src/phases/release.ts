@@ -55,6 +55,7 @@ import { epicRefs, handoffSubject } from "../unstick.js";
 import { evidenceLinks, expireHeldRelease, holdExpiry } from "./verify-expiry.js";
 import { codeHost } from "../plugins/registry.js";
 import { report, resolve as resolveStall, stallClockEnabled, unresolvedStalls, type StallCause } from "../stall-clock.js";
+import { gateAnswered } from "../stage-stalls.js";
 import { releaseTagName } from "../config-schema/github.js";
 import type { IssueSnapshot, ReleasePrView } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
@@ -1696,11 +1697,13 @@ async function trackHold(rt: ForemanRuntime, repoConfig: RepoConfig, cause: keyo
   try {
     const at = new Date().toISOString();
     const standing = [...known].filter(([, r]) => unresolvedStalls(r.stalls).some((s) => s.cause === cause)).map(([n]) => n);
-    if (held.length === 0) {
+    // A sign-off the EM already answered (the owner holds the repo, say) waits on that answer, not on the EM: only the rest stall.
+    const waiting = cause === "release-sign-off" ? held.filter((n) => !gateAnswered(n, known.get(n)?.unstick, repoConfig.github.shippedDarkLabel)) : held;
+    if (waiting.length === 0) {
       for (const n of standing) await resolveStall(rt, repoConfig, n, cause, at);
       return;
     }
-    const affected = [...held].sort((a, b) => a - b);
+    const affected = [...waiting].sort((a, b) => a - b);
     await report(rt, repoConfig, {
       issue: standing[0] ?? affected[0]!, cause, eventAt: at, affected: affected.map((n) => `${repoConfig.githubRepo}#${n}`),
       resolver: "EM", ...action, evidence: `https://github.com/${repoConfig.githubRepo}/pull/${pr}`,
