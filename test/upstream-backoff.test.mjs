@@ -64,7 +64,8 @@ function runCase(body, { baseMs = 200, capMs = 1600, statedResetCapMs = 600_000 
       .map((l) => { const [ts, ...a] = l.split(" "); return { ts: Number(ts), args: a.join(" ") }; });
     const isProbe = (c) => c.args.startsWith("api rate_limit") || c.args.startsWith("api graphql");
     const work = () => calls().filter((c) => !isProbe(c)).length;
-    const probes = () => calls().filter(isProbe).map((c) => c.ts);
+    // One entry per round: a GraphQL trip is probed by six calls at once (GRAPHQL_PROBES).
+    const probes = () => calls().filter(isProbe).filter((_, i) => i % 6 === 0).map((c) => c.ts);
     const rate = (remaining, resetSec, graphqlRemaining = remaining) => writeFileSync(F.rate, JSON.stringify({ resources: {
       core: { remaining, reset: resetSec }, graphql: { remaining: graphqlRemaining, reset: resetSec } } }));
     const nowSec = () => Math.floor(Date.now() / 1000);

@@ -1,7 +1,7 @@
 // 2026-11-28: after the idle-poll fix the Foreman still spent ~3,776 GraphQL points an hour; `pr list` from the
 // merge-state sweep (~1,560) and a `pr view` per carried merge (~600) led. A sweep result is replayed while the
 // fleet state's PR versions and the base branch are unchanged, and dropped by a write that can change a PR in that repo; carried
-// merges are read with one `pr list` instead of a `pr view` each.
+// merges are read with one listing instead of a `pr view` each.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync, chmodSync, readFileSync, existsSync } from "node:fs";
@@ -23,9 +23,9 @@ echo "$1 $2 $3" >> "${log}"
 case "$1 $2" in
   "pr list")
     case "$*" in
-      *merged*) echo "$*" > "${join(dir, "merged-args")}"; printf '[{"number":5,"state":"MERGED","title":"a","body":"Closes #40","headRefName":"x","commits":[]},{"number":7,"state":"MERGED","title":"b","body":"Closes #41","headRefName":"y","commits":[]}]' ;;
       *) printf '[{"number":7,"headRefName":"f7","isDraft":false,"mergeStateStatus":"%s"}]' "$(cat "${mergeState}")" ;;
     esac ;;
+  "api graphql") echo "$*" > "${join(dir, "merged-args")}"; printf '{"data":{"repository":{"pullRequests":{"nodes":[{"number":5,"state":"MERGED","title":"a","body":"Closes #40","headRefName":"x","commits":{"nodes":[]}},{"number":7,"state":"MERGED","title":"b","body":"Closes #41","headRefName":"y","commits":{"nodes":[]}}]}}}}' ;;
   "api repos/o/r/compare"*) printf '%s\\n' '{"sha":"a1","headline":"Merge pull request #5 from o/x"}' '{"sha":"a2","headline":"Merge pull request #7 from o/y"}' ;;
 esac
 exit 0
@@ -160,15 +160,15 @@ test("a BEHIND PR is never replayed: its update is retried live", async () => {
   assert.ok(calls().some((c) => c.startsWith("api -X PUT") || c.startsWith("api -X")), "update-branch attempted again");
 });
 
-test("carried merges: one pr list, no pr view per merge", async () => {
+test("carried merges: one listing, no pr view per merge", async () => {
   configureCarryGate(null);
   writeFileSync(log, "");
   const cfg = { githubRepo: "o/r", repoPath: tmpdir(), productionBranch: "main", baseBranch: "develop", github: { dependencyBranchPrefixes: [] } };
   const merges = await listCarriedMerges(cfg, logger);
   assert.deepEqual(merges.map((m) => [m.pr, m.issues]), [[5, [40]], [7, [41]]]);
   assert.equal(calls().filter((c) => c.startsWith("pr view")).length, 0);
-  assert.equal(lists(), 1);
-  assert.match(readFileSync(join(dir, "merged-args"), "utf8"), /--limit 40\b/, "batch stays inside the node cap");
+  assert.equal(calls().filter((c) => c.startsWith("api graphql")).length, 1);
+  assert.match(readFileSync(join(dir, "merged-args"), "utf8"), /first: 40\b/, "batch stays inside the node cap");
 });
 
 test("sweepEvictionFor: comments and new issues are neutral; PR, ref, status and label writes name their repo", () => {

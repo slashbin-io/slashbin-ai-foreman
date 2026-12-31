@@ -87,13 +87,10 @@ if (a[0] === "issue") {
 }
 if (a[0] === "pr") {
   if (a[1] === "list") {
-    if (st.mergedListFail && flag("--state") === "merged" && flag("--limit") === "40") fail("HTTP 502: Bad Gateway");
     const want = flag("--state") === "merged" ? "MERGED" : flag("--state") === "all" ? null : "OPEN";
     let l = Object.values(st.prs).filter((p) => want === null || p.state === want);
     if (flag("--base")) l = l.filter((p) => p.baseRefName === flag("--base"));
     if (flag("--head")) l = l.filter((p) => p.headRefName === flag("--head"));
-    // A PR the fake cannot read by number is not served by the batched merged listing either.
-    if (flag("--state") === "merged") l = l.filter((p) => !(st.unreadable || []).includes(p.number));
     const since = /^merged:>=(.+)$/.exec(flag("--search") || "");
     if (since) l = l.filter((p) => p.mergedAt && p.mergedAt.slice(0, 19) >= since[1]);
     out(l.sort((x, y) => y.number - x.number).slice(0, Number(flag("--limit") || 100)));
@@ -105,6 +102,14 @@ if (a[0] === "pr") {
       headRefName: flag("--head"), baseRefName: flag("--base"), headRefOid: "a".repeat(40), mergeCommit: null, mergedAt: null, body: flag("--body") };
     save(); out("https://github.com/${REPO}/pull/" + number + "\\n");
   }
+}
+const mergedInto = a[1] === "graphql" && /states: MERGED, baseRefName: "([^"]+)", first: (\\d+)/.exec(a.join(" "));
+if (mergedInto) {
+  if (st.mergedListFail && mergedInto[2] === "40") fail("HTTP 502: Bad Gateway");
+  // A PR the fake cannot read by number is not served by the merged listing either.
+  const l = Object.values(st.prs).filter((p) => p.state === "MERGED" && p.baseRefName === mergedInto[1] && !(st.unreadable || []).includes(p.number));
+  out(JSON.stringify({ data: { repository: { pullRequests: { nodes: l.sort((x, y) => y.number - x.number).slice(0, Number(mergedInto[2]))
+    .map((p) => ({ ...p, commits: { nodes: (p.commits || []).map((commit) => ({ commit })) } })) } } } }));
 }
 if (a[0] === "api") {
   const valued = new Set(["--method", "--jq", "-f"]);

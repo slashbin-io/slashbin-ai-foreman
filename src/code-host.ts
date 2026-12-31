@@ -554,7 +554,7 @@ export interface CodeHost {
 
   // Merged-to-base and lifecycle scans.
   findIssuesAwaitingVerify(config: RepoConfig, logger: Logger): Promise<number[]>;
-  findIssuesMergedToBase(config: RepoConfig, candidates: number[], logger: Logger): Promise<MergedIssueRef[]>;
+  findIssuesMergedToBase(config: RepoConfig, candidates: number[], logger: Logger, opts?: { throwOnFailure?: boolean }): Promise<MergedIssueRef[]>;
   findIssuesStillUnderReview(config: RepoConfig, issueNumbers: number[], logger: Logger): Promise<number[]>;
   findOrphanedLifecycleIssues(config: RepoConfig, logger: Logger): Promise<number[]>;
   findRevokedEmGates(config: RepoConfig, issueNumbers: number[], sinceIso: string, logger: Logger): Promise<number[]>;

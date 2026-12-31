@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs";
+import { graphqlCounters, readingOf } from "./gh-budget.js";
 import type { Logger } from "./logger.js";
 
 /**
@@ -446,7 +447,9 @@ export class GitHubState {
       throw new Error(`github-state: bulk query failed: ${(parsed.errors ?? []).map((e) => e.message).join("; ") || "no data"}`);
     }
     this.queriesRun++;
-    const cost = (parsed.data.rateLimit as { cost?: number } | undefined)?.cost;
+    const rateLimit = parsed.data.rateLimit as { cost?: number; remaining?: number; limit?: number; resetAt?: string } | undefined;
+    graphqlCounters.note(readingOf(rateLimit));
+    const cost = rateLimit?.cost;
     if (typeof cost === "number") this.pointsSpent += cost;
     const errors = parsed.errors ?? [];
     // Errors tied to a repo alias are logged once per repo by markUnreachable; the rest are logged here.
@@ -550,7 +553,7 @@ export class GitHubState {
 type RefreshSteps = Generator<string, void, string>;
 
 function graphqlArgs(query: string): string[] {
-  return ["api", "graphql", "-f", `query=${query.replace(/^query \{/, "query { rateLimit { cost } ")}`];
+  return ["api", "graphql", "-f", `query=${query.replace(/^query \{/, "query { rateLimit { cost remaining limit resetAt } ")}`];
 }
 
 /**

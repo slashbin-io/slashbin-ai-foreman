@@ -66,9 +66,10 @@ before(() => {
   mkdirSync(bin);
   const merged = [{ number: 1232, url: "https://github.com/example/console/pull/1232", title: "fix: scope template-inheritance handlers to the caller's org (#1163)",
     body: "Related to #1163", mergedAt: "2026-10-03T13:58:01Z", commits: pr1232 }];
+  const answer = { data: { repository: { pullRequests: { nodes: merged.map((p) => ({ ...p, commits: { nodes: p.commits.map((commit) => ({ commit })) } })) } } } };
   writeFileSync(join(bin, "gh"), `#!/usr/bin/env node
 const a = process.argv.slice(2);
-process.stdout.write(a[0] === "pr" && a[1] === "list" ? ${JSON.stringify(JSON.stringify(merged))} : "[]");
+process.stdout.write(a[1] === "graphql" && /states: MERGED/.test(a.join(" ")) ? ${JSON.stringify(JSON.stringify(answer))} : "[]");
 `);
   chmodSync(join(bin, "gh"), 0o755);
   savedPath = process.env.PATH;

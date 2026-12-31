@@ -158,17 +158,26 @@ What keeps the spend down:
   instead of a query per label. `issueSnapshotLimit` (default 500) caps the open issues
   fetched; it must exceed a repo's open-issue count, and truncation is logged.
 - **A read memo.** The same question asked twice in one pass is answered once.
+- **Merged PRs are read without commit authors** (`src/github/merged-prs.ts`). GitHub prices a
+  query by the lists it asks for, and `gh pr list --json commits` asks for every commit's
+  authors: 30 PRs cost 30 points that way and 1 this way. Never list several PRs with
+  `--json commits`; a test refuses it.
 - **`laneIntervalsMs`** bounds the lanes that poll REST per repo.
 - **The budget guard** (`src/gh-budget.ts`). It reads GitHub's `rate_limit` endpoint once a
   minute (that call is free). When the GraphQL or core quota falls below a 40% reserve, an
   idle lane's nap is stretched, by up to 8 times.
+  GitHub can answer one token from more than one GraphQL counter, each with its own reset, and
+  `rate_limit` reports only one. So the fleet-state query also reads its own `rateLimit`, and
+  the guard goes by the scarcest counter seen that has not reset yet.
 - **Keep `issueCacheTtlMs` below `pollIntervalMs`**, or a cycle can be served entirely
   from the previous cycle's snapshot and an externally-applied `approved` label waits an
   extra cycle. The daemon warns at startup if you cross that line.
 
 Rate-limit rejections are logged as `[gh] RATE LIMIT EXHAUSTED` and are deliberately not
 retried: the budget is already spent. They pause work on the `upstream` back-off (a search
-trip on `search`). If you see them, raise `pollIntervalMs` or reduce the repo count.
+trip on `search`). A GraphQL back-off is probed six times at once and clears only when every
+answer has points left and no counter seen earlier is still spent, because a probe can land on
+a counter that is not the spent one. If you see them, raise `pollIntervalMs` or reduce the repo count.
 
 **Where it went.** Once an hour the daemon logs a `gh-usage` line: call counts, a
 breakdown per endpoint and per caller, the GraphQL points spent on fleet state against

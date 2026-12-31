@@ -9,7 +9,8 @@
 
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
-import { extractImplementedIssues, type PrCommit } from "./discovery.js";
+import { extractImplementedIssues } from "./discovery.js";
+import { mergedPrsArgs, parseMergedPrs } from "./merged-prs.js";
 import { ghAsync } from "./gh.js";
 import { canonicalRepo } from "./repo-identity.js";
 import type { IssueView, ReleasePrView } from "../code-host.js";
@@ -266,9 +267,9 @@ export async function productionHead(config: RepoConfig): Promise<string> {
 }
 
 /**
- * Merged PRs `netZeroOffProduction` reads. GitHub caps one query at 500,000 nodes, and selecting `commits` costs
- * 100 commits x 100 authors per PR: 100 asked for 1,000,000 and 50 for 505,050, so every release scan threw and
- * held two issues at release pending for 16 hours (2026-11-19).
+ * Merged PRs `netZeroOffProduction` reads. GitHub caps one query at 500,000 nodes: with each commit's authors asked
+ * for, 50 PRs were 505,050, so every release scan threw and held two issues at release pending for 16 hours
+ * (2026-11-19). `mergedPrsArgs` asks for no authors, so this many is 4,040.
  */
 export const MERGED_PR_WINDOW = 40;
 
@@ -284,13 +285,11 @@ export async function netZeroOffProduction(config: RepoConfig, issues: number[],
   if (issues.length === 0) return out;
   // Not the shared merged-PR scan: it turns a failed read into "no PRs found", which here would read as "not net-zero"
   // and let the issue join. This read throws, and the window is wide enough for a release's worth of merges.
-  const listed = JSON.parse((await ghAsync(["pr", "list", "--repo", config.githubRepo, "--state", "merged", "--base", config.baseBranch,
-    "--json", "number,url,title,body,commits,mergedAt", "--limit", String(MERGED_PR_WINDOW)], config.repoPath)) || "[]") as
-    { number: number; url: string; title?: string; body?: string; commits?: PrCommit[]; mergedAt?: string }[];
+  const listed = parseMergedPrs(await ghAsync(mergedPrsArgs(config.githubRepo, config.baseBranch, MERGED_PR_WINDOW), config.repoPath));
   const wanted = new Set(issues);
   const refs = new Map<number, { issueNumber: number; prNumber: number; prUrl: string }>();
   for (const p of listed) {
-    for (const n of extractImplementedIssues({ title: p.title || "", body: p.body || "", commits: p.commits ?? [], strict: true })) {
+    for (const n of extractImplementedIssues({ title: p.title, body: p.body, commits: p.commits, strict: true })) {
       if (n !== p.number && wanted.has(n) && !refs.has(n) && p.mergedAt) refs.set(n, { issueNumber: n, prNumber: p.number, prUrl: p.url });  // newest first
     }
   }

@@ -22,7 +22,49 @@ export interface BucketReading {
 
 export interface BudgetReading {
   graphql?: BucketReading;
+  /** The one counter the point meter follows, when `graphql` may move between counters; else `graphql` is metered. */
+  metered?: BucketReading;
   core?: BucketReading;
+}
+
+/**
+ * GitHub answers one token from more than one GraphQL counter, each with its own hour: on 2026-12-30 two alternated from
+ * one second to the next (1,074 and 2,014 used, resets six minutes apart), and `rate_limit` reported only the lower. A
+ * call is refused when the counter it lands on is spent, so the budget is the most-used counter seen and not yet reset.
+ */
+export class GraphqlCounters {
+  private seen: Required<BucketReading>[] = [];
+
+  /** Record one reading; a counter is told apart by its reset, give or take clock jitter. */
+  note(b: BucketReading | undefined): void {
+    if (!b || b.reset === undefined || ![b.remaining, b.limit, b.reset].every(Number.isFinite)) return;
+    const reset = b.reset;
+    const known = this.seen.find((c) => Math.abs(c.reset - reset) <= 5);
+    if (known) known.remaining = Math.min(known.remaining, b.remaining);
+    else this.seen.push({ remaining: b.remaining, limit: b.limit, reset });
+  }
+
+  /** When the last of the counters known to be spent resets, or undefined when none is. */
+  spentUntilMs(nowMs: number = Date.now()): number | undefined {
+    const resets = this.seen.filter((c) => c.remaining <= 0 && c.reset * 1000 > nowMs).map((c) => c.reset * 1000);
+    return resets.length > 0 ? Math.max(...resets) : undefined;
+  }
+
+  /** The counter with the least left among those not yet reset, or undefined when none is known. */
+  worst(nowMs: number = Date.now()): BucketReading | undefined {
+    this.seen = this.seen.filter((c) => c.reset * 1000 > nowMs);
+    return this.seen.reduce<BucketReading | undefined>((w, c) => (w === undefined || c.remaining < w.remaining ? c : w), undefined);
+  }
+}
+
+/** Process-wide: the Foreman token's GraphQL counters, noted by every query that asks for its own `rateLimit` and by `rate_limit`. */
+export const graphqlCounters = new GraphqlCounters();
+
+/** A `rateLimit { remaining limit resetAt }` answer as a reading, or undefined when a field is missing. */
+export function readingOf(rl: { remaining?: unknown; limit?: unknown; resetAt?: unknown } | null | undefined): BucketReading | undefined {
+  const reset = typeof rl?.resetAt === "string" ? Date.parse(rl.resetAt) / 1000 : NaN;
+  return typeof rl?.remaining === "number" && typeof rl.limit === "number" && Number.isFinite(reset)
+    ? { remaining: rl.remaining, limit: rl.limit, reset } : undefined;
 }
 
 export interface BudgetOptions {
@@ -162,7 +204,7 @@ export class BudgetGuard {
   /** One reading shared by concurrent callers; every successful one is metered. */
   private read(r: BudgetReader): Promise<void> {
     this.inflight ??= r().then(
-      (reading) => { this.reading = reading; this.at = this.now(); this.meter.observe(reading.graphql); },
+      (reading) => { this.reading = reading; this.at = this.now(); this.meter.observe(reading.metered ?? reading.graphql); },
       () => { this.at = this.now(); }, // an unreadable quota keeps the last reading, and is retried next window
     ).finally(() => { this.inflight = null; });
     return this.inflight;
