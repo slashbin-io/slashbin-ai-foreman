@@ -44,6 +44,12 @@ export class GraphqlCounters {
     else this.seen.push({ remaining: b.remaining, limit: b.limit, reset });
   }
 
+  /** When the last of the counters known to be spent resets, or undefined when none is. */
+  spentUntilMs(nowMs: number = Date.now()): number | undefined {
+    const resets = this.seen.filter((c) => c.remaining <= 0 && c.reset * 1000 > nowMs).map((c) => c.reset * 1000);
+    return resets.length > 0 ? Math.max(...resets) : undefined;
+  }
+
   /** The counter with the least left among those not yet reset, or undefined when none is known. */
   worst(nowMs: number = Date.now()): BucketReading | undefined {
     this.seen = this.seen.filter((c) => c.reset * 1000 > nowMs);
@@ -51,7 +57,7 @@ export class GraphqlCounters {
   }
 }
 
-/** Process-wide: the Foreman token's GraphQL counters, noted by every query that asks for its own `rateLimit`. */
+/** Process-wide: the Foreman token's GraphQL counters, noted by every query that asks for its own `rateLimit` and by `rate_limit`. */
 export const graphqlCounters = new GraphqlCounters();
 
 /** A `rateLimit { remaining limit resetAt }` answer as a reading, or undefined when a field is missing. */

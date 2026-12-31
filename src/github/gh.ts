@@ -158,7 +158,8 @@ const PROBE_GRAPHQL = ["api", "graphql", "-f", "query={rateLimit{remaining limit
 /**
  * How many times a GraphQL trip is probed. One token is answered from more than one counter (`GraphqlCounters`), so a
  * single probe often reads one with points left while the spent one still refuses: on 2026-12-30 the back-off cleared
- * and tripped again within seconds. With two counters, six probes miss the spent one about once in 60.
+ * and tripped again within seconds. With two counters, six probes miss the spent one about once in 60; one already seen
+ * spent is remembered until it resets (`GraphqlCounters.spentUntilMs`), whatever the probes land on.
  */
 const GRAPHQL_PROBES = 6;
 
@@ -166,8 +167,9 @@ const GRAPHQL_PROBES = 6;
  * Probe the bucket that tripped, with the token that tripped it — deliberately
  * NOT via `runGhAsync` (which refuses while blocked) and not counted as usage.
  *  - graphql: `gh api graphql` rateLimit, `GRAPHQL_PROBES` times. Clears only when
- *    every answer has points left; otherwise the latest resetAt of a spent
- *    counter bounds the next window. A refused probe lands in catch.
+ *    every answer has points left and no counter seen earlier is still spent;
+ *    otherwise the latest reset of a spent counter bounds the next window. A
+ *    refused probe lands in catch.
  *  - search: `gh api rate_limit` resources.search (its own 30-a-minute bucket).
  *  - core (or unknown): `gh api rate_limit` resources.core, as before.
  * No stored token (ambient gh auth): probe with the ambient auth.
@@ -183,10 +185,13 @@ export async function probeGitHub(trip: { token?: string; resource?: GhResource 
     if (trip.resource === "graphql") {
       const answers = await Promise.allSettled(Array.from({ length: GRAPHQL_PROBES }, () => run(PROBE_GRAPHQL)));
       const limits = answers.map((a) => (a.status === "fulfilled" ? JSON.parse(a.value)?.data?.rateLimit : undefined));
-      if (trip.token === process.env.FOREMAN_GITHUB_TOKEN) for (const rl of limits) graphqlCounters.note(readingOf(rl));
+      const own = trip.token === process.env.FOREMAN_GITHUB_TOKEN;
+      if (own) for (const rl of limits) graphqlCounters.note(readingOf(rl));
+      const known = own ? graphqlCounters.spentUntilMs() : undefined;
       const spent = limits.filter((rl) => !(typeof rl?.remaining === "number" && rl.remaining > 0));
-      if (spent.length === 0) return { clear: true };
+      if (spent.length === 0 && known === undefined) return { clear: true };
       const resets = spent.map((rl) => (typeof rl?.resetAt === "string" ? Date.parse(rl.resetAt) : NaN)).filter(Number.isFinite);
+      if (known !== undefined) resets.push(known);
       if (resets.length > 0) return { clear: false, resetAtMs: Math.max(...resets) };
       const refused = answers.find((a) => a.status === "rejected");
       if (refused) throw refused.reason;
@@ -225,10 +230,10 @@ export async function readBudget(): Promise<BudgetReading> {
     typeof b?.remaining === "number" && typeof b.limit === "number"
       ? { remaining: b.remaining, limit: b.limit, ...(typeof b.reset === "number" ? { reset: b.reset } : {}) }
       : undefined;
-  // Both readings are the same account's: the scarcer one is what the next call can be refused on.
+  // `rate_limit` reports one counter, and not always the same one: remember it like the rest, and go by the scarcest.
   const free = pick(res.graphql);
-  const seen = graphqlCounters.worst();
-  return { graphql: seen && (!free || seen.remaining < free.remaining) ? seen : free, ...(free ? { metered: free } : {}), core: pick(res.core) };
+  graphqlCounters.note(free);
+  return { graphql: graphqlCounters.worst() ?? free, ...(free ? { metered: free } : {}), core: pick(res.core) };
 }
 setBudgetReader(readBudget);
 

@@ -8,7 +8,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, w
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mergedPrsArgs, parseMergedPrs } from "../dist/github/merged-prs.js";
-import { BudgetGuard, GraphqlCounters, graphqlCounters, readingOf } from "../dist/gh-budget.js";
+import { BudgetGuard, GraphqlCounters, graphqlCounters, readingOf, setBudgetReader } from "../dist/gh-budget.js";
 import { probeGitHub, readBudget } from "../dist/github/gh.js";
 import { findIssuesMergedToBase } from "../dist/github/lifecycle-scan.js";
 import { tryVerify } from "../dist/phases/verify.js";
@@ -45,6 +45,9 @@ test.after(() => {
 });
 const inSec = (s) => Math.floor(Date.now() / 1000) + s;
 const iso = (sec) => new Date(sec * 1000).toISOString();
+/** The counters are process-wide; every reset lies before the end of time, so this drops them all. */
+const forgetCounters = () => graphqlCounters.worst(Infinity);
+test.beforeEach(forgetCounters);
 
 test("the merged-PR listing asks for commit messages and never for authors", () => {
   const args = mergedPrsArgs("example/app", "develop", 40);
@@ -93,7 +96,6 @@ test("the guard slows on a counter `rate_limit` does not report, and the point m
   const r = await readBudget();
   assert.equal(r.graphql.remaining, 500);
   assert.equal(r.metered.remaining, 4900);
-  const { setBudgetReader } = await import("../dist/gh-budget.js");
   setBudgetReader(readBudget);
   assert.equal(await new BudgetGuard(quiet).factor(), 4);
 });
@@ -104,9 +106,37 @@ test("a GraphQL trip clears only when every probe has points left", async () => 
   answers({ free: {}, graphql: [left, { remaining: 0, limit: 5000, resetAt: iso(spent) }] });
   assert.deepEqual(await probeGitHub({ token: "test-token", resource: "graphql" }), { clear: false, resetAtMs: spent * 1000 });
   answers({ free: {}, graphql: [left] });
+  assert.deepEqual(await probeGitHub({ token: "test-token", resource: "graphql" }), { clear: false, resetAtMs: spent * 1000 },
+    "the spent counter is remembered though every probe now lands on the other one");
+  forgetCounters();
   assert.deepEqual(await probeGitHub({ token: "test-token", resource: "graphql" }), { clear: true });
   answers({ free: {}, graphql: [left], refuse: true });
   assert.deepEqual(await probeGitHub({ token: "test-token", resource: "graphql" }), { clear: false });
+});
+
+test("a counter the fleet query saw spent holds the back-off until it resets, then healthy probes clear it", async (t) => {
+  const start = Date.now(), now = Math.floor(start / 1000);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  graphqlCounters.note(readingOf({ remaining: 0, limit: 5000, resetAt: iso(now + 1800) }));
+  answers({ free: {}, graphql: [{ remaining: 3000, limit: 5000, resetAt: iso(now + 2400) }] });
+  const probe = () => probeGitHub({ token: "test-token", resource: "graphql" });
+  assert.deepEqual(await probe(), { clear: false, resetAtMs: (now + 1800) * 1000 });
+  t.mock.timers.setTime((now + 1801) * 1000);
+  assert.deepEqual(await probe(), { clear: true });
+});
+
+test("a scarce counter seen through `rate_limit` still slows polling after another counter resets", async (t) => {
+  const start = Date.now(), now = Math.floor(start / 1000);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  setBudgetReader(readBudget);
+  const core = { remaining: 5000, limit: 5000, reset: now + 3600 };
+  answers({ free: { graphql: { remaining: 500, limit: 5000, reset: now + 1800 }, core }, graphql: [] });
+  graphqlCounters.note({ remaining: 450, limit: 5000, reset: now + 60 });
+  assert.equal((await readBudget()).graphql.remaining, 450);
+  t.mock.timers.setTime((now + 120) * 1000);
+  answers({ free: { graphql: { remaining: 4900, limit: 5000, reset: now + 3660 }, core }, graphql: [] });
+  assert.deepEqual((await readBudget()).graphql, { remaining: 500, limit: 5000, reset: now + 1800 });
+  assert.equal(await new BudgetGuard(quiet).factor(), 4);
 });
 
 test("another account's probe does not enter the Foreman's budget", async () => {

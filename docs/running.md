@@ -168,7 +168,7 @@ What keeps the spend down:
   idle lane's nap is stretched, by up to 8 times.
   GitHub can answer one token from more than one GraphQL counter, each with its own reset, and
   `rate_limit` reports only one. So the fleet-state query also reads its own `rateLimit`, and
-  the guard goes by the scarcest counter seen.
+  the guard goes by the scarcest counter seen that has not reset yet.
 - **Keep `issueCacheTtlMs` below `pollIntervalMs`**, or a cycle can be served entirely
   from the previous cycle's snapshot and an externally-applied `approved` label waits an
   extra cycle. The daemon warns at startup if you cross that line.
@@ -176,8 +176,8 @@ What keeps the spend down:
 Rate-limit rejections are logged as `[gh] RATE LIMIT EXHAUSTED` and are deliberately not
 retried: the budget is already spent. They pause work on the `upstream` back-off (a search
 trip on `search`). A GraphQL back-off is probed six times at once and clears only when every
-answer has points left, because one probe can land on a counter that is not the spent one. If
-you see them, raise `pollIntervalMs` or reduce the repo count.
+answer has points left and no counter seen earlier is still spent, because a probe can land on
+a counter that is not the spent one. If you see them, raise `pollIntervalMs` or reduce the repo count.
 
 **Where it went.** Once an hour the daemon logs a `gh-usage` line: call counts, a
 breakdown per endpoint and per caller, the GraphQL points spent on fleet state against
