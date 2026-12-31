@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { Relation, SessionEvent } from "../adapters.js";
-import type { DeploymentView, IssueTextRow, MergedIssueRef } from "../code-host.js";
+import type { DeploymentView, IssueSnapshot, IssueTextRow, MergedIssueRef } from "../code-host.js";
 import type { BlockKind } from "../unblock.js";
 import { emit, advance } from "../work-source.js";
 import { roleFor } from "../plugins/registry.js";
@@ -350,6 +350,39 @@ export function pickVerifyTarget(
 export const QA_RERUN_POLL_MS = 5 * 60_000;
 
 /**
+ * How long a PR this process just passed is not verified again. 2026-12-31: the pass moved the
+ * label, the next pass 0.7 s later still read `pr merged`, and its second run met a registry timeout. Longer than any
+ * lag of that read; a real re-run (an EM QA re-run request) waits at most this long.
+ */
+export const VERIFY_PASS_SETTLE_MS = 5 * 60_000;
+
+/**
+ * End the `verify-deferred` stalls of open issues that no longer await dev verification (no `pr merged` label): the
+ * verify stage never picks them again, so no verdict would ever resolve them and the card stayed Blocked. The caller
+ * passes a successful open-issue read; an issue missing from it is left alone.
+ */
+async function endOrphanStalls(
+  rt: ForemanRuntime, repoConfig: RepoConfig, open: readonly IssueSnapshot[], stalls: StallTable, vlog: Logger,
+): Promise<void> {
+  const { prMerged } = repoConfig.lifecycleLabels;
+  for (const issue of open) {
+    const n = issue.number;
+    const stall = stalls[n]?.["verify-deferred"];
+    if (!stall || stall.state === "resolved" || codeHost().hasLabel(issue, prMerged)) continue;
+    try {
+      if (!(await resolveStall(rt, repoConfig, n, "verify-deferred", new Date().toISOString()))) continue;
+      vlog.info(`#${n}: no longer awaits dev verification, so its verify-deferred stall is over`);
+      if (stall.state === "escalated") await emit(rt, { kind: "unblocked", item: itemOf(repoConfig, n), reason: "it no longer awaits dev verification" }, repoConfig, vlog);
+      const defects = Object.values((await rt.records.loadRepoRecord(repoConfig))?.checkDefects ?? {});
+      const prs = new Set(defects.filter((d) => d.state === "suspected").flatMap((d) => d.affected).filter((a) => a.issue === n).map((a) => a.pr));
+      for (const pr of prs) await clearCheckPass(rt, repoConfig, pr);
+    } catch (err) {
+      vlog.warn(`#${n}: its orphan verify-deferred stall was not resolved (${String(err).split("\n")[0]})`);
+    }
+  }
+}
+
+/**
  * The EM's QA re-run (slashbin-ai-foreman#158): an issue at `pr approved`, not yet authorized for production,
  * whose merged PR carries a comment opening `**EM QA re-run` newer than every QA Report, goes back to
  * `pr merged`, so this stage verifies it again and runs the QA gate on dev. Best effort: a failed read moves nothing.
@@ -410,18 +443,19 @@ export async function tryVerify(
   const awaiting = await codeHost().findIssuesAwaitingVerify(repoConfig, vlog);
   // The holds of the issues this pass looks at: the ones awaiting verification, and the repo's other open
   // issues, whose holds are stale. An issue whose record cannot be read is left alone, not read as unheld.
-  let openNumbers: number[] = [];
+  let openIssues: readonly IssueSnapshot[] = [];
   try {
-    openNumbers = (await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, vlog)).map((i) => i.number);
+    openIssues = await codeHost().getOpenIssues(repoConfig.githubRepo, repoConfig.repoPath, vlog);
   } catch (err) {
     vlog.debug(`Open issues unreadable — stale holds are not pruned this pass: ${err instanceof Error ? err.message : String(err)}`);
   }
-  const loaded = await rt.records.loadIssueRecords(repoConfig, [...openNumbers, ...awaiting]);
+  const loaded = await rt.records.loadIssueRecords(repoConfig, [...openIssues.map((i) => i.number), ...awaiting]);
   const waiting = awaiting.filter((n) => !loaded.unavailable.has(n));
   if (waiting.length < awaiting.length) vlog.warn(`Records unreadable, not verifying ${awaiting.filter((n) => loaded.unavailable.has(n)).map((n) => `#${n}`).join(", ")} this pass`);
   const held: Record<number, VerifyHold> = fieldTable(loaded, "verifyHeld");
   // The stalls a deferral opens (StallClock, slashbin-ai-foreman#376): reported on every defer, resolved by a verdict.
   const stalls: StallTable = fieldTable(loaded, "stalls");
+  await endOrphanStalls(rt, repoConfig, openIssues, stalls, vlog);
   // What the store holds, so a save writes only what changed since the last one.
   const persisted: Record<number, VerifyHold> = { ...held };
   const persist = async (): Promise<void> => {
@@ -526,7 +560,8 @@ export async function tryVerify(
   }
   if (unmatched.length > 0) await persist();
 
-  const target = pickVerifyTarget(refs.filter((r) => !passedBySre.has(r.issueNumber)), held, Date.now(), verifyRetry, stalls);
+  const settling = (pr: number): boolean => Date.now() - (rt.memory.verifyPassedAt.get(`${repoName}#${pr}`) ?? 0) < VERIFY_PASS_SETTLE_MS;
+  const target = pickVerifyTarget(refs.filter((r) => !passedBySre.has(r.issueNumber) && !settling(r.prNumber)), held, Date.now(), verifyRetry, stalls);
   if (!target) return false;
 
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
@@ -602,6 +637,7 @@ export async function tryVerify(
         await advance(rt, itemOf(repoConfig, n), "verifyPassed", repoConfig, vlog);
         delete kept[n];
       }
+      rt.memory.verifyPassedAt.set(forceKey, Date.now());
       await rt.records.saveFieldChanges(repoConfig, "verifyHeld", persisted, kept);
       // Report-only QA (gate off), after the card has moved and not awaited: it can never delay or hold it.
       if (!config.qaGate && !qaBeforeMerge && qaCovers === true) {
