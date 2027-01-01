@@ -1,6 +1,8 @@
 // The GitHub reads and writes behind `awaiting evidence` expiry (src/phases/evidence-expiry.ts).
 
 import type { RepoConfig } from "../config.js";
+import type { Logger } from "../logger.js";
+import { writeProgress } from "../work-source.js";
 import { ghAsync } from "./gh.js";
 import { canonicalRepo } from "./repo-identity.js";
 
@@ -16,12 +18,11 @@ export async function lastIssueActivity(config: RepoConfig, num: number): Promis
  * Say why on the issue, close it as completed when `close`, then take `label` off. The label comes off last, so a step
  * that fails leaves the card labelled and the next pass retries. False on any failure; never throws.
  */
-export async function retireLabelledIssue(config: RepoConfig, num: number, label: string, comment: string, close: boolean): Promise<boolean> {
+export async function retireLabelledIssue(config: RepoConfig, num: number, label: string, comment: string, close: boolean, logger: Logger): Promise<boolean> {
   const repo = config.githubRepo;
   try {
     await ghAsync(["issue", "comment", String(num), "--repo", repo, "--body", comment], config.repoPath);
-    if (close) await ghAsync(["issue", "close", String(num), "--repo", repo, "--reason", "completed"], config.repoPath);
-    await ghAsync(["issue", "edit", String(num), "--repo", repo, "--remove-label", label], config.repoPath);
+    await writeProgress(config, { repo, issueNumber: num }, { close: close ? "completed" : null, remove: [label] }, `\`${label}\` expired`, logger);
     return true;
   } catch {
     return false;

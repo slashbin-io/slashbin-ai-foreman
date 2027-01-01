@@ -363,16 +363,6 @@ export async function ensureReleaseTag(
   return { tag: name, created: true };
 }
 
-/** Add the blocked label to an issue (the release stage's STOP). Throws on a failed write. */
-export async function addBlockedLabel(config: RepoConfig, num: number): Promise<void> {
-  await ghAsync(["issue", "edit", String(num), "--repo", config.githubRepo, "--add-label", config.github.blockedLabel], config.repoPath);
-}
-
-/** Remove the blocked label from an issue (an SRE sweep hold the release stage took over). Throws on a failed write. */
-export async function removeBlockedLabel(config: RepoConfig, num: number): Promise<void> {
-  await ghAsync(["issue", "edit", String(num), "--repo", config.githubRepo, "--remove-label", config.github.blockedLabel], config.repoPath);
-}
-
 /**
  * Add issues to a release PR's "Issues included" list, after its last `- #N`
  * line. The SRE's prod verification reads the PR body for the issues whose

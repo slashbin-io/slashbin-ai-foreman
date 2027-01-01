@@ -188,12 +188,15 @@ export async function emitProcessEvent(event: WorkEvent, logger: Logger): Promis
  * The one way an event leaves the core. With a repo, the work source records
  * it first (an `observed` transition excepted: the source already shows it);
  * then every observer is told, in order, off the build path. Resolves what
- * the source returned: `true` when it recorded a change.
+ * the source returned: `true` when it recorded a change. A `progress` event is the
+ * source's alone: no observer hears it, and it touches no handoff, so it needs no runtime.
  */
-export async function emit(rt: ForemanRuntime, event: WorkEvent, repoConfig: RepoConfig | null, logger: Logger): Promise<boolean> {
+export async function emit(rt: null, event: ProgressEvent, repoConfig: RepoConfig, logger: Logger): Promise<boolean>;
+export async function emit(rt: ForemanRuntime, event: WorkEvent, repoConfig: RepoConfig | null, logger: Logger): Promise<boolean>;
+export async function emit(rt: ForemanRuntime | null, event: WorkEvent, repoConfig: RepoConfig | null, logger: Logger): Promise<boolean> {
   // Stuck work the unstick stage should take to the EM (src/unstick.ts), and the
   // end of it. State only; the stage reads it on its next pass.
-  if (repoConfig) {
+  if (repoConfig && rt) {
     try {
       if ((event.kind === "blocked" || event.kind === "escalated") && event.stuck) await rt.handoffs.noteStuck(repoConfig, event.item.issueNumber, event.stuck, event.reason);
       else if (event.kind === "unblocked") await rt.handoffs.clearUnstick(repoConfig, event.item.issueNumber);
@@ -204,8 +207,19 @@ export async function emit(rt: ForemanRuntime, event: WorkEvent, repoConfig: Rep
   const recorded = repoConfig && !(event.kind === "transition" && event.observed)
     ? await workSourceFor(repoConfig).record(event, repoConfig, logger)
     : false;
-  enqueue(event, logger);
+  if (event.kind !== "progress") enqueue(event, logger);
   return recorded;
+}
+
+type ProgressEvent = Extract<WorkEvent, { kind: "progress" }>;
+
+/** What one progress change does to an item; everything left out stays as it is. */
+export type ProgressChange = Partial<Pick<ProgressEvent, "add" | "remove" | "close" | "reopen">>;
+
+/** Send one item's whole progress change to the work source. Throws when it was not recorded, so each caller keeps its own failure path. */
+export async function writeProgress(repoConfig: RepoConfig, item: WorkItem, change: ProgressChange, reason: string, logger: Logger): Promise<void> {
+  const event: ProgressEvent = { kind: "progress", item, add: [], remove: [], close: null, reopen: false, ...change, reason };
+  if (!(await emit(null, event, repoConfig, logger))) throw new Error(`${item.repo}#${item.issueNumber}: the work source did not record the change (${reason})`);
 }
 
 /**

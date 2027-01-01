@@ -3,6 +3,7 @@
 
 import type { LifecycleLabels, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
+import { writeProgress } from "../work-source.js";
 import { closedPrVersion, dropIssueSnapshot, findOpenForemanPrs, formatGhError, getOpenIssues, ghKeyed, hasLabel, type IssueSnapshot } from "./cache.js";
 import { extractImplementedIssues } from "./discovery.js";
 import { ghAsync } from "./gh.js";
@@ -554,16 +555,9 @@ export async function restoreEmGate(
     const open = await getOpenIssues(config.githubRepo, config.repoPath, logger);
     for (const step of planEmGateRestore(hadGate, open, config.lifecycleLabels)) {
       const { number: num, dropPrApproved } = step;
-      const args = [
-        "issue", "edit", String(num),
-        "--repo", config.githubRepo,
-        "--add-label", readyForProd,
-      ];
-      // Only remove what is actually there; `gh` errors on removing an absent label.
-      if (dropPrApproved) args.push("--remove-label", prApproved);
 
       try {
-        await ghAsync(args, config.repoPath);
+        await writeProgress(config, { repo: config.githubRepo, issueNumber: num }, { add: [readyForProd], remove: dropPrApproved ? [prApproved] : [] }, "a review run removed the production gate", logger);
         restored.push(num);
         logger.warn(
           `Restored "${readyForProd}" on #${num} — the review run removed it. ` +

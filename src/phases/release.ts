@@ -37,7 +37,7 @@
 import { resolve } from "node:path";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
-import { emit, advance } from "../work-source.js";
+import { emit, advance, writeProgress } from "../work-source.js";
 import type { Move } from "../lifecycle.js";
 import { roleFor } from "../plugins/registry.js";
 import type { DeployTrailer, IssueAcceptance, VerifyResult, Unsticker } from "../plugins/contract.js";
@@ -689,7 +689,7 @@ async function stopRelease(
       : `The Foreman will not retry it while this issue carries \`${blockedLabel}\`; remove the label to release it again.`);
   for (const n of issues) {
     try {
-      await codeHost().addBlockedLabel(repoConfig, n);
+      await writeProgress(repoConfig, itemOf(repoConfig, n), { add: [repoConfig.github.blockedLabel] }, "release hold", logger);
     } catch (err) {
       logger.warn(`Could not block #${n}: ${errText(err)}`);
     }
@@ -759,7 +759,7 @@ async function liftForRecheck(repoConfig: RepoConfig, pr: number, issues: number
   const lifted: number[] = [];
   for (const n of issues) {
     try {
-      await codeHost().removeBlockedLabel(repoConfig, n);
+      await writeProgress(repoConfig, itemOf(repoConfig, n), { remove: [repoConfig.github.blockedLabel] }, "release hold lifted", logger);
       lifted.push(n);
     } catch (err) {
       logger.warn(`Release PR #${pr}: could not lift ${repoConfig.github.blockedLabel} from #${n} for the pre-deploy re-check: ${errText(err)}`);
@@ -774,7 +774,7 @@ async function liftForRecheck(repoConfig: RepoConfig, pr: number, issues: number
 async function reapplyBlocked(repoConfig: RepoConfig, issues: number[], logger: Logger): Promise<void> {
   for (const n of issues) {
     try {
-      await codeHost().addBlockedLabel(repoConfig, n);
+      await writeProgress(repoConfig, itemOf(repoConfig, n), { add: [repoConfig.github.blockedLabel] }, "release hold", logger);
     } catch (err) {
       logger.warn(`Could not re-apply ${repoConfig.github.blockedLabel} to #${n}: ${errText(err)}`);
     }
@@ -842,7 +842,7 @@ async function adoptSweepHolds(rt: ForemanRuntime, repoConfig: RepoConfig, logge
     // Recorded before the hold is taken over: the SRE's label goes only once the Foreman holds the release.
     if (!(await putRelease(rt, repoConfig, rel, logger))) { rt.memory.adoptChecked.delete(key); continue; }
     try {
-      await codeHost().removeBlockedLabel(repoConfig, issue.number);
+      await writeProgress(repoConfig, itemOf(repoConfig, issue.number), { remove: [repoConfig.github.blockedLabel] }, "release hold lifted", logger);
     } catch (err) {
       rt.memory.adoptChecked.delete(key);
       logger.warn(`Could not take over the SRE sweep hold on #${issue.number}: ${errText(err)}`);
@@ -1032,7 +1032,7 @@ export async function noteReleaseRead(
         // Ownership unknown: keep the marker so the next scan reads it again, never guess either way.
         try { person = await codeHost().blockedByPerson(repoConfig, n); } catch (err) { logger.warn(`Could not tell who blocked #${n}: ${errText(err)}`); continue; }
         if (!person) {
-          try { await codeHost().removeBlockedLabel(repoConfig, n); } catch (err) { logger.warn(`Could not unblock #${n}: ${errText(err)}`); continue; }
+          try { await writeProgress(repoConfig, itemOf(repoConfig, n), { remove: [repoConfig.github.blockedLabel] }, "release hold lifted", logger); } catch (err) { logger.warn(`Could not unblock #${n}: ${errText(err)}`); continue; }
           lifted.push(n);
           await emit(rt, { kind: "unblocked", item: itemOf(repoConfig, n), reason: "the release stage's read works again" }, repoConfig, logger);
           logger.info(`#${n}: the release read works again; its read-failure block is lifted`);
@@ -1533,7 +1533,7 @@ async function mergedDark(repoConfig: RepoConfig, body: string, rel: ProdRelease
 async function markDark(repoConfig: RepoConfig, pr: number, mergeSha: string | undefined, dark: ReadonlyMap<number, string>, logger: Logger): Promise<void> {
   for (const [n, flag] of dark) {
     try {
-      await codeHost().markShippedDark(repoConfig, n, flag, pr, mergeSha);
+      await codeHost().markShippedDark(repoConfig, n, flag, pr, logger, mergeSha);
       logger.info(`Release PR #${pr}: #${n} shipped dark (\`${flag}\` off); marked \`shipped dark\`, enablement unsigned`);
     } catch (err) {
       logger.warn(`Release PR #${pr}: could not mark #${n} shipped dark: ${errText(err)}`);
@@ -1640,7 +1640,7 @@ export async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, co
   }
   for (const n of stopped) {
     try {
-      await codeHost().removeBlockedLabel(repoConfig, n);
+      await writeProgress(repoConfig, itemOf(repoConfig, n), { remove: [repoConfig.github.blockedLabel] }, "release hold lifted", logger);
       await codeHost().commentOnIssue(repoConfig, n, `**Release hold lifted.** Fix cards ${ff.via.join(", ")} merged and the Tech Lead's landed review of ` +
         `\`${short(from)}..${short(to)}\` came back ${review.verdict}; release PR #${pr} asks for its promotion approval again.`);
     } catch (err) {

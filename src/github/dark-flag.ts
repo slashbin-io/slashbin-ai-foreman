@@ -12,6 +12,7 @@
 
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
+import { writeProgress } from "../work-source.js";
 import { gitResult } from "../git-exec.js";
 import { readIssueBody } from "./readiness.js";
 import { commentOnIssue } from "./ci-gate.js";
@@ -80,11 +81,11 @@ export const SHIPPED_DARK_MARK = "<!-- foreman:shipped-dark -->";
  * one comment naming the flag and the step left. Throws when the label cannot be applied; a lost comment is retried
  * by whoever calls again, the marker keeps it to one.
  */
-export async function markShippedDark(config: RepoConfig, issue: number, flag: string, pr: number, mergeSha?: string): Promise<void> {
+export async function markShippedDark(config: RepoConfig, issue: number, flag: string, pr: number, logger: Logger, mergeSha?: string): Promise<void> {
   try {
     await createLabel(config, config.github.shippedDarkLabel, "5319e7");
   } catch { /* exists already, or the add below says why */ }
-  await ghAsync(["issue", "edit", String(issue), "--repo", config.githubRepo, "--add-label", config.github.shippedDarkLabel], config.repoPath);
+  await writeProgress(config, { repo: config.githubRepo, issueNumber: issue }, { add: [config.github.shippedDarkLabel] }, `shipped dark in release PR #${pr}`, logger);
   if (await hasCommentContaining(config, issue, SHIPPED_DARK_MARK)) return;
   await commentOnIssue(config, issue, [
     SHIPPED_DARK_MARK,

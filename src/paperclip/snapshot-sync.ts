@@ -216,7 +216,7 @@ export class SnapshotSync {
       if (live.get(item.issueNumber) !== "open") continue;
       if (budget.left <= 0) break;
       const c = owned?.find((x) => x.item.issueNumber === item.issueNumber && x.item.repo === item.repo);
-      const id = c ? await this.createCard(c) : await this.index.createTask(item, this.index.defaultContent(item));
+      const id = c ? await this.createCard(c) : await this.index.createTask(item, this.index.defaultContent(item), stage);
       if (!id) continue;
       budget.left--;
       this.placement.ghStage.set(id, stage);
@@ -326,6 +326,7 @@ export class SnapshotSync {
     const state = this.index.rowState.get(id);
     if (!state) return true;
     const target = this.env.statusName(how === "not_planned" ? "cancelled" : "done");
+    const owned = this.index.statusOwned(id); // asked while the card's repo is known: `forget` drops it
     this.index.markClosed(id);
     this.placement.deferredMoves.delete(id);
     const have = this.index.rowContent.get(id);
@@ -339,7 +340,7 @@ export class SnapshotSync {
     this.placement.clearBlock(id);
     // Moved to its terminal state: the card is done with, and never looked for again.
     this.index.forget(id);
-    if (state === `status:${target}`) return true;
+    if (state === `status:${target}` || owned) return true;
     logger.info(`Paperclip: ${item.repo}#${item.issueNumber} card ${state.startsWith("waiting\n") ? "waiting" : state.slice(7)} → ${target}: the issue is closed ${how} on GitHub`);
     return true;
   }
@@ -376,7 +377,7 @@ export class SnapshotSync {
    */
   private async createCard(c: SnapshotCard): Promise<string | null> {
     const status = c.stage === null ? BACKLOG_STATUS : this.env.statusName(PAPERCLIP_CREATE_STATUS);
-    return this.index.createTask(c.item, { ...this.cardContent(c), status });
+    return this.index.createTask(c.item, { ...this.cardContent(c), status }, c.stage);
   }
 
   /**

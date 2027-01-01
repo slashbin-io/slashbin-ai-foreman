@@ -80,6 +80,7 @@ export type CreatePaperclipIssue = {
   assigneeUserId?: string;
   assigneeAgentId?: string;
   projectId?: string;
+  labelIds?: string[];
 };
 
 export type CreatePaperclipAgent = {

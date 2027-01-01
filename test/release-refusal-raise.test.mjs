@@ -24,7 +24,6 @@ const host = {
   findReleaseStop: async () => ({ hold: "tech-lead-refusal" }),
   viewReleasePr: async () => ({ headSha: "bbbbbbbbbbbb" }),
   productionHead: async () => "aaaaaaaaaaaa",
-  removeBlockedLabel: async () => {},
   commentOnIssue: async () => {},
 };
 setCodeHost(host);

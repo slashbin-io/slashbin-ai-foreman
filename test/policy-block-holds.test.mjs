@@ -56,12 +56,11 @@ for (const [name, stream, text] of CASES) {
     const pr = { number: 7, headSha: "a".repeat(40), headBranch: "feat", issueNumbers: [7] };
     setCodeHost({
       findOpenFeaturePR: async () => pr,
-      holdBlocker: async (_c, n) => { held.add(n); },
       blockedAmong: async (_c, ns) => ns.filter((n) => held.has(n)),
       commentOnIssue: async (_c, n, body) => { comments.push([n, body]); },
     });
     const recorded = [];
-    registerWorkSource({ record: async (e) => { recorded.push(e); return true; }, loadRecord: async () => null, saveRecord: async () => {} });
+    registerWorkSource({ record: async (e) => { recorded.push(e); if (e.kind === "progress" && e.add.includes("blocked")) held.add(e.item.issueNumber); return true; }, loadRecord: async () => null, saveRecord: async () => {} });
     const saved = { ...process.env };
     const cwd = process.cwd();
     Object.assign(process.env, { PATH: `${f.bin}:${saved.PATH}`, HOME: f.home, FOREMAN_GITHUB_TOKEN: "dummy" });

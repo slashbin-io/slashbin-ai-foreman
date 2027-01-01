@@ -54,15 +54,19 @@ async function harness() {
   const store = new InMemoryRecordStore();
   const calls = { blocked: [], unblocked: [], comments: [], events: [], person: false };
   registerWorkSource({
-    record: async (e) => { calls.events.push({ kind: e.kind, n: e.item?.issueNumber, stuck: e.stuck }); return true; },
+    record: async (e) => {
+      if (e.kind === "progress") {
+        if (e.add.includes("blocked")) calls.blocked.push(e.item.issueNumber);
+        if (e.remove.includes("blocked")) calls.unblocked.push(e.item.issueNumber);
+        return true;
+      }
+      calls.events.push({ kind: e.kind, n: e.item?.issueNumber, stuck: e.stuck }); return true; },
     loadRecord: (k, rc) => store.loadRecord(k, rc),
     saveRecord: (k, r, rc) => store.saveRecord(k, r, rc),
   });
   setCodeHost({
     RELEASE_STOP_MARK: "<!-- release-stop -->",
-    addBlockedLabel: async (_rc, n) => { calls.blocked.push(n); },
     blockedByPerson: async () => { if (calls.lookupFails) throw new Error("boom"); return calls.person; },
-    removeBlockedLabel: async (_rc, n) => { calls.unblocked.push(n); },
     commentOnIssue: async (_rc, n, body) => { calls.comments.push({ n, body }); },
   });
   return { rt: new ForemanRuntime(), calls };

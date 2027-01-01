@@ -54,6 +54,7 @@ test("no paperclip block: mirror off, every default applied", () => {
     taskTitleFormat: "{repo}#{N}",
     projects: false,
     ownsCards: false,
+    statusOwnedElsewhere: [],
     personHoldLabels: {},
     agentStatus: true,
     comments: {

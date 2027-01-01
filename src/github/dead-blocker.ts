@@ -17,6 +17,8 @@
 //    the EM's escalation — rather than waiting silently on a build that will not come.
 
 import type { RepoConfig } from "../config.js";
+import type { Logger } from "../logger.js";
+import { writeProgress } from "../work-source.js";
 import { ghAsync } from "./gh.js";
 import type { Announced } from "../code-host.js";
 export type { Announced } from "../code-host.js";
@@ -81,9 +83,9 @@ export function alreadyLandedComment(reason: string, baseBranch: string): string
 }
 
 /** Close `num` as completed, commenting the evidence first. Throws on a failed write. */
-export async function closeAlreadyLanded(config: RepoConfig, num: number, reason: string): Promise<void> {
+export async function closeAlreadyLanded(config: RepoConfig, num: number, reason: string, logger: Logger): Promise<void> {
   await ghAsync(["issue", "comment", String(num), "--repo", config.githubRepo, "--body", alreadyLandedComment(reason, config.baseBranch)], config.repoPath);
-  await ghAsync(["issue", "close", String(num), "--repo", config.githubRepo, "--reason", "completed"], config.repoPath);
+  await writeProgress(config, { repo: config.githubRepo, issueNumber: num }, { close: "completed" }, "already landed", logger);
 }
 
 /**
@@ -98,6 +100,7 @@ export async function announceDeadBlocker(
   config: RepoConfig,
   blocker: number,
   reason: string,
+  logger: Logger,
   already: readonly string[] = [],
 ): Promise<{ told: Announced[]; failed: { ref: string; error: string }[]; open: Announced[] }> {
   const open = (await dependentsOf(config.githubRepo, blocker, config.repoPath)).filter((d) => d.state !== "closed");
@@ -111,7 +114,7 @@ export async function announceDeadBlocker(
     try {
       await ghAsync(["issue", "comment", String(d.number), "--repo", repo, "--body", deadBlockerComment(`${config.githubRepo}#${blocker}`, reason, config.github.blockedLabel)], config.repoPath);
       if (!d.labels.some((l) => l.name === config.github.blockedLabel)) {
-        await ghAsync(["issue", "edit", String(d.number), "--repo", repo, "--add-label", config.github.blockedLabel], config.repoPath);
+        await writeProgress(config, { repo, issueNumber: d.number }, { add: [config.github.blockedLabel] }, `its blocker #${blocker} will not land`, logger);
       }
       told.push({ ref, repo, number: d.number });
     } catch (err) {
@@ -119,9 +122,4 @@ export async function announceDeadBlocker(
     }
   }
   return { told, failed, open: everyOpen };
-}
-
-/** Add the blocked label to the blocker itself, so the Foreman never re-picks a build it cannot finish. Throws on a failed write. */
-export async function holdBlocker(config: RepoConfig, num: number): Promise<void> {
-  await ghAsync(["issue", "edit", String(num), "--repo", config.githubRepo, "--add-label", config.github.blockedLabel], config.repoPath);
 }

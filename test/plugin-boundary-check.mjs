@@ -124,3 +124,14 @@ export function titleRelationProblems(sources) {
   }
   return problems;
 }
+
+/** Direct issue-progress writes outside the work source. The record issue's own close (github/record-store.ts) is the one exception. */
+export function progressWriteProblems(sources) {
+  const WRITE = /["'`]--(?:add|remove)-label["'`]|["'`]issue["'`]\s*,\s*["'`](?:close|reopen)["'`]|["'`]state=(?:closed|open)["'`]/g;
+  return Object.entries(sources).flatMap(([rel, text]) => {
+    if (rel === "github-work-source.ts") return [];
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|\s)\/\/.*$/gm, "$1");
+    const n = (code.match(WRITE) ?? []).length - (rel === "github/record-store.ts" ? 1 : 0);
+    return n > 0 ? [`src/${rel} writes issue progress directly (${n}); send it through writeProgress (src/work-source.ts)`] : [];
+  });
+}

@@ -39,7 +39,7 @@ import { unlinkedFixPremise } from "./implement.js";
 import { codeHost } from "../plugins/registry.js";
 import type { CodeHost } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
-import { emit, workSourceFor } from "../work-source.js";
+import { emit, workSourceFor, writeProgress } from "../work-source.js";
 import { gateAnswered, planStageStalls, releaseWaits } from "../stage-stalls.js";
 import type { StageOrDone } from "../lifecycle.js";
 
@@ -759,7 +759,7 @@ export async function tryUnstick(
       // A policy block: the card is labelled and told why, once; the question is not asked again until its reason changes.
       if (outcome.kind === "held") {
         if (c.issue > 0) {
-          try { await codeHost().holdBlocker(where, c.issue); } catch (err) { log.warn(`#${c.issue}: could not label it ${where.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
+          try { await writeProgress(where, itemOf(where, c.issue), { add: [where.github.blockedLabel] }, "policy block", log); } catch (err) { log.warn(`#${c.issue}: could not label it ${where.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`); }
           try {
             await (deps.comment ?? codeHost().commentOnIssue)(where, c.issue, [
               "**Foreman: stopped: Claude policy block**", "",
