@@ -333,7 +333,6 @@ export class Placement {
    * board user, so taking the row means releasing that user. The stage label
    * is best-effort: when the labels cannot be read the status still moves.
    */
-
   async move(id: string, to: PaperclipStepMove, held = false, liveOpen = false): Promise<boolean> {
     if (to === null || to === "waiting") return true;
     if (liveOpen && this.index.statusOwned(id)) return false; // a correction to match GitHub: its status owner's to make
@@ -350,20 +349,17 @@ export class Placement {
       if (to !== SESSION_STAGE[h.phase]) h.restore = to;
       return true;
     }
-    if (await this.runInFlight(id, to === "done" ? "done" : stageTarget(this.env.cfg, to, (to === "blocked" || to === "releaseParked") ? this.blockedOwner.get(id) : undefined).bucket)) {
+    const t = to === "done" ? null : stageTarget(this.env.cfg, to, (to === "blocked" || to === "releaseParked") ? this.blockedOwner.get(id) : undefined);
+    const bucket: Bucket = t?.bucket ?? "done";
+    if (await this.runInFlight(id, bucket)) {
       this.deferredMoves.set(id, to);
       return false;
     }
     this.deferredMoves.delete(id);
-    let bucket: Bucket;
     let holder: Record<string, unknown> = {};
-    let label: string | null = null;
     // Done is a closed issue's, and nobody's (Foreman #112): a released card left on its holder.
-    if (to === "done") { bucket = "done"; holder = { assigneeAgentId: null, assigneeUserId: null }; }
+    if (!t) holder = { assigneeAgentId: null, assigneeUserId: null };
     else {
-      const t = stageTarget(this.env.cfg, to, (to === "blocked" || to === "releaseParked") ? this.blockedOwner.get(id) : undefined);
-      bucket = t.bucket;
-      label = t.label;
       const person = to === "blocked" ? this.personHolds.get(id) : undefined;
       if (person) holder = { assigneeAgentId: null, assigneeUserId: person };
       else if (t.agentId) holder = { assigneeAgentId: t.agentId, assigneeUserId: null };
@@ -374,7 +370,7 @@ export class Placement {
         holder.unblockDescriptor = { owner: t.agentId && !person ? { agentId: t.agentId } : "board", action };
       }
     }
-    const labelIds = await this.labelIdsFor(id, label);
+    const labelIds = await this.labelIdsFor(id, t?.label ?? null);
     const ok = await this.patch(id, { status: this.env.statusName(bucket), ...holder, ...(labelIds ? { labelIds } : {}) });
     if (ok) {
       this.index.rowState.set(id, `status:${this.env.statusName(bucket)}`);
@@ -383,12 +379,7 @@ export class Placement {
       if (to !== "done") this.rowStage.set(id, to);
       if ("assigneeAgentId" in holder) this.index.setHolder(id, holder.assigneeAgentId as string | null, holder.assigneeUserId as string | null);
       if (to === "done") this.index.markClosed(id);
-      if (bucket !== "blocked") {
-        this.blockedReason.delete(id);
-        this.blockedOwner.delete(id);
-        this.rulingHeld.delete(id);
-        this.restoredBlocks.delete(id);
-      }
+      if (bucket !== "blocked") for (const held of [this.blockedReason, this.blockedOwner, this.rulingHeld, this.restoredBlocks]) held.delete(id);
       this.persistBlock(id);
     }
     return ok;
@@ -487,10 +478,7 @@ export class Placement {
     if (this.index.statusOwned(id)) key = undefined;
     const ids = await this.stageLabels();
     if (!ids) return null;
-    if (!this.issueLabelId) {
-      const f = await this.env.safeCall("ensure issue label", () => ensureIssueLabel(this.env.client));
-      if (f.ok) this.issueLabelId = f.value;
-    }
+    await this.issueLabel();
     const row = await this.env.safeCall("read task", () => this.env.client.getIssue(id), id);
     if (!row.ok) return null;
     const current = Array.isArray(row.value?.labelIds) ? row.value.labelIds : [];
@@ -549,15 +537,27 @@ export class Placement {
     return carried.length !== want.length || !want.every((id) => carried.includes(id));
   }
 
+  /** The company's `issue` label id, ensured once; undefined when it cannot be read. */
+  private async issueLabel(): Promise<string | undefined> {
+    if (this.issueLabelId) return this.issueLabelId;
+    const f = await this.env.safeCall("ensure issue label", () => ensureIssueLabel(this.env.client));
+    return f.ok ? (this.issueLabelId = f.value) : undefined;
+  }
+
+  /** The labels a card whose status another system owns is created with: `stage`'s and the issue label; null when they cannot be read. */
+  async creationLabels(stage: PaperclipStage | "done" | null): Promise<string[] | null> {
+    const ids = await this.stageLabels(), issue = await this.issueLabel();
+    const key = stage === null || stage === "done" ? null : stageTarget(this.env.cfg, stage).label;
+    const want = key === null ? [issue] : [ids?.get(key), issue];
+    return ids && want.every((x) => x !== undefined) ? (want as string[]) : null;
+  }
+
   /** True when the card is not yet known to carry the issue label (so a sync should write it). */
   async needsIssueLabel(id: string, have: RowContent | undefined): Promise<boolean> {
     if (this.issueLabelled.has(id)) return false;
-    if (!this.issueLabelId) {
-      const f = await this.env.safeCall("ensure issue label", () => ensureIssueLabel(this.env.client));
-      if (!f.ok || !f.value) return false;
-      this.issueLabelId = f.value;
-    }
-    if (have?.labelIds?.includes(this.issueLabelId)) {
+    const issue = await this.issueLabel();
+    if (!issue) return false;
+    if (have?.labelIds?.includes(issue)) {
       this.issueLabelled.add(id);
       return false;
     }

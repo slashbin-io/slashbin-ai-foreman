@@ -28,9 +28,9 @@ export interface IndexPort {
   warm(...repos: string[]): Promise<void>;
   warmEvent(event: WorkEvent): Promise<void>;
   mirroredKey(key: string): boolean;
-  resolve(item: WorkItem, create: boolean): Promise<string | null>;
+  resolve(item: WorkItem, create: PaperclipStage | false): Promise<string | null>;
   defaultContent(item: WorkItem): CardContent;
-  createTask(item: WorkItem, content: CardContent): Promise<string | null>;
+  createTask(item: WorkItem, content: CardContent, stage: PaperclipStage | "done" | null): Promise<string | null>;
   ensureRepo(repo: string, fresh?: boolean): Promise<boolean>;
   retireDuplicates(): Promise<void>;
   forget(id: string): void;

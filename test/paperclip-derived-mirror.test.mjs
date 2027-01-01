@@ -230,15 +230,15 @@ test("foreman#199: createTask is find-or-create by issue identity, checked again
   const { mirror } = mirrorOn(fake, OWNED);
   const index = mirror.cardIndex;
   const content = index.defaultContent(item);
-  const one = await index.createTask(item, content);
-  const two = await index.createTask(item, content);
+  const one = await index.createTask(item, content, null);
+  const two = await index.createTask(item, content, null);
   assert.ok(one);
   assert.equal(two, one, "the second ask finds the card the first made");
   assert.equal(fake.rows.length, 1);
   // A card another writer made is the card, too: found by a fresh read, not created over.
   const other = fakePaperclip([{ id: "made-elsewhere", title: "t", status: "todo", description: "source: example/r#7" }]);
   const m2 = mirrorOn(other, OWNED).mirror;
-  assert.equal(await m2.cardIndex.createTask(item, m2.cardIndex.defaultContent(item)), "made-elsewhere");
+  assert.equal(await m2.cardIndex.createTask(item, m2.cardIndex.defaultContent(item), null), "made-elsewhere");
   assert.equal(other.rows.length, 1);
 });
 
@@ -399,4 +399,79 @@ test("EM#2088: the operator hold outranks GitHub moving on: snapshot, a restarte
   assert.equal(await placement.holdOutranksLive("r7", "merged"), false, "read live: the label off, the event may move it");
   await onSnap(mirrorOn(fake, HOLD).mirror, "example/r", snap(merged), logger());
   assert.notEqual(fake.rows[0].status, "blocked");
+});
+
+// --- a repo whose card status another system owns (foreman#570) ---
+const LISTED = { statusOwnedElsewhere: ["example/r"] };
+const BOARD = paperclipBoardDefaults();
+const labelNames = (fake, ids = []) => ids.map((id) => fake.labels.find((l) => l.id === id)?.name).sort();
+const creates = (fake) => fake.calls.filter((c) => c.method === "POST" && c.path.endsWith("/issues")).map((c) => c.body);
+/** What a card created at `stage` is labelled: its stage's label, when the board gives it one, and the issue label. */
+const bornWith = (stage) => [...(BOARD.board[stage]?.label ? [BOARD.stageLabels[BOARD.board[stage].label].name] : []), "issue"].sort();
+
+test("foreman#570: a snapshot creates a listed repo's card with its stage label, at every stage, and never restages it", async () => {
+  for (const extra of [{}, OWNED]) for (const stage of Object.keys(BOARD.board)) {
+    const fake = fakePaperclip([]);
+    const { mirror, log } = mirrorOn(fake, { ...LISTED, ...extra });
+    const at = (s) => mirror.onSnapshot("example/r", [{ item, stage: s, detail: "d" }], log, { states: allOpen, ...(extra.ownsCards ? { cards: [card(7, { stage: s })] } : {}) });
+    await at(stage);
+    const why = `${stage}, ownsCards ${!!extra.ownsCards}`;
+    assert.equal(creates(fake).length, 1, why);
+    assert.deepEqual(labelNames(fake, creates(fake)[0].labelIds), bornWith(stage), why);
+    await at(stage === "merged" ? "inReview" : "merged");
+    assert.deepEqual(labelNames(fake, fake.rows[0].labelIds), bornWith(stage), `${why}: the owner restages it, not the mirror`);
+    assert.deepEqual(statusPatches(fake).filter((c) => !c.body.comment), [], why);
+  }
+});
+
+test("foreman#570: a listed repo's unapproved card is created with the issue label alone", async () => {
+  const fake = fakePaperclip([]);
+  const { mirror, log } = mirrorOn(fake, { ...LISTED, ...OWNED });
+  await mirror.onSnapshot("example/r", [], log, { states: allOpen, cards: [card(7)] });
+  assert.equal(creates(fake).length, 1);
+  assert.deepEqual(labelNames(fake, creates(fake)[0].labelIds), ["issue"]);
+});
+
+test("foreman#570: an event creates a listed repo's card with its stage label", async () => {
+  for (const [event, stage] of [
+    [{ kind: "claim", item }, "implementing"],
+    [{ kind: "escalated", item, reason: "needs a ruling", ruling: true }, "needsRuling"],
+  ]) {
+    const fake = fakePaperclip([]);
+    const { mirror, log } = mirrorOn(fake, LISTED);
+    await mirror.onEvent(event, log);
+    assert.equal(creates(fake).length, 1, event.kind);
+    assert.deepEqual(labelNames(fake, creates(fake)[0].labelIds), bornWith(stage), event.kind);
+  }
+});
+
+test("foreman#570: with the labels unread a listed repo's card is not created, and the next snapshot creates it labelled", async () => {
+  const fake = fakePaperclip([]);
+  const { fetch } = fake;
+  let down = true;
+  fake.fetch = async (url, init) => (down && new URL(url).pathname.endsWith("/labels") ? new Response("{}", { status: 500 }) : fetch(url, init));
+  const { mirror, log } = mirrorOn(fake, LISTED);
+  const snapshot = () => mirror.onSnapshot("example/r", [{ item, stage: "inReview", detail: "d" }], log, { states: allOpen });
+  await snapshot();
+  assert.equal(creates(fake).length, 0);
+  down = false;
+  await snapshot();
+  assert.deepEqual(creates(fake).map((b) => labelNames(fake, b.labelIds)), [bornWith("inReview")]);
+});
+
+test("foreman#570: a repo not listed is created with no labels in the create, as before", async () => {
+  const fake = fakePaperclip([]);
+  const { mirror, log } = mirrorOn(fake, { statusOwnedElsewhere: ["example/other"] });
+  await mirror.onEvent({ kind: "claim", item }, log);
+  assert.deepEqual(creates(fake).map((b) => "labelIds" in b), [false]);
+});
+
+test("foreman#570: closing a listed repo's issue never says its card moved", async () => {
+  for (const state of ["completed", "not_planned"]) for (const listed of [false, true]) {
+    const fake = fakePaperclip([ownedRow("in_review")]);
+    const { mirror, log } = mirrorOn(fake, listed ? LISTED : {});
+    await mirror.onSnapshot("example/r", [], log, { states: allOpen, closed: [card(7, { state })] });
+    assert.equal(log.lines.filter(([, m]) => /card in_review → /.test(m)).length, listed ? 0 : 1, `${state}, listed ${listed}`);
+    assert.equal(fake.rows[0].status, listed ? "in_review" : state === "completed" ? "done" : "cancelled", `${state}, listed ${listed}`);
+  }
 });

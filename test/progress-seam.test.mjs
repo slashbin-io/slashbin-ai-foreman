@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { startGitHubWorkSource } from "./agent-plugins.mjs";
 import { CardIndex } from "../dist/paperclip/card-index.js";
+import { activeWorkSource } from "../dist/plugins/registry.js";
 import { addObserver, drainObservers, emit, writeProgress } from "../dist/work-source.js";
 
 const repo = { name: "r", githubRepo: "o/r", repoPath: tmpdir(), github: { blockedLabel: "blocked" } };
@@ -76,13 +77,28 @@ test("emit gives progress to the work source and to no observer", async () => {
   assert.equal(readFileSync(calls, "utf8"), `${ADD}\n`);
 });
 
+test("writeProgress goes through emit, which records a progress event once, without a runtime", async () => {
+  const source = activeWorkSource(), { record } = source, heard = [], observed = [];
+  addObserver({ onEvent: (e) => { observed.push(e.kind); } });
+  source.record = async (e) => { heard.push(e); return true; };
+  try {
+    await writeProgress(repo, item, { add: ["a"] }, "why", logger);
+    await drainObservers();
+  } finally { source.record = record; }
+  assert.deepEqual(heard, [{ kind: "progress", item, add: ["a"], remove: [], close: null, reopen: false, reason: "why" }]);
+  assert.deepEqual(observed, []);
+  const body = readFileSync(new URL("../src/work-source.ts", import.meta.url), "utf8").split("export async function writeProgress")[1].split("\n}")[0];
+  assert.match(body, /await emit\(/);
+  assert.doesNotMatch(body, /\.record\(/);
+});
+
 function index(statusOwnedElsewhere, row = { status: "blocked" }) {
   const lines = [];
   const env = {
     cfg: { statusOwnedElsewhere }, log: (_l, m) => lines.push(m),
     client: { getIssue: async () => row }, safeCall: async (_w, fn) => ({ ok: true, value: await fn() }),
   };
-  const cards = new CardIndex(env);
+  const cards = new CardIndex(env, async () => []);
   cards.rowRepo.set("card-1", "o/r");
   return { cards, lines };
 }

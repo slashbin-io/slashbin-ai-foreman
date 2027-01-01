@@ -154,7 +154,7 @@ export class PaperclipMirror implements WorkObserver {
     identity?: RepoIdentity,
   ) {
     this.env = new PaperclipEnv(client, cfg, secrets, logger, { ...DEFAULT_HANDOFF_LABELS, ...labels }, identity);
-    this.cardIndex = new CardIndex(this.env);
+    this.cardIndex = new CardIndex(this.env, (stage) => this.placement.creationLabels(stage));
     this.lease = new SessionLease(this.env, (id, to) => this.placement.move(id, to));
     this.placement = new Placement(this.env, blockStore, this.cardIndex, this.lease.holds, (id, target) => this.lease.runInFlight(id, target));
     this.notes = new ThreadNotes(this.env, this.cardIndex, this.placement, this.lease, this.lease.holds, this.retrying);
@@ -182,7 +182,7 @@ export class PaperclipMirror implements WorkObserver {
 
   private ensureBlocks(): Promise<boolean> { return this.placement.ensureBlocks(); }
   private ensureRepo(repo: string, fresh = false): Promise<boolean> { return this.cardIndex.ensureRepo(repo, fresh); }
-  private resolve(item: WorkItem, create: boolean): Promise<string | null> { return this.cardIndex.resolve(item, create); }
+  private resolve(item: WorkItem, create: PaperclipStage | false): Promise<string | null> { return this.cardIndex.resolve(item, create); }
   private terminal(id: string): boolean { return this.cardIndex.terminal(id); }
   private isClosedCard(id: string): boolean { return this.cardIndex.isClosedCard(id); }
   private setHolder(id: string, agentId: string | null): void { this.cardIndex.setHolder(id, agentId); }
@@ -259,9 +259,9 @@ export class PaperclipMirror implements WorkObserver {
 
   async onClaim(item: WorkItem, _repoConfig?: unknown, _logger?: Logger): Promise<void> {
     this.building = item;
-    const id = await this.resolve(item, true);
-    if (!id) return;
     const step = PAPERCLIP_STEPS.claim;
+    const id = await this.resolve(item, step.stage);
+    if (!id) return;
     await this.move(id, step.stage);
     // A second claim before any state change is the same work, retried after a
     // failed attempt: say so once, rather than "picked up" twice.
@@ -325,7 +325,7 @@ export class PaperclipMirror implements WorkObserver {
     // only when its last read is old: resolve(create) forces a fresh scan per call, quadratic over a
     // queue of held issues.
     let id = await this.resolve(item, false);
-    if (!id && step === PAPERCLIP_STEPS.escalated) id = await this.cardIndex.createTask(item, this.cardIndex.defaultContent(item));
+    if (!id && step === PAPERCLIP_STEPS.escalated) id = await this.cardIndex.createTask(item, this.cardIndex.defaultContent(item), step.stage);
     if (!id || this.closedCards.has(id)) return;
     const text = fill(step.note, { reason: this.clean(reason) });
     this.blockedReason.set(id, text);

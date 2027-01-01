@@ -22,8 +22,9 @@
 import type { WorkEvent, WorkItem } from "../adapters.js";
 import { BACKLOG_STATUS, FOREMAN_BLOCKED_PREFIX } from "./board.js";
 import type { PaperclipIssue } from "./client.js";
+import type { PaperclipStage } from "./config.js";
 import type { PaperclipEnv } from "./env.js";
-import { fill, PAPERCLIP_CREATE_STATUS, PAPERCLIP_TASK_TITLE_FORMAT, INDEX_TTL_MS, type Duplicate, type RowContent } from "./steps.js";
+import { fill, PAPERCLIP_CREATE_STATUS, PAPERCLIP_TASK_TITLE_FORMAT, INDEX_TTL_MS, type CardContent, type Duplicate, type RowContent } from "./steps.js";
 
 /** At most this many registry lookups in flight at once. */
 export const REGISTRY_CONCURRENCY = 4;
@@ -120,7 +121,11 @@ export class CardIndex {
   /** The Unplaced project's id, or the lookup in flight; cleared when it finds none or an ambiguous set. */
   private unplacedLookup: Promise<string | null> | null = null;
 
-  constructor(private readonly env: PaperclipEnv) {}
+  constructor(
+    private readonly env: PaperclipEnv,
+    /** The labels a card whose status another system owns is created with, its stage's among them; null when unread (placement owns the label ids). */
+    private readonly creationLabels: (stage: PaperclipStage | "done" | null) => Promise<string[] | null>,
+  ) {}
 
   /** Whether `event` is about a repo `repos` mirrors. Daemon-wide events (back-off) always are. */
   mirrors(event: WorkEvent): boolean {
@@ -148,9 +153,11 @@ export class CardIndex {
 
   private readonly saidOwned = new Set<string>();
 
+  private ownedElsewhere(key: string): boolean { return (this.env.cfg.statusOwnedElsewhere ?? []).some((r) => this.keyNow(r) === key); }
+
   /** Whether another system owns card `id`'s status (`statusOwnedElsewhere`), by its repo's current identity; says so once per card. */
   statusOwned(id: string, key = this.rowRepo.get(id)): boolean {
-    if (!key || !(this.env.cfg.statusOwnedElsewhere ?? []).some((r) => this.keyNow(r) === key)) return false;
+    if (!key || !this.ownedElsewhere(key)) return false;
     if (!this.saidOwned.has(id)) {
       this.saidOwned.add(id);
       this.env.log("info", `Paperclip mirror: card ${id} (${key}): status owned by slashbin-one`);
@@ -294,17 +301,17 @@ export class CardIndex {
 
   /**
    * The task id for `item`. A cache miss reads the item's repo; a lookup that
-   * may create always reads it fresh, so a row another writer added since the
+   * may create (`create`: the stage it would be created at) always reads it fresh, so a row another writer added since the
    * last read is adopted rather than duplicated. Null when Paperclip failed, or
    * when there is no card in play and `create` is false.
    */
-  async resolve(item: WorkItem, create: boolean): Promise<string | null> {
+  async resolve(item: WorkItem, create: PaperclipStage | false): Promise<string | null> {
     const key = await this.indexKey(item);
     if (!key) return null;
     const cached = this.taskUuidCache.get(key);
     if (cached) return cached;
 
-    if (!(await this.ensureRepo(item.repo, create))) return null;
+    if (!(await this.ensureRepo(item.repo, create !== false))) return null;
 
     const found = this.index.get(key);
     if (found) {
@@ -312,7 +319,7 @@ export class CardIndex {
       return found;
     }
     if (!create) return null;
-    return this.createTask(item, this.defaultContent(item));
+    return this.createTask(item, this.defaultContent(item), create);
   }
 
   /** What a task the Foreman creates for `item` says, outside `ownsCards`. */
@@ -325,8 +332,11 @@ export class CardIndex {
     };
   }
 
-  /** Create `item`'s task, filed where every task the Foreman creates goes; its id, or null. */
-  async createTask(item: WorkItem, content: { title: string; description: string; status: string }): Promise<string | null> {
+  /**
+   * Create `item`'s task, filed where every task the Foreman creates goes; its id, or null. When another system owns its status,
+   * the stage label goes in the same write (no later one may set it); labels unread, nothing is created until the next snapshot.
+   */
+  async createTask(item: WorkItem, content: CardContent, stage: PaperclipStage | "done" | null): Promise<string | null> {
     // An explicit project wins; the Unplaced lookup files nothing until it finds one.
     const key = await this.indexKey(item);
     if (!key) return null;
@@ -349,8 +359,10 @@ export class CardIndex {
     const unplaced = !this.env.cfg.projectId && this.env.cfg.projects;
     const projectId = this.env.cfg.projectId ?? (unplaced ? await this.unplacedProjectId() : null);
     if (unplaced && !projectId) return null;
+    const labelIds = this.ownedElsewhere(this.keyNow(item.repo)) ? await this.creationLabels(stage) : undefined;
+    if (labelIds === null) return null;
     const made = await this.env.safeCall("create task", () =>
-      this.env.client.createIssue({ ...content, ...(projectId ? { projectId } : {}) }),
+      this.env.client.createIssue({ ...content, ...(projectId ? { projectId } : {}), ...(labelIds ? { labelIds } : {}) }),
     );
     if (!made.ok || !made.value?.id) return null;
     const id = made.value.id;
@@ -363,7 +375,7 @@ export class CardIndex {
     this.rowRepo.set(id, repoKey);
     this.rowNumber.set(id, item.issueNumber);
     this.rowState.set(id, `status:${content.status}`);
-    this.rowContent.set(id, { title: content.title, description: content.description, assigneeAgentId: null, assigneeUserId: null });
+    this.rowContent.set(id, { title: content.title, description: content.description, assigneeAgentId: null, assigneeUserId: null, ...(labelIds ? { labelIds } : {}) });
     return id;
   }
 
