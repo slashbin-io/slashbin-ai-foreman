@@ -184,6 +184,24 @@ test("nothing beside or inside a secret changes how it is read, whatever its let
   assert.deepEqual(out.slice(0, 20), [], `${out.length} of ${cases} got out`);
 });
 
+test("no known value hides a secret nobody listed: what is withheld with nothing known is withheld whatever is known", () => {
+  const words = "woodland-bridge-morning", run = ["Qm4", "Zt8", "Lw2", "Vx6", "Kd9", "Rb3", "Hn7", "Pc5"].join("");
+  const SHAPED = {
+    assignment: `password=${words}`, "in a longer name": `DB_PASSWORD: ${words}`, "in JSON": `{"apiKey": "${words}"}`, "client secret": `client_secret = '${words}'`, scheme: `Authorization: Bearer ${words}`, basic: `Basic ${words}`,
+    address: `postgres://app:${words}@host/db`, "vendor, one": `ghp_${"a1b2".repeat(6)}`, "vendor, two": `sk-ant-${"a1b2".repeat(6)}`, "vendor, three": `xoxb-${"1234".repeat(4)}`, "vendor, four": `AKIA${"AB12".repeat(4)}`,
+    "signed token": ["eyJ" + "hbGciOiJub25l", "eyJ" + "zdWIiOiJtYWRl", "c2lnbmF0dXJl"].join("."), "private key": `${"-".repeat(5)}BEGIN PRIVATE ${"KEY"}${"-".repeat(5)}\n${words}`, run, "hex run": "0a1b2c3d".repeat(6), "hex dump": `00000000: ${"7761 6c6b ".repeat(4)} walk`,
+  };
+  const secret = { withheld: "secret-shape" }, out = [];
+  let cases = 0;
+  for (const [kind, shaped] of Object.entries(SHAPED)) for (const shown of [shaped, `\x1b${shaped}`, `\x1b[31m${shaped}\x1b[0m`]) {
+    const text = `before\n${shown} after`;
+    assert.deepEqual(new SecretRemover([]).check(text), secret, `${kind}, nothing known: ${JSON.stringify(shown)}`);
+    for (const n of [4, 5, 6, 8, 12]) for (let i = 0; i + n <= shaped.length; i++) { cases++; if (new SecretRemover([shaped.slice(i, i + n)]).check(text).text !== undefined) out.push(`${kind}: ${shaped.slice(i, i + n)}`); }
+  }
+  assert.ok(cases > 5_000, `${cases} cases`);
+  assert.deepEqual(out.slice(0, 20), [], `${out.length} of ${cases} got out`);
+});
+
 test("coloured and ordinary output still goes, and codes nested without end do not", () => {
   const r = new SecretRemover(["k9Tx", "a?bc", "--ci", LOWER]);
   assert.deepEqual(r.check("\x1b[32m✔\x1b[0m 12 tests passed (3 files), run a b c"), { text: "✔ 12 tests passed (3 files), run a b c" });
