@@ -5,7 +5,7 @@ import type { AgentConfig, RepoConfig } from "../config.js";
 import { roleFor } from "../plugins/registry.js";
 import type { Logger } from "../logger.js";
 import { HUMAN_LANE_LABEL, type Relation, type SessionEvent, type SessionReport } from "../adapters.js";
-import { selectWork, heldWork, emit, advance, wantsSessionReports, workSourceFor } from "../work-source.js";
+import { selectWork, heldWork, emit, advance, wantsSessionReports, workSourceFor, writeProgress } from "../work-source.js";
 import { isApprovedUnbuilt } from "../lifecycle.js";
 import { implementApprovedIssues } from "./implement-workflow.js";
 import { preflightBeforeReview } from "./preflight-gate.js";
@@ -321,11 +321,11 @@ async function tellDependents(rt: ForemanRuntime, issues: number[], reason: stri
         continue;
       }
       const entry = record.skipped;
-      const { told, failed, open } = await codeHost().announceDeadBlocker(repoConfig, n, reason, entry?.deadBlockerTold ?? []);
+      const { told, failed, open } = await codeHost().announceDeadBlocker(repoConfig, n, reason, repoLogger, entry?.deadBlockerTold ?? []);
       // The stopped issue is held visibly whether or not anything waits on it: with no
       // dependents it was held only by the Foreman's state, `approved` and unlabelled, and
       // showed Blocked on the board alone (events_receiver#553, 2026-10-26).
-      await codeHost().holdBlocker(repoConfig, n);
+      await writeProgress(repoConfig, itemOf(repoConfig, n), { add: [repoConfig.github.blockedLabel] }, "its build stopped", repoLogger);
       if (open.length === 0) continue;
       for (const f of failed) repoLogger.warn(`Could not tell dependent ${f.ref} that #${n} is dead: ${f.error}`);
       // "Told" (comment + label) and "escalated" (an EM handoff on record) are kept
@@ -993,7 +993,7 @@ async function buildPass(
         // A dependency-batch issue is more than the issue: its Dependabot PRs are retired and the batch's outcome
         // recorded, or the sweep files the same batch again. Generic close below stays generic (foreman#230).
         await resolveLandedDependencyBatch(rt, repoConfig, n, reason, repoLogger);
-        await codeHost().closeAlreadyLanded(repoConfig, n, reason);
+        await codeHost().closeAlreadyLanded(repoConfig, n, reason, repoLogger);
         await rt.records.updateIssueRecord(repoConfig, n, (d) => { delete d.skipped; });
         rt.memory.failureCount.set(repoName, 0);
         rt.memory.lastFailureReason.delete(repoName);

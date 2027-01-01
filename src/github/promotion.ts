@@ -143,34 +143,6 @@ export async function countBranchDiffFiles(
   }
 }
 
-/**
- * Strip the `ready for prod release` label from issues once a promotion PR
- * has been created for them. Prevents a race with the EM verification script:
- * after a promotion PR merges, the Foreman's next poll would otherwise still
- * see the label (EM strips it only at close time, 1-2 min later) and create
- * a phantom follow-up promotion PR.
- */
-export async function stripReadyForProdLabel(
-  repo: string,
-  issueNumbers: number[],
-  cwd: string,
-  labels: LifecycleLabels,
-  logger: Logger,
-): Promise<void> {
-  for (const num of issueNumbers) {
-    try {
-      await ghAsync([
-        "issue", "edit", String(num),
-        "--repo", repo,
-        "--remove-label", labels.readyForProd,
-      ], cwd);
-      logger.info(`Stripped "${labels.readyForProd}" from #${num} — promotion PR owns it now`);
-    } catch (err) {
-      logger.warn(`Failed to strip "${labels.readyForProd}" from #${num}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-}
-
 export async function createPromotionPR(
   repo: string,
   productionBranch: string,

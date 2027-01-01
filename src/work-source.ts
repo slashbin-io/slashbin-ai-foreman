@@ -204,8 +204,17 @@ export async function emit(rt: ForemanRuntime, event: WorkEvent, repoConfig: Rep
   const recorded = repoConfig && !(event.kind === "transition" && event.observed)
     ? await workSourceFor(repoConfig).record(event, repoConfig, logger)
     : false;
-  enqueue(event, logger);
+  if (event.kind !== "progress") enqueue(event, logger);
   return recorded;
+}
+
+/** What one progress change does to an item; everything left out stays as it is. */
+export type ProgressChange = Partial<Pick<Extract<WorkEvent, { kind: "progress" }>, "add" | "remove" | "close" | "reopen">>;
+
+/** Send one item's whole progress change to the work source. Throws when it was not recorded, so each caller keeps its own failure path. */
+export async function writeProgress(repoConfig: RepoConfig, item: WorkItem, change: ProgressChange, reason: string, logger: Logger): Promise<void> {
+  const event: WorkEvent = { kind: "progress", item, add: [], remove: [], close: null, reopen: false, ...change, reason };
+  if (!(await workSourceFor(repoConfig).record(event, repoConfig, logger))) throw new Error(`${item.repo}#${item.issueNumber}: the work source did not record the change (${reason})`);
 }
 
 /**

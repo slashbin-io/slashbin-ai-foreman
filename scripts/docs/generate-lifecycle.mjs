@@ -52,6 +52,7 @@ STAGE_MARK.done = ["closed", ...(STAGE_MARK.done ?? [])];
 const EVENTS = {
   claim: "The Foreman took the item for an implement session.",
   transition: "A lifecycle move (the table below). `observed: true` when an AI session already wrote the labels itself and the Foreman is only reporting what it saw: the work source does not write again.",
+  progress: "The Foreman changes an item's labels or open state outside a lifecycle move (a hold, a release, a close). The work source makes the whole change; observers are not told.",
   prLink: "The item's PR was opened.",
   blocked: "The Foreman stopped and needs a person (the reason says why).",
   verifyWaiting: "Dev verification waits on something that clears by itself and resumes on its own; no person is needed.",
@@ -319,7 +320,7 @@ out(
   "",
   "## Events",
   "",
-  "The full `WorkEvent` contract (`src/adapters.ts`). Only `transition` writes to the work source.",
+  "The full `WorkEvent` contract (`src/adapters.ts`). Only `transition` and `progress` write to the work source.",
   "",
   "| Event | Meaning |",
   "|---|---|",

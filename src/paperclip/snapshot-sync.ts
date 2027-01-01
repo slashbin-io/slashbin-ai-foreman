@@ -339,7 +339,7 @@ export class SnapshotSync {
     this.placement.clearBlock(id);
     // Moved to its terminal state: the card is done with, and never looked for again.
     this.index.forget(id);
-    if (state === `status:${target}`) return true;
+    if (state === `status:${target}` || this.index.statusOwned(id)) return true;
     logger.info(`Paperclip: ${item.repo}#${item.issueNumber} card ${state.startsWith("waiting\n") ? "waiting" : state.slice(7)} → ${target}: the issue is closed ${how} on GitHub`);
     return true;
   }

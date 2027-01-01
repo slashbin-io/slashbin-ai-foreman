@@ -69,7 +69,6 @@ export {
   getPrState,
   updatePromotionPR,
   countBranchDiffFiles,
-  stripReadyForProdLabel,
   createPromotionPR,
 } from "./github/promotion.js";
 export {
@@ -142,7 +141,5 @@ export {
   productionHead,
   tagPrefix,
   ensureReleaseTag,
-  addBlockedLabel,
-  removeBlockedLabel,
   addReleasePrIssues,
 } from "./github/release.js";

@@ -515,12 +515,12 @@ export interface CodeHost {
   mergedPromotionsMentioning(config: RepoConfig, num: number): Promise<{
     body: string;
 }[]>;
-  retireLabelledIssue(config: RepoConfig, issueNumber: number, label: string, comment: string, close: boolean): Promise<boolean>;
+  retireLabelledIssue(config: RepoConfig, issueNumber: number, label: string, comment: string, close: boolean, logger: Logger): Promise<boolean>;
   countCiBouncesSinceReview(config: RepoConfig, prNumber: number, reviewerLogin: string | undefined, logger: Logger): Promise<number>;
   getPRCheckVerdict(config: RepoConfig, prNumber: number, logger: Logger): Promise<CheckVerdict>;
 
   // Dead blockers.
-  announceDeadBlocker(config: RepoConfig, blocker: number, reason: string, already?: readonly string[]): Promise<{
+  announceDeadBlocker(config: RepoConfig, blocker: number, reason: string, logger: Logger, already?: readonly string[]): Promise<{
     told: Announced[];
     failed: {
         ref: string;
@@ -528,8 +528,7 @@ export interface CodeHost {
     }[];
     open: Announced[];
 }>;
-  closeAlreadyLanded(config: RepoConfig, num: number, reason: string): Promise<void>;
-  holdBlocker(config: RepoConfig, num: number): Promise<void>;
+  closeAlreadyLanded(config: RepoConfig, num: number, reason: string, logger: Logger): Promise<void>;
   isDeadBlockerReason(reason: string): boolean;
 
   // Dependency PRs and their batch issue.
@@ -599,7 +598,6 @@ export interface CodeHost {
   findOpenPromotionPR(repo: string, productionBranch: string, baseBranch: string, cwd: string, logger?: Logger): Promise<OpenPromotionPR | null>;
   findReadyForProdIssues(repo: string, cwd: string, labels: LifecycleLabels, logger: Logger): Promise<PromotionIssue[]>;
   getPrState(repo: string, prNumber: number, cwd: string, logger?: Logger): Promise<"OPEN" | "MERGED" | "CLOSED" | null>;
-  stripReadyForProdLabel(repo: string, issueNumbers: number[], cwd: string, labels: LifecycleLabels, logger: Logger): Promise<void>;
   updatePromotionPR(repo: string, prNumber: number, issues: PromotionIssue[], cwd: string, conventions?: GithubConventions, unlinked?: ReleaseCarry["unlinked"]): Promise<boolean>;
 
   // Issue bodies.
@@ -640,7 +638,7 @@ export interface CodeHost {
    */
   checkDefectOf(config: RepoConfig, affected: readonly number[], checkId: string): Promise<{ repo: string; issue: number; closed: boolean } | null>;
   /** Label `issue` `shipped dark` and comment once: it rode release PR `pr` with `flag` off, enablement unsigned. */
-  markShippedDark(config: RepoConfig, issue: number, flag: string, pr: number, mergeSha?: string): Promise<void>;
+  markShippedDark(config: RepoConfig, issue: number, flag: string, pr: number, logger: Logger, mergeSha?: string): Promise<void>;
 
   // Release carry.
   adoptCarried(repoConfig: RepoConfig, authorized: ReadonlySet<number>, logger: Logger): Promise<ReleaseCarry>;
@@ -658,7 +656,6 @@ export interface CodeHost {
   // Release PRs, tags and holds.
   /** The heading of the comment the release stage leaves when it stops for a person. */
   readonly RELEASE_STOP_MARK: string;
-  addBlockedLabel(config: RepoConfig, num: number): Promise<void>;
   /** The SRE's pre-deploy diagnosis (verdict line and gap class, no URL) in the comment at `evidenceUrl`; null when unreadable. Throws on a failed read. */
   readPredeployDiagnosis(config: RepoConfig, pr: number, evidenceUrl: string | undefined): Promise<string | null>;
   /** True unless issue `num`'s `blocked` label is provably the release stage's own (a person's block is never retried). Throws on a failed read. */
@@ -695,7 +692,6 @@ export interface CodeHost {
     rows?: import("./plugins/contract.js").IssueAcceptance[];
 } | null;
   recentMergedReleasePrs(config: RepoConfig, sinceIso?: string, limit?: number): Promise<ReleasePrView[]>;
-  removeBlockedLabel(config: RepoConfig, num: number): Promise<void>;
   closedNotPlannedBefore(config: RepoConfig, num: number, beforeMs: number): Promise<boolean>;
   viewIssue(config: RepoConfig, num: number): Promise<IssueView | null>;
   viewReleasePr(config: RepoConfig, pr: number): Promise<ReleasePrView>;

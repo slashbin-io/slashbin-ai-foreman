@@ -214,8 +214,27 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
   }
 
   async record(event: WorkEvent, repoConfig: RepoConfig, logger: Logger): Promise<boolean> {
+    if (event.kind === "progress") return await this.recordProgress(event, repoConfig, logger);
     if (event.kind !== "transition") return false;
     return LABEL_WRITE[event.move](this, repoConfig, event.item.issueNumber, logger);
+  }
+
+  /** Additions, then the close or reopen, then removals; stops at the first refusal, so what is left shows the change unfinished. */
+  private async recordProgress(event: Extract<WorkEvent, { kind: "progress" }>, repoConfig: RepoConfig, logger: Logger): Promise<boolean> {
+    const at = [String(event.item.issueNumber), "--repo", event.item.repo];
+    const steps: string[][] = [];
+    if (event.add.length > 0) steps.push(["issue", "edit", ...at, "--add-label", event.add.join(",")]);
+    if (event.close) steps.push(["issue", "close", ...at, "--reason", event.close === "completed" ? "completed" : "not planned"]);
+    else if (event.reopen) steps.push(["issue", "reopen", ...at]);
+    if (event.remove.length > 0) steps.push(["issue", "edit", ...at, "--remove-label", event.remove.join(",")]);
+    try {
+      for (const args of steps) await ghAsync(args, repoConfig.repoPath);
+      logger.info(`progress recorded: ${event.item.repo}#${event.item.issueNumber}: ${event.reason}`);
+      return true;
+    } catch (err) {
+      logger.warn(`${event.item.repo}#${event.item.issueNumber}: ${event.reason}: not recorded: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
   }
 
   /**

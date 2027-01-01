@@ -270,8 +270,8 @@ export async function runAwaitingEvidenceExpiry(repoConfig: RepoConfig, config: 
       fileFollowUp: async (input) => plugin?.fileVerifyFollowUp
         ? await plugin.fileVerifyFollowUp(repoConfig, config, input, logger)
         : { kind: "failed", detail: "no plugin files follow-ups" },
-      closeCard: (n, c) => host.retireLabelledIssue(repoConfig, n, AWAITING_EVIDENCE_LABEL, c, true),
-      releaseCard: (n, c) => host.retireLabelledIssue(repoConfig, n, AWAITING_EVIDENCE_LABEL, c, false),
+      closeCard: (n, c) => host.retireLabelledIssue(repoConfig, n, AWAITING_EVIDENCE_LABEL, c, true, logger),
+      releaseCard: (n, c) => host.retireLabelledIssue(repoConfig, n, AWAITING_EVIDENCE_LABEL, c, false, logger),
     }, logger);
     const n = res.closed.length + res.followedUp.length;
     if (n > 0 || res.kept.length > 0) logger.info(`\`${AWAITING_EVIDENCE_LABEL}\` expiry: closed ${res.closed.join(",") || "none"}, followed up ${res.followedUp.join(",") || "none"}, kept ${res.kept.join(",") || "none"}`);

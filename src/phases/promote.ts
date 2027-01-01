@@ -8,7 +8,7 @@
 
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
-import { emit, advance } from "../work-source.js";
+import { emit, advance, writeProgress } from "../work-source.js";
 import { fieldTable } from "../issue-records.js";
 import { releaseIssues } from "../release-tracker.js";
 import { STALL_CHECK_CYCLE_INTERVAL, itemOf, notifyOnce } from "./common.js";
@@ -511,7 +511,7 @@ export async function tryPromotion(
       `so their work is already in ${repoConfig.productionBranch}: ${nums.map((n) => `#${n}`).join(", ")}. ` +
       `Stripping the label (nothing left to promote). They remain open for EM outcome-verification + close.`,
     );
-    await codeHost().stripReadyForProdLabel(repoConfig.githubRepo, nums, repoConfig.repoPath, repoConfig.lifecycleLabels, promoLogger);
+    await dropGate(repoConfig, nums, promoLogger);
     // Confirmed in main: the promotion these issues were waiting for happened.
     await notifyOnce(rt, "promoted", repoConfig, nums, promoLogger);
     await emit(rt, { kind: "release", release: {
@@ -556,12 +556,25 @@ export async function tryPromotion(
     } else {
       // Strip the `ready for prod release` label now that the promotion PR
       // owns these issues, so the next cycle does not promote them again.
-      await codeHost().stripReadyForProdLabel(repoConfig.githubRepo, nums, repoConfig.repoPath, repoConfig.lifecycleLabels, promoLogger);
+      await dropGate(repoConfig, nums, promoLogger);
     }
     await notifyOnce(rt, "promoted", repoConfig, nums, promoLogger);
     return "promoted";
   } else {
     promoLogger.warn("Failed to create promotion PR");
     return null;
+  }
+}
+
+/** The promotion owns these issues now: take their production gate off, so the next cycle does not promote them again. A failure is logged and the next issue goes on. */
+async function dropGate(repoConfig: RepoConfig, nums: readonly number[], logger: Logger): Promise<void> {
+  const label = repoConfig.lifecycleLabels.readyForProd;
+  for (const n of nums) {
+    try {
+      await writeProgress(repoConfig, itemOf(repoConfig, n), { remove: [label] }, "its promotion owns it now", logger);
+      logger.info(`Stripped "${label}" from #${n} — promotion PR owns it now`);
+    } catch (err) {
+      logger.warn(`Failed to strip "${label}" from #${n}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }

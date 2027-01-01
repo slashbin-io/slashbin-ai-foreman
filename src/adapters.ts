@@ -262,6 +262,8 @@ export interface SnapshotItem {
  * the outcome label), so only observers hear of it.
  */
 export type WorkEvent =
+  /** One item's whole progress change: labels on, a close or reopen, labels off. For the work source only; no observer hears it. */
+  | { readonly kind: "progress"; readonly item: WorkItem; readonly add: readonly string[]; readonly remove: readonly string[]; readonly close: "completed" | "not_planned" | null; readonly reopen: boolean; readonly reason: string }
   | { readonly kind: "claim"; readonly item: WorkItem }
   | ({ readonly kind: "transition"; readonly item: WorkItem; readonly observed: boolean } & Readonly<Transition>)
   | { readonly kind: "prLink"; readonly item: WorkItem; readonly prUrl: string }

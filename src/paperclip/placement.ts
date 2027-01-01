@@ -336,6 +336,7 @@ export class Placement {
 
   async move(id: string, to: PaperclipStepMove, held = false, liveOpen = false): Promise<boolean> {
     if (to === null || to === "waiting") return true;
+    if (liveOpen && this.index.statusOwned(id)) return false; // a correction to match GitHub: its status owner's to make
     // Blocks unread, a card's hold is unknown: move nothing (fail closed); the next snapshot places the card.
     if (!(await this.ensureBlocks())) return false;
     // A closed issue's card is terminal; only its close moves it, and only a
@@ -483,6 +484,7 @@ export class Placement {
   }
 
   async labelIdsFor(id: string, key: string | null | undefined, customer?: readonly string[]): Promise<string[] | null> {
+    if (this.index.statusOwned(id)) key = undefined;
     const ids = await this.stageLabels();
     if (!ids) return null;
     if (!this.issueLabelId) {
@@ -567,10 +569,11 @@ export class Placement {
    * person's words, or no agent with that login); omitted = the Foreman, as every write is.
    */
   async patch(id: string, body: Record<string, unknown>, commentAuthor?: string | null): Promise<boolean> {
-    const r = await this.index.write(id, () => this.env.safeCall("update task", () => this.env.client.updateIssue(id, body, { commentAuthor }), id));
-    if (!r) return false;
-    if (r.ok && this.issueLabelId && Array.isArray(body.labelIds) && body.labelIds.includes(this.issueLabelId)) this.issueLabelled.add(id);
-    return r.ok;
+    const sent = await this.index.ownPart(id, body);
+    if (typeof sent === "boolean") return sent;
+    const r = await this.index.write(id, () => this.env.safeCall("update task", () => this.env.client.updateIssue(id, sent, { commentAuthor }), id));
+    if (r?.ok && this.issueLabelId && Array.isArray(sent.labelIds) && sent.labelIds.includes(this.issueLabelId)) this.issueLabelled.add(id);
+    return r?.ok ?? false;
   }
 
   /**
@@ -585,8 +588,7 @@ export class Placement {
     for (const [id, have] of this.index.rowContent) {
       if (left <= 0) return;
       const repo = this.index.rowRepo.get(id);
-      if (!repo || !this.index.servedRepos.has(repo) || dup.has(id)) continue;
-      if (!this.index.mirroredKey(repo)) continue;
+      if (!repo || !this.index.servedRepos.has(repo) || dup.has(id) || !this.index.mirroredKey(repo)) continue;
       if (!(await this.needsIssueLabel(id, have))) continue;
       const labelIds = await this.labelIdsFor(id, undefined);
       if (!labelIds) continue;

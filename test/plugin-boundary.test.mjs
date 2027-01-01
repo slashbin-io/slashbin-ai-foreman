@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkBoundary, connectorProblems, countViolations, ghSpawnProblems, isAgentPlugin, isPlugin, pluginImportsOf } from "./plugin-boundary-check.mjs";
+import { checkBoundary, connectorProblems, countViolations, ghSpawnProblems, progressWriteProblems, isAgentPlugin, isPlugin, pluginImportsOf } from "./plugin-boundary-check.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const src = join(root, "src");
@@ -146,4 +146,8 @@ test("ratchet: core spawning gh fails, whichever child_process call; src/github*
   assert.deepEqual(ghSpawnProblems({
     "session/runner.ts": '// execFileSync("gh", [])\n/* spawnSync("gh") */\nspawnSync("git", ["log"]); execFileSync("ghost"); spawn("claude", []);',
   }), []);
+});
+
+test("no file writes issue progress except the work source", () => {
+  assert.deepEqual(progressWriteProblems(Object.fromEntries(srcFiles().map((rel) => [rel, readFileSync(join(src, rel), "utf8")]))), []);
 });

@@ -23,6 +23,8 @@ export interface IndexPort {
   readonly servedRepos: Set<string>;
   duplicates: Duplicate[];
   keyNow(repo: string): string;
+  statusOwned(id: string): boolean;
+  ownPart(id: string, body: Record<string, unknown>): Promise<Record<string, unknown> | boolean>;
   warm(...repos: string[]): Promise<void>;
   warmEvent(event: WorkEvent): Promise<void>;
   mirroredKey(key: string): boolean;

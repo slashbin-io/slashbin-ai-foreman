@@ -6,7 +6,7 @@ import { gitResult } from "../git-exec.js";
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { SessionPr, SessionReport, WorkItem } from "../adapters.js";
-import { emit, advance, wantsSessionReports } from "../work-source.js";
+import { emit, advance, wantsSessionReports, writeProgress } from "../work-source.js";
 import { reviewMove } from "../lifecycle.js";
 import { parseReviewBody } from "../review-report.js";
 import type { ReviewTrailer, UpstreamLimit } from "../session/protocol.js";
@@ -26,7 +26,7 @@ export async function holdPolicyBlocked(repoConfig: RepoConfig, issueNumbers: Re
   const held: number[] = [];
   if (limit?.kind !== "policy_block") return held;
   for (const n of issueNumbers) {
-    try { await codeHost().holdBlocker(repoConfig, n); held.push(n); } catch (err) {
+    try { await writeProgress(repoConfig, itemOf(repoConfig, n), { add: [repoConfig.github.blockedLabel] }, "policy block", logger); held.push(n); } catch (err) {
       logger.warn(`#${n}: could not label it ${repoConfig.github.blockedLabel} after a policy block: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

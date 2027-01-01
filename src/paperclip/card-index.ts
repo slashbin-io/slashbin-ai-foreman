@@ -146,6 +146,32 @@ export class CardIndex {
     return !this.env.cfg.repos || this.env.cfg.repos.some((r) => this.keyNow(r) === key);
   }
 
+  private readonly saidOwned = new Set<string>();
+
+  /** Whether another system owns card `id`'s status (`statusOwnedElsewhere`), by its repo's current identity; says so once per card. */
+  statusOwned(id: string, key = this.rowRepo.get(id)): boolean {
+    if (!key || !(this.env.cfg.statusOwnedElsewhere ?? []).some((r) => this.keyNow(r) === key)) return false;
+    if (!this.saidOwned.has(id)) {
+      this.saidOwned.add(id);
+      this.env.log("info", `Paperclip mirror: card ${id} (${key}): status owned by slashbin-one`);
+    }
+    return true;
+  }
+
+  /**
+   * The part of a card update the Foreman may send: all of it, or, when another system owns the card's status, everything
+   * but its status and holder. A comment goes with the status the card already has, so posting it moves nothing.
+   * `true` = nothing left to send; `false` = that status could not be read, so send nothing.
+   */
+  async ownPart(id: string, body: Record<string, unknown>): Promise<Record<string, unknown> | boolean> {
+    if (!this.statusOwned(id)) return body;
+    const { status: _s, assigneeAgentId: _a, assigneeUserId: _u, unblockDescriptor: _d, ...rest } = body;
+    if (Object.keys(rest).length === 0) return true;
+    if (!rest.comment) return rest;
+    const row = await this.env.safeCall("read task", () => this.env.client.getIssue(id), id);
+    return row.ok && row.value?.status ? { ...rest, status: row.value.status } : false;
+  }
+
   /** `repo`'s identity key. Throws when the registry cannot answer; with no registry configured, the repo itself. */
   async keyFor(repo: string): Promise<string> {
     if (!this.env.identity) return repo;
@@ -503,7 +529,7 @@ export class CardIndex {
     let left = RETIRES_PER_PASS;
     for (const d of this.duplicates) {
       if (left-- <= 0) break; // the rest stay listed and retire on a later pass
-      if (!this.mirroredKey(d.repo)) continue;
+      if (!this.mirroredKey(d.repo) || this.statusOwned(d.id, d.repo)) continue;
       const tag = `[duplicate of ${d.winner}] `;
       // Marked first, so no new write is sent; then every write already sent is answered before the
       // cancel, so none can land after it (SLA-6373).

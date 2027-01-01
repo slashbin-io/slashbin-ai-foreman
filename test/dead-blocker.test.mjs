@@ -14,6 +14,7 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { agentSource, between } from "./source-text.mjs";
+import { startGitHubWorkSource } from "./agent-plugins.mjs";
 import {
   announceDeadBlocker, closeAlreadyLanded, isDeadBlockerReason, deadBlockerComment, dependentRef,
 } from "../dist/github/dead-blocker.js";
@@ -21,10 +22,12 @@ import { detectDeclaredLanded } from "../dist/session/protocol.js";
 import { prBlockingSkip } from "../dist/phases/implement.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const warned = [];
+const logger = { debug() {}, info() {}, error() {}, warn: (m) => warned.push(String(m)), child: () => logger };
 let tmp, calls, dependents, savedPath, savedToken;
 const cfg = { githubRepo: "o/gw", repoPath: tmp, baseBranch: "develop", github: { blockedLabel: "blocked" } };
 
-before(() => {
+before(async () => {
   tmp = mkdtempSync(join(tmpdir(), "foreman-deadblocker-"));
   const bin = join(tmp, "bin");
   mkdirSync(bin);
@@ -43,6 +46,7 @@ if (a[0] === "api" && a[1].endsWith("/dependencies/blocking")) process.stdout.wr
   savedToken = process.env.FOREMAN_GITHUB_TOKEN;
   process.env.FOREMAN_GITHUB_TOKEN = "test-placeholder";
   cfg.repoPath = tmp;
+  await startGitHubWorkSource();
 });
 after(() => {
   process.env.PATH = savedPath;
@@ -56,7 +60,7 @@ const dep = (number, state = "open", repo = "o/gw", ...labels) =>
 
 test("every open dependent is commented on and labelled blocked, naming the dead blocker", async () => {
   reset([dep(227), dep(300, "closed"), dep(9, "open", "o/other")]);
-  const r = await announceDeadBlocker(cfg, 222, "all 11 PRs fail npm ci");
+  const r = await announceDeadBlocker(cfg, 222, "all 11 PRs fail npm ci", logger);
   assert.deepEqual(r.told.map((t) => t.ref), ["#227", "o/other#9"]);
   assert.deepEqual(r.open.map((o) => o.ref), ["#227", "o/other#9"]);
   const c = made().filter((x) => x[0] === "issue");
@@ -71,7 +75,7 @@ test("every open dependent is commented on and labelled blocked, naming the dead
 
 test("a dependent already told is not told again; one already blocked is not relabelled", async () => {
   reset([dep(227), dep(228, "open", "o/gw", "blocked")]);
-  const r = await announceDeadBlocker(cfg, 222, "x", ["#227"]);
+  const r = await announceDeadBlocker(cfg, 222, "x", logger, ["#227"]);
   assert.deepEqual(r.told.map((t) => t.ref), ["#228"]);
   const c = made().filter((x) => x[0] === "issue");
   assert.ok(!c.some((x) => x[2] === "227"));
@@ -87,7 +91,7 @@ fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(a) + "\\n");
 if (a[0] === "api") process.stdout.write(fs.readFileSync(${JSON.stringify(dependents)}, "utf8"));
 else if (a[2] === "1") { process.stderr.write("boom"); process.exit(1); }
 `);
-  const r = await announceDeadBlocker(cfg, 222, "x");
+  const r = await announceDeadBlocker(cfg, 222, "x", logger);
   assert.deepEqual(r.told.map((t) => t.number), [2]);
   assert.equal(r.failed.length, 1);
   assert.equal(r.failed[0].ref, "#1");
@@ -95,12 +99,21 @@ else if (a[2] === "1") { process.stderr.write("boom"); process.exit(1); }
 
 test("closing an already-landed issue comments the evidence, then closes as completed", async () => {
   writeFileSync(calls, "");
-  await closeAlreadyLanded(cfg, 478, "all 16 PRs already on develop");
+  await closeAlreadyLanded(cfg, 478, "all 16 PRs already on develop", logger);
   const c = made();
   assert.equal(c[0][1], "comment");
   assert.match(c[0][c[0].indexOf("--body") + 1], /present on `develop`/);
   assert.deepEqual(c[1].slice(0, 2), ["issue", "close"]);
   assert.equal(c[1][c[1].indexOf("--reason") + 1], "completed");
+});
+
+test("a close GitHub refuses throws, and GitHub's own error text is logged", async () => {
+  writeFileSync(join(tmp, "bin", "gh"), `#!/usr/bin/env node
+if (process.argv[3] === "close") { process.stderr.write("HTTP 422: refused"); process.exit(1); }
+`);
+  warned.length = 0;
+  await assert.rejects(closeAlreadyLanded(cfg, 478, "on develop", logger), /did not record/);
+  assert.ok(warned.some((m) => m.includes("o/gw#478") && m.includes("HTTP 422: refused")), warned.join("\n"));
 });
 
 test("only a cause that will not clear by itself counts as a dead blocker", () => {
@@ -189,7 +202,7 @@ test("pending EM handoffs are delivered before the eligibility gate; a daemon re
 test("a skip with no dependents still labels the stopped issue blocked (events_receiver#553)", () => {
   const impl = readFileSync(join(root, "src/phases/implement.ts"), "utf-8");
   const body = impl.slice(impl.indexOf("async function tellDependents"), impl.indexOf("export async function deliverPendingHandoffs"));
-  const hold = body.indexOf("holdBlocker(repoConfig, n)");
+  const hold = body.indexOf("{ add: [repoConfig.github.blockedLabel] }");
   assert.ok(hold > 0, "the stopped issue is held");
   assert.ok(hold < body.indexOf("if (open.length === 0) continue"), "held before the no-dependents early exit");
 });
