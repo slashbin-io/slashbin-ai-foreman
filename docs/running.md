@@ -39,7 +39,9 @@ The CLI itself: `node dist/cli.js [--config <path>] [--repo <name>] [--once]`, a
 and exits 0 only once the new process logs `Daemon starting` (it waits up to 70 minutes,
 and refuses first if `origin/features` cannot be fetched or the checkout is not at it,
 `dist/build-info.json` names a commit other than the checked-out commit, `node_modules` is a
-symlink, `dist/config.js` cannot load, or `tsc --noEmit` fails). It defaults the user bus
+symlink, `dist/config.js` cannot load, or `tsc --noEmit` fails). When `emRepoPath` is set and that
+checkout has `scripts/foreman/pre-restart.mjs`, it runs it with `--commit <checked-out commit>` and
+refuses with its output if it exits non-zero. It defaults the user bus
 variables, so it also works from a plain shell, and warns if the drain window elapses
 before the new daemon starts.
 
