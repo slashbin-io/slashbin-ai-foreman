@@ -115,6 +115,19 @@ test("every settings file a session loads gives up its secrets before any text g
   }
 });
 
+test("a setting that is a path on this machine is not a secret; the same words where nothing is, are", (t) => {
+  setTextOn(true);
+  t.after(() => setTextOn(false));
+  const dir = scratch(t), cwd = join(dir, "repo"), server = join(cwd, "scripts", "toolserver.mjs"), mcpConfig = join(dir, "given.json"), absent = "/nowhere/onthis/machine";
+  mkdirSync(join(cwd, "scripts"), { recursive: true });
+  writeFileSync(server, "");
+  writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { x: { args: [server, "scripts/toolserver.mjs", absent, "toolserversecret"], env: { LIST: `${cwd}:${dir}` } } } }));
+  const text = sessionText({ cwd, activityText: true, mcpConfig }, true);
+  for (const s of [`at ${server}:3`, "ran scripts/toolserver.mjs", `in ${cwd}`]) assert.deepEqual(text(s), { text: s });
+  assert.deepEqual(text(`x ${absent} y`), { text: "x [***] y" });
+  assert.deepEqual(text("x toolserversecret y"), { text: "x [***] y" });
+});
+
 for (const [name, after] of [["text", { activity: true, text: false }], ["all activity", { activity: false, text: true }]]) {
   test(`turning ${name} off while text is being sent: no request begun after it carries text, and every step still arrives`, async (t) => {
     const { stateDir, setStateDir } = await import("../dist/state-dir.js"), { OtelPlugin } = await import("../dist/plugins/otel.js");

@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { cliCredentialsPath } from "../session/confine.js";
 import { secretValues, type SpawnOptions } from "../session/env.js";
 import type { TextFields, Withheld } from "./line.js";
@@ -45,6 +45,9 @@ function checkoutValues(dir: string, depth = 3): string[] {
   });
 }
 
+/** A file or folder that is here, or a `:` list of them, is no secret, and its name is in most output. */
+const isPath = (v: string, dir: string): boolean => v.split(":").every((p) => p.includes("/") && existsSync(resolve(dir, p)));
+
 /**
  * Every secret the Foreman knows a fenced session can read: its GitHub token, the variables it is given, the model
  * sign-in, the tool-server settings and the checkout's settings files; and the Foreman's own, which it should never see.
@@ -60,7 +63,7 @@ function knownSecrets(opts: SpawnOptions): () => SecretRemover {
     ...(opts.mcpConfig ? stringsIn(opts.mcpConfig) : []),
     ...checkoutValues(opts.cwd),
     ...stringsIn(signIn),
-  ]);
+  ].filter((v) => !isPath(v, opts.cwd)));
   let remover: SecretRemover | undefined;
   // The sign-in is renewed while sessions run, so it is read again each time. An older one is still a secret.
   return () => {

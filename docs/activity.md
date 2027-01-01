@@ -101,7 +101,8 @@ Text goes only when all of this holds. Otherwise the line says why in `foreman.t
 model sign-in (read again as it is renewed), every string in the tool-server settings, both those the Foreman passes and
 the checkout's own, the variables in the checkout's `.claude/settings.json` and `.claude/settings.local.json`, the values
 in its `.env`-style files (three folders deep), and the Foreman's own keys. A file that is not there is skipped; one that
-cannot be read or parsed stops all text (`secrets-unknown`). Each secret is removed as it is, as base64, hex,
+cannot be read or parsed stops all text (`secrets-unknown`). A value that is the path of a file or folder on this machine
+is not a secret. Each secret is removed as it is, as base64, hex,
 percent-encoded or JSON-escaped text, and so is each long part of it.
 
 **Everything else that looks like a secret** withholds the whole text, not just the match: any 12 letters and digits in a
