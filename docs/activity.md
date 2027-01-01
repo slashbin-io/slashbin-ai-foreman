@@ -90,7 +90,7 @@ Text goes only when all of this holds. Otherwise the line says why in `foreman.t
 | `not-a-build-session` | Only build, revision and custom-stage sessions send text. Any other agent's never do |
 | `not-fenced` | The session did not run inside the fence (`confineSessions`), so the Foreman cannot tell what it could read |
 | `repo-not-marked` | The repo's entry in `repos` does not say `activityText: true`. There is no setting for every repo at once, and none in single-repo mode |
-| `secrets-unknown` | A file whose secrets must be removed could not be read |
+| `secrets-unknown` | A file whose secrets must be removed could not be read or fully understood, or a folder link in the checkout leads back to itself |
 | `secret-shape` | After the known secrets were removed, something still looked like one |
 | `too-large` | It is over 65,536 characters |
 | `daily-limit` | 1 GB has been sent today (UTC). Steps go on without text |
@@ -101,8 +101,12 @@ Text goes only when all of this holds. Otherwise the line says why in `foreman.t
 model sign-in (read again as it is renewed), every string in the tool-server settings, both those the Foreman passes and
 the checkout's own, the variables in the checkout's `.claude/settings.json` and `.claude/settings.local.json`, the values
 in its `.env`-style files (three folders deep), and the Foreman's own keys. A file that is not there is skipped; one that
-cannot be read or parsed stops all text (`secrets-unknown`). Each secret is removed as it is, and as base64, hex,
-percent-encoded or JSON-escaped text.
+cannot be read or parsed stops all text (`secrets-unknown`). Programs read `.env`-style files differently (Node, a
+shell, npm and Docker each have their own rules for escapes and quotes), so a file is read only when every line is one they
+all take alike: a name and a one-line value, bare or in one pair of quotes, or `$NAME` alone. A file with anything else in it
+(a backslash, a `$` inside other text, a value over several lines, Windows line ends) stops all text for that session.
+Folder links are followed; one that leads back to a folder it is in, or a settings link that leads nowhere, stops all text.
+Each secret is removed as it is, and as base64, hex, percent-encoded or JSON-escaped text.
 
 A value is a secret even when it names a file or folder that is here. The one thing left out is where the checkout is: of a
 tool server's `args`, the folders an argument shares with the checkout at its start are not secret, and the rest of it is.

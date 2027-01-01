@@ -1,7 +1,8 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { cliCredentialsPath } from "../session/confine.js";
 import { secretValues, type SpawnOptions } from "../session/env.js";
+import { envFileValues } from "./env-file.js";
 import type { TextFields, Withheld } from "./line.js";
 import { logsHeaders } from "./otlp.js";
 import { SecretRemover } from "./secrets.js";
@@ -22,7 +23,7 @@ function settings(path: string): Json {
   return fieldsOf(JSON.parse(json));
 }
 const fieldsOf = (v: unknown): Json => (typeof v === "object" && v !== null ? (v as Json) : {});
-const strings = (v: unknown): string[] => (typeof v === "string" ? [v] : Object.values(fieldsOf(v)).flatMap(strings));
+const strings = (v: unknown): string[] => (typeof v === "string" ? [v] : typeof v === "number" ? [String(v)] : Object.values(fieldsOf(v)).flatMap(strings));
 /** Every string but those of the entries under `names`, which are not secrets and would match ordinary text. They are skipped at this level only: deeper, and for a server's own name, the word is the user's. */
 const stringsBut = (v: unknown, names: readonly string[]): string[] => (typeof v === "string" ? [v] : Object.entries(fieldsOf(v)).flatMap(([k, x]) => (names.includes(k) ? [] : strings(x))));
 
@@ -47,18 +48,21 @@ function toolServerStrings(path: string, checkout: string): string[] {
 /** The checkout's own tool servers and variables, which Claude Code loads besides what it is given. */
 const PROJECT_TOOL_SERVERS = ".mcp.json", PROJECT_SETTINGS = /^settings(?:\.local)?\.json$/;
 const LOCAL_SETTINGS = /^\.(?:env(?:\..+)?|envrc|dev\.vars|npmrc)$/;
-/** The values in the checkout's own settings files: the session can read those too. */
-function checkoutValues(dir: string, checkout = dir, depth = 3): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
-    const path = join(dir, e.name);
-    if (e.name === PROJECT_TOOL_SERVERS) return toolServerStrings(path, checkout);
-    if (basename(dir) === ".claude" && PROJECT_SETTINGS.test(e.name)) return strings(settings(path).env);
-    if (e.isDirectory()) return depth > 1 && e.name !== "node_modules" && e.name !== ".git" ? checkoutValues(path, checkout, depth - 1) : [];
-    if (!LOCAL_SETTINGS.test(e.name) || !statSync(path).isFile()) return [];
-    return readFileSync(path, "utf8").split("\n").flatMap((l) => {
-      const v = /^[^#=]+=\s*(.+)$/.exec(l)?.[1]?.trim().replace(/^(["'])(.*)\1$/, "$2");
-      return v && v.length >= 8 ? [v] : [];
-    });
+/**
+ * The values in the checkout's own settings files: the session can read those too. A link is followed as the session would
+ * follow it; one that leads back to a folder it is in throws. `above`: the real paths of the folders being read.
+ */
+function checkoutValues(dir: string, checkout = dir, depth = 3, above: readonly string[] = []): string[] {
+  const here = realpathSync(dir), inside = [...above, here];
+  if (above.includes(here)) throw new Error("a folder link in the checkout leads back to itself");
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name), isSettings = basename(dir) === ".claude" && PROJECT_SETTINGS.test(name);
+    if (name === PROJECT_TOOL_SERVERS) return toolServerStrings(path, checkout);
+    if (isSettings) return strings(settings(path).env);
+    const isLocal = LOCAL_SETTINGS.test(name), kind = statSync(path, { throwIfNoEntry: false });
+    if (!kind) { if (isLocal || name === ".claude") throw new Error("a settings link in the checkout leads nowhere"); return []; }
+    if (kind.isDirectory()) return depth > 1 && name !== "node_modules" && name !== ".git" ? checkoutValues(path, checkout, depth - 1, inside) : [];
+    return isLocal && kind.isFile() ? envFileValues(name, readFileSync(path, "utf8")) : [];
   });
 }
 

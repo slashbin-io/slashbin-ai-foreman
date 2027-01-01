@@ -5,8 +5,10 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { parseEnv } from "node:util";
+import { envFileValues } from "../dist/activity/env-file.js";
 import { ActivityQueue, activityQueue, setActivityQueue } from "../dist/activity/queue.js";
 import { logsRequest } from "../dist/activity/otlp.js";
 import { SecretRemover } from "../dist/activity/secrets.js";
@@ -18,15 +20,17 @@ const scratch = (t) => { const d = mkdtempSync(join(tmpdir(), "activity-text-"))
 
 const LOWER = "abcdefghijklmnopqrstuvwxyz";
 
-/** What the store would be sent for a Bash step that printed `content`. */
+/** What the store would be sent for a Bash step that printed `content`, and for a session that failed with it. */
 const exported = (policy, content) => {
   const records = [];
   setActivityQueue({ write: (r) => records.push(r) });
-  const s = new StreamOutput(new ActivitySession({ phase: "implement", repo: "o/r", items: [] }).source(), 5, policy);
+  const session = new ActivitySession({ phase: "implement", repo: "o/r", items: [] }), s = new StreamOutput(session.source(), 5, policy);
   for (const o of [
     { type: "assistant", message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: "x" } }] } },
     { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "a", content }] } },
   ]) s.push(Buffer.from(`${JSON.stringify(o)}\n`));
+  session.exited(1, false, policy(content));
+  session.end();
   setActivityQueue(null);
   return logsRequest("foreman", records);
 };
@@ -122,6 +126,105 @@ test("a secret stays one when it names a file or folder that is here, wherever i
     for (const s of [value, LOWER.slice(0, 12), LOWER.slice(7, 20), [...LOWER.slice(0, 12)].join(" ")]) if (/abcdef|hijklm|a b c d/.test(exported(policy, `printed ${s} here`))) out.push(`${source} / ${kind}: ${s}`);
   }
   assert.deepEqual(out, []);
+});
+
+/** A made-up checkout: files by path, then links by path and what each points to (`@` is the folder holding the checkout). */
+function checkoutPolicy(t, files, links = {}) {
+  const dir = scratch(t), cwd = join(dir, "repo"), put = (p) => { const at = join(cwd, p); mkdirSync(dirname(at), { recursive: true }); return at; };
+  mkdirSync(cwd);
+  for (const [p, content] of Object.entries(files)) writeFileSync(put(p), content);
+  for (const [p, to] of Object.entries(links)) symlinkSync(to.replace("@", dir), put(p));
+  return sessionText({ cwd, activityText: true }, true);
+}
+const UNKNOWN = { withheld: "secrets-unknown" }, plain = (s) => s.replace(/[^a-z0-9]/gi, "").toLowerCase();
+/** Ways a step may print `v`: whole, its first and last 12 characters, and encoded. */
+const shownAs = (v) => [v, v.slice(0, 12), v.slice(-12), JSON.stringify(v).slice(1, -1), Buffer.from(v).toString("hex"), Buffer.from(v).toString("base64")];
+/** Which of `printed` can still be read in what a finished step and a failed session export. */
+const readable = (policy, printed) => printed.filter((s) => plain(exported(policy, `printed ${s} here`)).includes(plain(s)));
+const goes = (policy) => exported(policy, "12 tests passed").includes("12 tests passed");
+
+test("a value in a .env-style file never gets out; a file with a line its readers may take differently stops all text", (t) => {
+  setTextOn(true);
+  t.after(() => setTextOn(false));
+  const FILES = [".env", ".env.local", ".envrc", ".dev.vars", ".npmrc"], MADE_UP = "Zq7XkV9wPj3RtM5y", A = "mK4zQw8LrT2v", B = "Xb7NcJ5yHs9d", out = [];
+  const LINES = {
+    bare: (v) => `KEY=${v}`, double: (v) => `KEY="${v}"`, exported: (v) => `export KEY=${v}\n`, "exported, quoted": (v) => `export KEY="${v}"\n`, indented: (v) => `  KEY=${v}  \n`, "before a comment": (v) => `# it's a comment\n\nKEY=${v} # the key's\n`,
+    "quoted, before a comment": (v) => `KEY="${v}" # the key\n`, "after others": (v) => `A=1\nB="two"\nKEY=${v}\nC=3\n`, "after a byte order mark": (v) => `\ufeffKEY=${v}\n`, "in an address": (v) => `KEY=https://example.test/a%20b?x=1,${v}\n`,
+    single: (v) => `KEY='${v}'`, backticks: (v) => `KEY=\`${v}\``, "ended by a mark": (v) => `KEY=${v}#more\nB=${v};more\n`, "in a query": (v) => `KEY=https://example.test/?a=1&key=${v}&b=2\n`, spaced: (v) => `KEY = ${v}\n`,
+  };
+  const NOT_PLAIN = { ".envrc": ["backticks", "ended by a mark", "in a query", "in an address"], ".npmrc": ["single", "backticks"] };
+  for (const file of FILES) for (const n of [4, 5, 6, 7, 8, 16]) for (const [form, line] of Object.entries(LINES)) {
+    const v = MADE_UP.slice(0, n), what = `${file} / ${form} / ${n}`, policy = checkoutPolicy(t, { [`app/${file}`]: line(v) });
+    if (NOT_PLAIN[file]?.includes(form)) { assert.deepEqual(policy("12 tests passed"), UNKNOWN, what); continue; }
+    if (!goes(policy)) out.push(`${what}: ordinary output did not go`);
+    // A short value inside a longer one is not one of its own.
+    if (form !== "in an address" || n > 12) for (const s of readable(policy, shownAs(v))) out.push(`${what}: ${JSON.stringify(s)}`);
+  }
+  assert.deepEqual(out, []);
+
+  const BETWEEN = ["\n", "\r", "\r\n", "\n\n", "\nNAME=x\n", "\\n", "\\r", "\\n\\n", "\\r\\n", "\\t", "\\", "\\\\", "\\\\n", "\\\\\\n", "\\\"", "\\'", "\\\n", "\"", "'", "`", "$", "$OTHER", "${OTHER}", "$(cat key)", "\u00a0", "\u2028", "\f", "\0", "\ufffd"];
+  const files = FILES.flatMap((file) => [
+    ...["", '"', "'", "`"].flatMap((q) => BETWEEN.map((x) => [file, `KEY=${q}${A}${x}${B}${q}\n`])),
+    ...['"', "'", "`"].flatMap((q) => [`${q}${A}`, `${q}\n${A}${q}`, `${q}${A}${q}${B}`, `${q}${A}${q} ${B}`, `${q}${A}${q}#${B}`, `${q}${A}${q} # ${q}${B}${q}`, `${A}${q}`, `${q}${A}\\${q}`].map((v) => [file, `KEY=${v}\n`])),
+    ...[`KEY=${A}\r\n`, `KEY=${A} B=${B}\n`, `KEY=${A};B=${B}\n`, `KEY=\${OTHER:-${A}}\n`, `{"KEY":"${A}"}`, `KEY: ${A}\n`, `${A}\n`, `"KEY"=${A}\n`].map((content) => [file, content]),
+  ]);
+  files.push([".envrc", `if true; then\nexport KEY=${A}\nfi`], [".envrc", `export KEY=${A}; echo`], [".envrc", "dotenv"], [".npmrc", "[section]"]);
+  for (const [file, content] of files) {
+    const policy = checkoutPolicy(t, { [file]: content });
+    // Between no quotes, a line break only ends the line: what is after it is then a line of its own, and no plain one.
+    assert.deepEqual(policy("12 tests passed"), UNKNOWN, `${file}: ${JSON.stringify(content)}`);
+    const sent = exported(policy, `printed ${A} here`);
+    assert.ok(sent.split("secrets-unknown").length > 2 && !sent.includes(A), `${file}: ${content}: ${sent}`);
+  }
+  for (const [file, content] of [
+    [".npmrc", "; a comment\n# another\nsave-exact=true\n//registry.example/:_authToken=${TOKEN}\n"],
+    [".env", "A=\nB=$NAME\nC=\"${NAME}\"\nD=''\nE=abc\n"],
+  ]) assert.ok(goes(checkoutPolicy(t, { [file]: content })), file);
+});
+
+test("whatever Node itself reads from a .env-style file is known, or the file stops all text", () => {
+  const PARTS = ["", "\n", "\r", "\r\n", "\\n", "\\r", "\\\\n", "\\", "\\\"", "\\\n", '"', "'", "`", "$", "#", " #", " ", ";", "&", "=", "\t", "\u00a0", " B=", "("], QUOTES = ["", '"', "'", "`"];
+  let known = 0;
+  const out = [];
+  for (const open of QUOTES) for (const close of QUOTES) for (const x of PARTS) for (const y of PARTS) {
+    const content = `KEY=${open}zqkd${x}wmxh${y}rvtj${close}\n`;
+    let values;
+    try { values = envFileValues(".env", content); } catch { continue; }
+    known++;
+    const remover = new SecretRemover(values);
+    for (const v of Object.values(parseEnv(content))) for (const s of shownAs(v)) if (v && (v.includes(s) ? s === v || plain(s).length > 11 : true) && plain(remover.check(`printed ${s} here`).text ?? "").includes(plain(s))) out.push([content, s]);
+  }
+  assert.ok(known > 300, `${known} read`);
+  assert.deepEqual(out, []);
+});
+
+test("the checkout's own settings are read through folder links; a link that leads back or nowhere stops all text", (t) => {
+  setTextOn(true);
+  t.after(() => setTextOn(false));
+  const MADE_UP = "mK4zQw8LrT2vXb7NcJ5y", printed = [MADE_UP, MADE_UP.slice(4, 16), Buffer.from(MADE_UP).toString("hex")], out = [];
+  const SETTINGS = JSON.stringify({ env: { TOKEN: MADE_UP } });
+  const LINKS = {
+    relative: [{ ".claude": "shared/claude" }, "shared/claude"], absolute: [{ ".claude": "@/repo/shared/claude" }, "shared/claude"], outside: [{ ".claude": "@/elsewhere" }, "../elsewhere"],
+    chained: [{ ".claude": "one", one: "two", two: "shared/claude" }, "shared/claude"], deeper: [{ "app/.claude": "../shared/claude" }, "shared/claude"],
+  };
+  for (const name of ["settings.json", "settings.local.json"]) for (const [what, [links, folder]] of Object.entries(LINKS)) {
+    const policy = checkoutPolicy(t, { [`${folder}/${name}`]: SETTINGS }, links);
+    if (!goes(policy)) out.push(`${what} ${name}: ordinary output did not go`);
+    out.push(...readable(policy, printed).map((s) => `${what} ${name}: ${s}`));
+  }
+  const held = checkoutPolicy(t, { "../elsewhere/.env": `KEY=${MADE_UP}\n` }, { config: "@/elsewhere" });
+  out.push(...readable(held, printed).map((s) => `a linked folder's .env: ${s}`));
+  assert.deepEqual(out, []);
+
+  for (const [what, links] of Object.entries({
+    "to itself": { ".claude": ".claude" }, "to the checkout": { loop: "." }, "up from below": { "app/up": ".." }, "each other": { ".claude": "other", other: ".claude" },
+    "settings folder to nowhere": { ".claude": "absent" }, ".env to nowhere": { ".env": "absent" },
+  })) {
+    const policy = checkoutPolicy(t, { "README.md": "x" }, links);
+    assert.deepEqual(policy("12 tests passed"), UNKNOWN, what);
+    assert.ok(!exported(policy, `printed ${MADE_UP} here`).includes(MADE_UP), what);
+  }
+  assert.ok(goes(checkoutPolicy(t, { "README.md": "x" }, { "docs/old": "absent" })), "a link to nowhere that is no settings file");
 });
 
 test("where the checkout is, is no secret as a tool server's argument; the rest of the argument is one, and so is the same path anywhere else", (t) => {
