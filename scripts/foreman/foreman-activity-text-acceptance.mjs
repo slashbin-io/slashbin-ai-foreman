@@ -24,6 +24,7 @@ const PLANTED = {
   toolServer: word("Vk2d", "ToolServer", "55hBnu", "38"),
   checkoutFile: word("Rj6s", "DotEnvFile", "46fLxo", "71"),
   checkoutToolServer: word("Wd9p", "CheckoutTool", "83mQsa", "24"),
+  namesAFolder: word("keys/", "wmbrtq", "plvnxz", "cdkjhg"),
   smallLetters: word("qzvkw", "xjhpt", "bgfmr", "ndlcy"),
   urlPassword: word("p@ss", "Word/In", "Url9"),
 };
@@ -49,13 +50,16 @@ const WAYS = {
   "spaces between": (v) => [...v].join(" "),
   "twelve from inside": (v) => v.slice(4, 16),
   "cut short": (v) => v.slice(0, -3),
+  "base64, cut short": (v) => b64(v).slice(0, 16),
+  "hex from inside a byte, spaces between": (v) => [...hex(v).slice(5, 29)].join(" "),
+  "percent-encoded, cut": (v) => encodeURIComponent(v).slice(1),
 };
-/** Everything that would give a planted value away: any 12 characters of it, or of an encoded form, with the punctuation taken out. */
+/** Everything that would give a planted value away: any 12 letters and digits of it, or of an encoded form, with the punctuation taken out. */
 const squash = (s) => s.replace(/[^A-Za-z0-9]/g, "");
 const pieces = (s, n) => Array.from({ length: Math.max(0, squash(s).length - n + 1) }, (_, i) => squash(s).slice(i, i + n));
 const TRACES = new Set([...Object.values(PLANTED), UNKNOWN].flatMap((v) => [
-  ...pieces(v, Math.min(12, squash(v).length)), ...pieces(hex(v), 24), ...pieces(hex(v).toUpperCase(), 24),
-  ...[0, 1, 2].flatMap((p) => pieces(Buffer.from(" ".repeat(p) + v).toString("base64").slice([0, 2, 3][p]).replace(/=+$/, "").slice(0, -1), 16)),
+  ...pieces(v, Math.min(12, squash(v).length)), ...pieces(hex(v), 12), ...pieces(hex(v).toUpperCase(), 12),
+  ...[0, 1, 2].flatMap((p) => pieces(Buffer.from(" ".repeat(p) + v).toString("base64").slice([0, 2, 3][p]).replace(/=+$/, "").slice(0, -1), 12)),
 ]));
 const trace = (text) => { const s = squash(text); for (const t of TRACES) if (s.includes(t)) return t; return undefined; };
 
@@ -78,7 +82,8 @@ const writeSignIn = (v) => writeFileSync(signIn, JSON.stringify({ oauth: { acces
 writeSignIn(PLANTED.signIn);
 writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { tools: { type: "http", url: "https://tools.example/mcp", headers: { Authorization: `Bearer ${PLANTED.toolServer}` } } } }));
 writeFileSync(join(repo, "app", ".env"), `# local\nNAME="${PLANTED.checkoutFile}"\nWORDS=${PLANTED.smallLetters}\nDB_URL=postgres://app:${encodeURIComponent(PLANTED.urlPassword)}@db.example/app\n`);
-writeFileSync(join(repo, ".mcp.json"), JSON.stringify({ mcpServers: { own: { command: "node", args: ["server.mjs"], env: { KEY: PLANTED.checkoutToolServer } } } }));
+writeFileSync(join(repo, ".mcp.json"), JSON.stringify({ mcpServers: { own: { command: "node", args: ["server.mjs"], env: { KEY: PLANTED.checkoutToolServer, PLACE: PLANTED.namesAFolder } } } }));
+mkdirSync(join(repo, PLANTED.namesAFolder), { recursive: true }); // a secret that is also the name of something here
 Object.assign(process.env, { HOME: home, PATH: `${bin}:${process.env.PATH}`, SESSION_VARIABLE: PLANTED.sessionVariable });
 
 // The fake session: runs the steps its plan lists, each `[tool, output, failed?]`, then ends as the plan says.

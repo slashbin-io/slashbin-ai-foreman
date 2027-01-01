@@ -12,8 +12,10 @@ const MAX_RAW = 64 * 1024;
 const MAX_RUN = 1024;
 /** The shortest whole value removed, and the shortest part or encoded form of one. Shorter ones match ordinary text. */
 const MIN_VALUE = 4, MIN_FORM = 8;
-/** So many letters and digits of a secret in a row, plain or encoded, withhold the text. */
+/** So many letters and digits in a row of a secret, or of an encoded form of it, withhold the text. */
 const PIECE = 12;
+/** One fewer for base64: where a piece starts or ends, a character can belong half to what stood beside it. */
+const BASE64_PIECE = PIECE - 1;
 const REMOVED = "[***]";
 
 /** Half a surrogate pair becomes the replacement character. */
@@ -34,21 +36,28 @@ const base64Forms = (v: string): string[] => [0, 1, 2].flatMap((pad) => {
   const from = [0, 2, 3][pad]!, to = Math.floor(((pad + Buffer.byteLength(v)) * 8) / 6);
   return (["base64", "base64url"] as const).map((e) => bytesOf("\0".repeat(pad) + v, e).slice(from, to));
 });
-const hexForms = (v: string): string[] => [bytesOf(v, "hex"), bytesOf(v, "hex").toUpperCase()];
-const escapedForms = (v: string): string[] => {
-  const percent = encodeURIComponent(wellFormed(v));
-  return [percent, percent.replace(/%../g, (x) => x.toLowerCase()), JSON.stringify(v).slice(1, -1)];
-};
+
+const unicode = (s: string, which: RegExp): string => s.replace(which, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+/**
+ * Hex, percent-encoded and JSON-escaped, in small letters where a form has a choice. Encoders differ in which characters
+ * they escape, so each usual set is its own form.
+ */
+function escapedForms(v: string): string[] {
+  const percent = encodeURIComponent(wellFormed(v)), json = JSON.stringify(v).slice(1, -1), ascii = /[^\x20-\x7e]/g;
+  const small = (s: string): string => s.replace(/%../g, (x) => x.toLowerCase());
+  return [
+    bytesOf(v, "hex"),
+    ...[encodeURI(wellFormed(v)), percent, percent.replace(/%20/g, "+"), percent.replace(/[!'()*~_.-]/g, (c) => `%${bytesOf(c, "hex")}`)].map(small),
+    json, unicode(json, ascii), unicode(json, /[^\x20-\x7e]|[<>&'+]/g), unicode(v.replace(/["\\]/g, "\\$&"), ascii), unicode(v, /[^A-Za-z0-9]/g),
+  ];
+}
+/** The same forms with their escapes in capitals. */
+const capitals = (f: string): string => (/^[0-9a-f]+$/.test(f) ? f.toUpperCase() : f.replace(/%..|(?<=\\u)[0-9a-f]{4}/g, (x) => x.toUpperCase()));
 
 /** Letters and digits only, so spaces, line breaks, colons or quotes put between a secret's characters do not hide it. */
 const squash = (s: string): string => s.replace(/[^\p{L}\p{N}]+/gu, "");
-
-/** Every stretch of `v` with PIECE letters and digits in it, or all of `v` when it has no more than that. */
-function piecesOf(v: string): string[] {
-  const chars = [...v], at = chars.flatMap((c, i) => (squash(c) ? [i] : []));
-  if (at.length <= PIECE) return [v];
-  return at.slice(PIECE - 1).map((end, i) => chars.slice(at[i]!, end + 1).join(""));
-}
+/** Pieces are compared without regard to case, which hex and escapes do not fix. The length stays the same. */
+const fold = (s: string): string => s.replace(/[A-Z]+/g, (x) => x.toLowerCase());
 
 /** Shapes redact.ts does not list. One that matches withholds the text. */
 const SHAPES: readonly RegExp[] = [
@@ -69,8 +78,8 @@ function hasSecretShape(text: string): boolean {
 
 /** Plain text: no colours, links, control or invisible characters, any of which could split a secret in two. */
 const plain = (s: string): string => wellFormed(s
-  .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-  .replace(/\r\n/g, "\n").replace(/[^\P{Cc}\n\t]|\p{Cf}/gu, ""));
+  .replace(/(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?/g, "").replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b[ -/]*[0-~]/g, "")
+  .replace(/\r\n/g, "\n").replace(/[^\P{Cc}\n\t]|\p{Cf}|\p{Default_Ignorable_Code_Point}/gu, ""));
 
 /** The text in order, with each run of known characters as one REMOVED. */
 function* runs(text: string, known: Uint8Array): Generator<string> {
@@ -83,26 +92,28 @@ function* runs(text: string, known: Uint8Array): Generator<string> {
 export class SecretRemover {
   /** Every form removed on sight. */
   private readonly forms: readonly string[];
-  /** The letters and digits of every piece of a secret, plain and encoded, by their first MIN_FORM characters. */
-  private readonly pieces = new Map<string, Set<string>>();
-  /** Those of values and forms too short for that: they count only as whole words, or ordinary text would match. */
-  private readonly short = new Set<string>();
+  /** Every stretch of PIECE letters and digits of a secret and of each of its forms, folded. Cut after encoding, so a cut inside an escape is here too. */
+  private readonly pieces = new Set<string>();
+  private readonly base64Pieces = new Set<string>();
+  /** Values and forms with fewer than PIECE, whole. */
+  private readonly whole = new Set<string>();
 
   constructor(values: Iterable<string>) {
     const parts = new Set([...values].flatMap(partsOf));
     const forms = new Set(parts);
     for (const v of parts) {
-      for (const f of [...escapedForms(v), ...base64Forms(v), ...hexForms(v)]) if (f.length >= MIN_FORM) forms.add(f);
-      for (const p of piecesOf(v)) for (const f of [p, ...escapedForms(p), ...base64Forms(p), ...hexForms(p)]) this.addPiece(squash(f));
-      this.addPiece(squash(bytesOf(v, "base64")));
+      const escaped = escapedForms(v), base64 = [...base64Forms(v), bytesOf(v, "base64").replace(/=+$/, "")];
+      for (const f of [...escaped, ...escaped.map(capitals), ...base64]) if (f.length >= MIN_FORM) forms.add(f);
+      for (const f of [v, ...escaped]) this.addPieces(squash(f), this.pieces, PIECE);
+      for (const f of base64) this.addPieces(squash(f), this.base64Pieces, BASE64_PIECE);
     }
     this.forms = [...forms];
   }
 
-  private addPiece(p: string): void {
-    if (p.length < MIN_FORM) { if (p.length >= MIN_VALUE) this.short.add(p); return; }
-    const key = p.slice(0, MIN_FORM), same = this.pieces.get(key);
-    if (same) same.add(p); else this.pieces.set(key, new Set([p]));
+  private addPieces(s: string, to: Set<string>, size: number): void {
+    if (s.length < size) { if (s.length >= MIN_VALUE) this.whole.add(s); return; }
+    const folded = fold(s);
+    for (let i = 0; i + size <= folded.length; i++) to.add(folded.slice(i, i + size));
   }
 
   /** Which characters of the text belong to a known value or one of its forms. */
@@ -123,9 +134,12 @@ export class SecretRemover {
       s += m[0];
       edges.add(s.length);
     }
-    const left = (i: number, n: number) => gone[i + n]! - gone[i]! < n;
-    for (let i = 0; i + MIN_FORM <= s.length; i++) for (const p of this.pieces.get(s.slice(i, i + MIN_FORM)) ?? []) if (s.startsWith(p, i) && left(i, p.length)) return true;
-    for (const p of this.short) for (let i = s.indexOf(p); i >= 0; i = s.indexOf(p, i + 1)) if (edges.has(i) && edges.has(i + p.length) && left(i, p.length)) return true;
+    const left = (i: number, n: number) => gone[i + n]! - gone[i]! < n, folded = fold(s);
+    for (const [pieces, size] of [[this.pieces, PIECE], [this.base64Pieces, BASE64_PIECE]] as const)
+      for (let i = 0; i + size <= s.length; i++) if (pieces.has(folded.slice(i, i + size)) && left(i, size)) return true;
+    // One too short to be told from part of an ordinary word counts only as a whole word.
+    for (const p of this.whole) for (let i = s.indexOf(p); i >= 0; i = s.indexOf(p, i + 1))
+      if ((p.length >= MIN_FORM || (edges.has(i) && edges.has(i + p.length))) && left(i, p.length)) return true;
     return false;
   }
 

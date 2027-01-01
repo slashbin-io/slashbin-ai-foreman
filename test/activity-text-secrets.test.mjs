@@ -2,7 +2,7 @@
 // any settings file the session loads, and anything at all once text is turned off. Every value here is made up.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -57,6 +57,55 @@ test("no known secret, and no 12 letters and digits of one, gets out: every kind
   assert.deepEqual(out.slice(0, 20), [], `${out.length} of ${cases} got out`);
 });
 
+// Each of these is cut AFTER it is encoded, so a cut can fall inside an escape, a byte or a base64 group.
+const unicode = (s, which) => s.replace(which, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+const inCapitals = (s) => s.replace(/%..|(?<=\\u)[0-9a-f]{4}/g, (x) => x.toUpperCase());
+const json = (v) => JSON.stringify(v).slice(1, -1);
+const strict = (v) => encodeURIComponent(v).replace(/[!'()*~_.-]/g, (c) => `%${hex(c)}`);
+const ESCAPES = {
+  "every control by number": (v) => unicode(v.replace(/["\\]/g, "\\$&"), /[^\x20-\x7e]/g), "for a web page": (v) => unicode(json(v), /[<>&'+]|[^\x20-\x7e]/g), "every mark by number": (v) => unicode(v, /[^A-Za-z0-9]/g),
+};
+const ENCODED = {
+  plain: (v) => v, hex, HEX: FORMS.HEX, percent: encodeURIComponent, "percent, small": FORMS["percent, small"], "percent, a whole address": encodeURI,
+  "percent, every mark": (v) => inCapitals(strict(v)), "percent, every mark, small": (v) => strict(v).replace(/%../g, (x) => x.toLowerCase()), "a form field": (v) => new URLSearchParams({ a: v }).toString().slice(2), JSON: json,
+  ...Object.fromEntries(Object.entries(ESCAPES).flatMap(([n, f]) => [[`JSON, ${n}`, f], [`JSON, ${n}, capitals`, (v) => inCapitals(f(v))]])),
+};
+// Base64 from the first character that carries any of the value to the last, in each alignment.
+for (const e of ["base64", "base64url"]) for (const pad of [0, 1, 2]) ENCODED[`${e} at ${pad}`] = (v) => b64(e, pad)(v).slice(Math.floor((pad * 8) / 6), Math.ceil(((pad + Buffer.byteLength(v)) * 8) / 6));
+const { short: _, ...LONG } = VALUES;
+const CUT_VALUES = {
+  ...LONG, grouped: "aabbccdd-eeff-gggg-hhhh-iiiiiiiiiiii", "three lines": "Zq7w\nKnownValue91\r\nxKcd\t44mPq", controls: "ab\x01cd\x7fef\"gh\\ij'kl<mn>op&qr st+uv", accents: "pässwörd-größer-ñandú-42",
+};
+
+test("no 12 letters and digits cut from an encoded secret get out, wherever the cut falls", () => {
+  let cases = 0;
+  const out = [];
+  for (const [kind, value] of Object.entries(CUT_VALUES)) {
+    const remover = new SecretRemover([value]);
+    for (const [form, encode] of Object.entries(ENCODED)) {
+      const whole = encode(value), cuts = new Set();
+      for (const n of [12, 13, 19]) for (let i = 0; i < whole.length; i++) { const c = piece(whole, i, n); if (count(c) === n) cuts.add(c); }
+      [...cuts].forEach((c, i) => {
+        // Every cut in one piece and spaced out; every other way of splitting on the first, the last and some between.
+        const splits = i % 11 === 0 || i === cuts.size - 1 ? Object.entries(SPLITS) : ["in one piece", "spaces"].map((s) => [s, SPLITS[s]]);
+        for (const [split, apart] of splits) {
+          const r = remover.check(`before: ${apart(c)} :after`);
+          cases++;
+          if (r.text !== undefined && !(r.text.includes("[***]") && count(r.text) <= count("beforeafter") + 6)) out.push(`${kind} / ${form} / ${split}: ${JSON.stringify(r.text)}`);
+        }
+      });
+    }
+  }
+  assert.ok(cases > 20_000, `${cases} cases`);
+  assert.deepEqual(out.slice(0, 20), [], `${out.length} of ${cases} got out`);
+});
+
+test("no terminal code or invisible letter between a secret's characters hides it", () => {
+  const r = new SecretRemover([LOWER]);
+  for (const code of ["\x1b(B", "\x1b[0m", "\x9b31m", "\x1bc", "\x1b]8;;http://x\x07", "\x1bPq\x1b\\", "\u3164", "\u034f", "\u2060"])
+    for (const s of [LOWER, LOWER.slice(3, 15)]) assert.ok(!/[d-o]{3}/.test((r.check([...s].join(code)).text ?? "").replace(/[^a-z]/g, "")), JSON.stringify(code));
+});
+
 test("a value too short for pieces is still caught whole, as it is and split, and ordinary words are not taken for one", () => {
   const r = new SecretRemover(["hunter2", "k9Tx"]);
   assert.deepEqual(r.check("the hunter2 key"), { text: "the [***] key" });
@@ -78,7 +127,7 @@ test("a step that printed a piece of a secret is exported without it", (t) => {
   assert.ok(sent.includes("secret-shape") && !sent.includes(fragment), sent);
 });
 
-const toolServers = (tag) => ({ mcpServers: { x: {
+const toolServers = (tag, name = "x") => ({ mcpServers: { [name]: {
   type: "http", command: "node", args: ["--flag", { nested: [`${tag}argumentsecret`] }], env: { type: `${tag}environmentsecret`, B: `\${B:-${tag}default}` }, headers: { Authorization: `Bearer ${tag}headersecret` },
 } } });
 const secretsOf = (tag) => ["argumentsecret", "environmentsecret", "default", "headersecret"].map((s) => tag + s);
@@ -91,6 +140,7 @@ test("every settings file a session loads gives up its secrets before any text g
   for (const [name, { given, project, settings, locked }, known] of [
     ["given only", { given: OK }, secretsOf("given")],
     ["the checkout's only", { project: PROJECT }, secretsOf("project")],
+    ...["type", "command", "args", "scopes", "subscriptionType", "rateLimitTier"].map((n) => [`a server named ${n}`, { given: JSON.stringify(toolServers("given", n)) }, secretsOf("given")]),
     ["both", { given: OK, project: PROJECT }, [...secretsOf("given"), ...secretsOf("project")]],
     ["the checkout's own variables", { settings: SETTINGS }, ["settingsvaluesecret"]],
     ["neither", {}, []],
@@ -115,21 +165,71 @@ test("every settings file a session loads gives up its secrets before any text g
   }
 });
 
-test("a setting that is a path on this machine is not a secret; the same words where nothing is, are", (t) => {
+/** What the store would be sent for a Bash step that printed `content`. */
+const exported = (policy, content) => {
+  const records = [];
+  setActivityQueue({ write: (r) => records.push(r) });
+  const s = new StreamOutput(new ActivitySession({ phase: "implement", repo: "o/r", items: [] }).source(), 5, policy);
+  for (const o of [
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: "x" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "a", content }] } },
+  ]) s.push(Buffer.from(`${JSON.stringify(o)}\n`));
+  setActivityQueue(null);
+  return logsRequest("foreman", records);
+};
+
+test("a secret stays one when it names a file or folder that is here, wherever it comes from", (t) => {
+  const saved = { ...process.env };
+  setTextOn(true);
+  t.after(() => { setTextOn(false); for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); });
+  const dir = scratch(t), cwd = join(dir, "repo"), mcpConfig = join(dir, "given.json"), home = join(dir, "home"), name = (n) => LOWER + n, at = (n) => join(cwd, "keys", name(n));
+  for (const d of [at("dir"), join(cwd, ".claude"), join(home, ".claude"), join(dir, "keys")]) mkdirSync(d, { recursive: true });
+  for (const f of [at("file"), join(dir, "keys", name("up"))]) writeFileSync(f, "");
+  symlinkSync(at("file"), at("link"));
+  const PATHS = {
+    "a file": at("file"), "a folder": at("dir"), "a link": at("link"), absent: at("none"), relative: `keys/${name("file")}`, "from here": `./keys/${name("dir")}`, "from above": `../keys/${name("up")}`,
+    "a list": `${at("file")}:${at("dir")}`, "a list with one absent": `${at("file")}:${at("none")}`, "a relative list": `keys/${name("file")}:keys/${name("dir")}`,
+  };
+  const server = (o) => JSON.stringify({ mcpServers: { x: { command: "node", ...o } } }), signIn = join(home, ".claude", ".credentials.json");
+  const project = join(cwd, ".mcp.json"), settings = join(cwd, ".claude", "settings.json"), dotEnv = join(cwd, ".env");
+  const given = (o) => { writeFileSync(mcpConfig, server(o)); return { mcpConfig }; };
+  const SOURCES = {
+    "GitHub token": (v) => ({ ghToken: v }), "extra variable": (v) => ({ extraEnv: { PLANTED: v } }),
+    "session variable": (v) => { process.env.PLANTED_SESSION = v; return { sessionEnv: ["PLANTED_SESSION"] }; },
+    "the Foreman's own key": (v) => { process.env.EM_GITHUB_TOKEN = v; }, "export header": (v) => { process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS = `Authorization=${encodeURIComponent(v)}`; },
+    "given server's variable": (v) => given({ env: { KEY: v } }), "given server's header": (v) => given({ headers: { KEY: v } }), "given server's argument": (v) => given({ args: ["-y", v] }),
+    "checkout server's variable": (v) => { writeFileSync(project, server({ env: { KEY: v } })); }, "checkout settings": (v) => { writeFileSync(settings, JSON.stringify({ env: { KEY: v } })); },
+    "checkout .env": (v) => { writeFileSync(dotEnv, `KEY=${v}\n`); }, "model sign-in": (v) => { writeFileSync(signIn, JSON.stringify({ oauth: { accessToken: v } })); },
+  };
+  const out = [];
+  for (const [source, plant] of Object.entries(SOURCES)) for (const [kind, value] of Object.entries(PATHS)) {
+    for (const k of ["PLANTED_SESSION", "EM_GITHUB_TOKEN", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"]) delete process.env[k];
+    for (const f of [project, settings, dotEnv]) rmSync(f, { force: true });
+    process.env.HOME = home;
+    writeFileSync(signIn, "{}");
+    const policy = sessionText({ cwd, activityText: true, ...plant(value) }, true);
+    assert.ok(exported(policy, "12 tests passed").includes("12 tests passed"), `${source} / ${kind}: ordinary output goes`);
+    for (const s of [value, LOWER.slice(0, 12), LOWER.slice(7, 20), [...LOWER.slice(0, 12)].join(" ")]) if (/abcdef|hijklm|a b c d/.test(exported(policy, `printed ${s} here`))) out.push(`${source} / ${kind}: ${s}`);
+  }
+  assert.deepEqual(out, []);
+});
+
+test("where the checkout is, is no secret as a tool server's argument; the rest of the argument is one, and so is the same path anywhere else", (t) => {
   setTextOn(true);
   t.after(() => setTextOn(false));
   // A plain name: a random one can itself look like a secret, and is then withheld.
   const dir = join(tmpdir(), `activity-text-${process.pid}`);
   mkdirSync(dir);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const cwd = join(dir, "repo"), server = join(cwd, "scripts", "toolserver.mjs"), mcpConfig = join(dir, "given.json"), absent = "/nowhere/onthis/machine";
-  mkdirSync(join(cwd, "scripts"), { recursive: true });
-  writeFileSync(server, "");
-  writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { x: { args: [server, "scripts/toolserver.mjs", absent, "toolserversecret"], env: { LIST: `${cwd}:${dir}` } } } }));
-  const text = sessionText({ cwd, activityText: true, mcpConfig }, true);
-  for (const s of [`at ${server}:3`, "ran scripts/toolserver.mjs", `in ${cwd}`]) assert.deepEqual(text(s), { text: s });
-  assert.deepEqual(text(`x ${absent} y`), { text: "x [***] y" });
-  assert.deepEqual(text("x toolserversecret y"), { text: "x [***] y" });
+  const cwd = join(dir, "checkoutfolder"), mcpConfig = join(dir, "given.json");
+  mkdirSync(cwd);
+  const policy = (server) => { writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { x: server } })); return sessionText({ cwd, activityText: true, mcpConfig }, true); };
+  const ordinary = `${cwd}/src/index.ts:3 failed`, path = `${cwd}/scripts/toolserverentry.mjs`, argument = policy({ args: [path, `${dir}/otherplace/privatename.js`, cwd] });
+  assert.deepEqual(argument(ordinary), { text: ordinary });
+  assert.deepEqual(argument(`ran ${path}`), { text: `ran ${cwd}/[***]` });
+  for (const s of ["toolserverentry", "otherplace/privatename"]) assert.deepEqual(argument(`x ${s} y`), { withheld: "secret-shape" }, s);
+  for (const server of [{ env: { ROOT: path } }, { headers: { ROOT: path } }, { args: [{ nested: path }] }, { args: ["/elsewhere/checkoutfolder/src"] }])
+    assert.deepEqual(policy(server)("x checkoutfolder/src y"), { withheld: "secret-shape" }, JSON.stringify(server));
 });
 
 for (const [name, after] of [["text", { activity: true, text: false }], ["all activity", { activity: false, text: true }]]) {
