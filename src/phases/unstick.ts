@@ -733,7 +733,7 @@ export async function tryUnstick(
       }
       // The EM's runner is paused by a refusal (this pass, an earlier one, another repo's): no call until it lifts.
       if (!tryAcquire(EM_UPSTREAM)) continue;
-      const outcome: UnstickOutcome = await asActiveRun(repoName, (signal) => unsticker.unstick(where, config, c.issue, c.kind, c.reason, log,
+      const outcome: UnstickOutcome = await asActiveRun(repoName, "recorded", (signal) => unsticker.unstick(where, config, c.issue, c.kind, c.reason, log,
         signal, transcript(repoConfig, `${c.kind}-${c.issue}`, cycleNumber)));
       calls++;
       const refused = outcome.kind === "refused" ? outcome : undefined;

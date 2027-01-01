@@ -60,6 +60,7 @@ import type { IssueSnapshot, ReleasePrView } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
 import type { WorkItem } from "../adapters.js";
 import { recordRun, type SessionEnd } from "../session-run.js";
+import type { ActivityContext } from "../activity/session.js";
 import type { FixForward } from "../code-host.js";
 import { landedReviewEnabled } from "./landed-range.js";
 
@@ -251,7 +252,11 @@ function transcript(repoConfig: RepoConfig, what: string, cycleNumber: number): 
 }
 
 /** Run one Tech Lead / SRE subprocess as this repo's in-flight run, so a shutdown aborts it. */
-const asRun = <T>(repoConfig: RepoConfig, fn: (signal: AbortSignal) => Promise<T>): Promise<T> => asActiveRun(repoConfig.name, fn);
+const asRun = <T>(repoConfig: RepoConfig, about: ActivityContext | "recorded", fn: (signal: AbortSignal) => Promise<T>): Promise<T> => asActiveRun(repoConfig.name, about, fn);
+
+/** The activity session of an agent run on release PR `pr`, about the issues it carries. */
+const releaseRun = (repoConfig: RepoConfig, phase: string, pr: number, issues: readonly number[]): ActivityContext =>
+  ({ phase, repo: repoConfig.githubRepo, pr, items: issues.map((n) => itemOf(repoConfig, n)) });
 
 /** Tag the release's merge commit once; a failure is logged and retried with the release's next step. */
 async function tagRelease(repoConfig: RepoConfig, rel: ProdRelease, logger: Logger): Promise<void> {
@@ -1275,7 +1280,7 @@ async function mergedVerdict(rt: ForemanRuntime, repoConfig: RepoConfig, config:
   }
   const path = transcript(repoConfig, `verify-pr${rel.pr}`, cycleNumber);
   logger.info(`Release PR #${rel.pr}: SRE prod verification, transcript: ${path}`);
-  const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, rel, logger, signal, path, "prod"));
+  const r = await asRun(repoConfig, "recorded", (signal) => verifyProd(repoConfig, config, rel, logger, signal, path, "prod"));
   if (r.kind === "nothing") return { kind: "defer", reason: r.reason };
   return await fromVerifyResult(rt, r, repoConfig, rel.pr, logger);
 }
@@ -1482,7 +1487,7 @@ async function settleSoak(
 async function soak(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, rel: ProdRelease, logger: Logger, cycleNumber: number): Promise<void> {
   const path = transcript(repoConfig, `soak-pr${rel.pr}`, cycleNumber);
   logger.info(`Release PR #${rel.pr}: SRE 30-minute soak, transcript: ${path}`);
-  const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, rel, logger, signal, path, "soak"));
+  const r = await asRun(repoConfig, "recorded", (signal) => verifyProd(repoConfig, config, rel, logger, signal, path, "soak"));
   await settleSoak(rt, repoConfig, config, rel, r, logger, false);
 }
 
@@ -1626,7 +1631,7 @@ export async function blockedHold(rt: ForemanRuntime, repoConfig: RepoConfig, co
   if (rt.memory.fixForwardJudged.has(key)) return track(FIX_FORWARD_RE_REVIEW);
   if (isShutdownRequested()) return track(FIX_FORWARD_RE_REVIEW);
   logger.info(`Release PR #${pr}: fix cards ${ff.via.join(", ")} merged; asking the Tech Lead to re-judge ${short(from)}..${short(to)}`);
-  const review = await asRun(repoConfig, (signal) =>
+  const review = await asRun(repoConfig, releaseRun(repoConfig, "landedReview", pr, stopped), (signal) =>
     roleFor("reviewer", config)?.reviewLanded(repoConfig, config, from, to, logger, signal) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));
   if (review.kind === "retry") {
     logger.warn(`Release PR #${pr}: the re-review of ${short(from)}..${short(to)} gave no verdict (${review.reason}); asked again next pass`);
@@ -1723,14 +1728,14 @@ const PREREQ_PREVIEW_HEADING = "## Production Prerequisites (preview)";
  * nothing. Never throws, never charges an attempt, and its result reaches nothing that approves, merges or
  * verifies: a refused or unavailable preview only logs, and the sign-off sync that follows still runs.
  */
-async function previewPrerequisites(repoConfig: RepoConfig, config: AgentConfig, pr: number, sha: string, logger: Logger): Promise<void> {
+async function previewPrerequisites(repoConfig: RepoConfig, config: AgentConfig, pr: number, sha: string, issues: readonly number[], logger: Logger): Promise<void> {
   const preview = roleFor("deployer", config)?.previewPrerequisites;
   if (!preview) return;
   try {
     const comments = await codeHost().commentsWithTimes(repoConfig, pr);
     if (comments.some((c) => c.body.startsWith(PREREQ_PREVIEW_HEADING) && c.body.includes(`sha=${sha}`))) return;
     const deployer = roleFor("deployer", config);
-    const r = await asRun(repoConfig, (signal) => preview.call(deployer, repoConfig, config, pr, sha, logger, signal));
+    const r = await asRun(repoConfig, releaseRun(repoConfig, "prerequisitePreview", pr, issues), (signal) => preview.call(deployer, repoConfig, config, pr, sha, logger, signal));
     if (r.kind !== "posted") logger.info(`Release PR #${pr}: no prerequisite preview at ${short(sha)} (${r.kind}: ${r.reason})`);
   } catch (err) {
     logger.warn(`Release PR #${pr}: prerequisite preview failed: ${errText(err)}`);
@@ -1774,7 +1779,7 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   if (unsigned.length > 0) {
     try {
       const headSha = (await codeHost().viewReleasePr(repoConfig, open.number)).headSha;
-      await previewPrerequisites(repoConfig, config, open.number, headSha, logger);
+      await previewPrerequisites(repoConfig, config, open.number, headSha, [...listed], logger);
       await codeHost().syncSignoff(repoConfig, open.number, headSha, unsigned, logger);
     } catch (err) {
       logger.warn(`Could not read release PR #${open.number}: ${errText(err)}`);
@@ -1843,7 +1848,7 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   const late = { ...head, unsigned: await withoutDark(repoConfig, pr.number, head.unsigned, logger, pr.headSha, dark) };
   if (late.unsigned.length > 0 || late.unresolved.length > 0) {
     await trackHold(rt, repoConfig, "release-sign-off", late.unsigned, pr.number, gate.loaded.records, logger);
-    await previewPrerequisites(repoConfig, config, pr.number, pr.headSha, logger);
+    await previewPrerequisites(repoConfig, config, pr.number, pr.headSha, pending, logger);
     await codeHost().syncSignoff(repoConfig, pr.number, pr.headSha, late.unsigned, logger, late.unresolved);
     logger.info(`Release PR #${pr.number}: ${late.unsigned.map((n) => `#${n}`).join(", ")} merged but not signed off by the EM, ${late.unresolved.length} merged PR(s) unread; not deploying`);
     return false;
@@ -1859,7 +1864,7 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   // A shutdown under way starts no new session; the release stays as it is for the next daemon (#462).
   if (isShutdownRequested()) return false;
   const approvePath = transcript(repoConfig, `approve-pr${pr.number}`, cycleNumber);
-  const approval = await asRun(repoConfig, (signal) =>
+  const approval = await asRun(repoConfig, releaseRun(repoConfig, "releaseApproval", pr.number, pending), (signal) =>
     roleFor("reviewer", config)?.approvePromotion(repoConfig, config, pr.number, pr.headSha, logger, signal, approvePath) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));
   if (approval.kind === "refused") {
     await stopRelease(rt, repoConfig, pr.number, pending, `the Tech Lead refused to approve it at \`${short(pr.headSha)}\`: ${approval.reason}`, undefined, logger);
@@ -1903,7 +1908,7 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   }
   const deployPath = transcript(repoConfig, `deploy-pr${pr.number}`, cycleNumber);
   logger.info(`Release PR #${pr.number}: Tech Lead approved at ${short(pr.headSha)}; SRE deploying, transcript: ${deployPath}`);
-  const r = await asRun(repoConfig, (signal) => roleFor("deployer", config)?.deploy(repoConfig, config, pr.number, pr.headSha, logger, signal, deployPath) ?? Promise.resolve({ kind: "retry" as const, reason: "no deployer is enabled" }));
+  const r = await asRun(repoConfig, releaseRun(repoConfig, "deploy", pr.number, pending), (signal) => roleFor("deployer", config)?.deploy(repoConfig, config, pr.number, pr.headSha, logger, signal, deployPath) ?? Promise.resolve({ kind: "retry" as const, reason: "no deployer is enabled" }));
 
   if (r.kind !== "trailer" || !r.trailer.merged) {
     // If this cannot be cleared the next pass reads the PR: still open, the "deploying" record is dropped then.
@@ -2175,12 +2180,12 @@ export async function tryRelease(
     // held it, and a prod pass would close the reopened issues with the soak's finding unanswered (foreman#80).
     if (soakHeld(held)) {
       rlog.info(`Release PR #${held.pr}: re-soaking after ${held.hold ?? "a soak hold"}, transcript: ${path}`);
-      const sr = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, held, rlog, signal, path, "soak", true));
+      const sr = await asRun(repoConfig, "recorded", (signal) => verifyProd(repoConfig, config, held, rlog, signal, path, "soak", true));
       await settleSoak(rt, repoConfig, config, held, sr, rlog, true);
       return true;
     }
     rlog.info(`Release PR #${held.pr}: re-verifying production after ${held.hold ?? "a hold"}, transcript: ${path}`);
-    const r = await asRun(repoConfig, (signal) => verifyProd(repoConfig, config, held, rlog, signal, path, "prod"));
+    const r = await asRun(repoConfig, "recorded", (signal) => verifyProd(repoConfig, config, held, rlog, signal, path, "prod"));
     const v: Verdict = r.kind === "nothing" ? { kind: "defer", reason: r.reason } : await fromVerifyResult(rt, r, repoConfig, held.pr, rlog);
     await settle(rt, repoConfig, config, held, v, rlog);
     return true;

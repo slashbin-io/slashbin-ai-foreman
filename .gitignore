@@ -21,3 +21,5 @@ company-record/
 .github-records.json
 # Scratch homes of fenced builder sessions (src/session/confine.ts), under the state dir
 session-homes/
+# The local queue of step lines (src/activity/queue.ts), under the state dir
+/activity/

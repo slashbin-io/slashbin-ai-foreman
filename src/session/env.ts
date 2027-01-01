@@ -25,12 +25,6 @@ export interface SpawnOptions {
   maxTurns: number;
   maxDurationMs: number;
   /**
-   * Emit the full turn-by-turn interaction as newline-delimited JSON
-   * (`--output-format stream-json --verbose`) instead of just the final text.
-   * Used by the review phase so the transcript captures every tool call + result.
-   */
-  streamJson?: boolean;
-  /**
    * When set, the raw stdout/stderr stream is appended to this file verbatim for
    * post-hoc debugging. The directory is created if needed.
    */

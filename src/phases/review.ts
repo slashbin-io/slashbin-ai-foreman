@@ -1,5 +1,6 @@
 // The review phase: hand an open PR to the Tech Lead, apply its outcome.
 
+import { withActivity } from "../activity/session.js";
 import type { ReviewFallback } from "../plugins/contract.js";
 import { resolve } from "node:path";
 import type { AgentConfig, RepoConfig } from "../config.js";
@@ -246,7 +247,7 @@ async function reviewPass(
     await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp(), reviewer } }, null, reviewLogger);
     // The reviewer's "wrote nothing" exit (its engine unavailable) is a wait,
     // never a hand-off: no failure is charged and the repo asks again after a backoff.agentUnavailable wait.
-    let result = await agent.reviewPr(repoConfig, config, candidate.prNumber, reviewLogger, runAbort.signal, transcriptPath, onProgress, noMerge, undefined, candidate.rejudge === true)
+    let result = await withActivity(session, () => agent.reviewPr(repoConfig, config, candidate.prNumber, reviewLogger, runAbort.signal, transcriptPath, onProgress, noMerge, undefined, candidate.rejudge === true))
       .catch((e: unknown): ReviewFallback => ({ fallback: true, reason: `Tech Lead launch threw: ${String(e)}` }));
     // The empty-POST defer is bounded: once it has spent repoFailure.maxFailures waits in a row, the review fails as
     // any other (charged, the existing failure handling) instead of deferring forever.

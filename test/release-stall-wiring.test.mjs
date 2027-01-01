@@ -24,6 +24,7 @@ import { registerPlugin, startPlugins, activeWorkSource, setCodeHost } from "../
 import { githubCodeHost } from "../dist/plugins/github.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 import { withFreshMemory } from "./fresh-memory.mjs";
+import { agentSteps, assertLive, recordActivity } from "./activity-agent.mjs";
 let rt = new ForemanRuntime();
 
 await startAgentPlugins();
@@ -147,6 +148,7 @@ if (args.includes("--preview")) { process.stdout.write("preview disabled. Nothin
 fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify([${JSON.stringify(name)}, ...args]) + "\\n");
 const ctl = JSON.parse(fs.readFileSync(${JSON.stringify(CTL)}, "utf8"));
 const kind = args[0] === "verify" ? args[args.indexOf("--mode") + 1] : args[0] === "deploy" ? "deploy" : args[0] === "review-landed" ? "landed" : "approve";
+${agentSteps(join(tmp, "activity"))}
 if (kind === "landed") {
   // The Tech Lead's landed review (EM#4646): CTL.landed is the verdict; the trailer names exactly the asked range.
   const v = JSON.parse(fs.readFileSync(${JSON.stringify(CTL)}, "utf8")).landed;
@@ -426,7 +428,8 @@ for (const flag of ["on", "off"]) {
     setLabels(5, ["approved", "release pending", "blocked"]);
     blockedBy({ 5: [fixCard(50, "closed"), fixCard(51, "open", "pr merged")] });
     tlRefusal(5);
-    assert.equal(await run(), false);
+    const q = await recordActivity(join(tmp, "activity"), "steps", async () => assert.equal(await run(), false));
+    assertLive(q, "landedReview", { repo: REPO, cards: [5], pr: 100 });
     const landed = agentCalls().filter((c) => c[1] === "review-landed");
     assert.equal(landed.length, 1);
     assert.equal(landed[0][landed[0].indexOf("--from") + 1], MERGE);

@@ -1,3 +1,4 @@
+import { withActivity } from "../activity/session.js";
 import { detectUpstreamLimit } from "../refusal.js";
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -50,7 +51,8 @@ export async function runCustomStage(
 
   const transcriptPath = phaseTranscriptPath(`stage-${stage.id}`, config.name);
   logger.info(`Starting stage "${stage.id}" for ${config.name} on PR #${input.prNumber} — transcript: ${transcriptPath}`);
-  const result = await spawnClaudeWithOptions(
+  const about = { phase: `stage:${stage.id}`, repo: config.githubRepo, items: input.issueNumbers.map((issueNumber) => ({ issueNumber, repo: config.githubRepo })), pr: input.prNumber };
+  const result = await withActivity(about, () => spawnClaudeWithOptions(
     prompt,
     {
       trust,
@@ -81,7 +83,7 @@ export async function runCustomStage(
     },
     logger,
     abortSignal,
-  );
+  ));
 
   if (result.timedOut) return { verdict: "failed", reason: "timed out" };
   if (result.exitCode !== 0) {

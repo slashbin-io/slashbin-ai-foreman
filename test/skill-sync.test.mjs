@@ -318,7 +318,7 @@ test("default config: skill sync is off, and an off config touches nothing", asy
 test("the implement phase calls the sync only when enabled, before the session, and settles it after", async () => {
   const src = readFileSync(join(root, "src/phases/implement.ts"), "utf8");
   const sync = src.indexOf("if (config.skillSync?.enabled) skillSync = await rt.skillSync.syncSkillsForIssue(");
-  const session = src.indexOf("await implementApprovedIssues(");
+  const session = src.indexOf("=> implementApprovedIssues(");
   const settle = src.indexOf("if (skillSync) await settleSkillSync(");
   assert.ok(sync > 0 && sync < session, "the copy must be fresh before the session reads it");
   assert.ok(settle > session, "settled once the session ends");
@@ -404,9 +404,9 @@ test("local base ahead of origin is reported and left alone", async () => {
 test("the implement phase aligns local base before the sync and the session", async () => {
   const src = readFileSync(join(root, "src/phases/implement.ts"), "utf8");
   const align = src.indexOf("await alignLocalBase(repoConfig, repoLogger)");
-  assert.ok(align > 0 && align < src.indexOf("skillSync = await rt.skillSync.syncSkillsForIssue(") && align < src.indexOf("await implementApprovedIssues("));
+  assert.ok(align > 0 && align < src.indexOf("skillSync = await rt.skillSync.syncSkillsForIssue(") && align < src.indexOf("=> implementApprovedIssues("));
   const start = src.indexOf("await resolveStartRef(repoConfig, skillSync)");
-  assert.ok(start > src.indexOf("skillSync = await rt.skillSync.syncSkillsForIssue(") && start < src.indexOf("await implementApprovedIssues("), "the start ref is resolved after the sync, before the session");
+  assert.ok(start > src.indexOf("skillSync = await rt.skillSync.syncSkillsForIssue(") && start < src.indexOf("=> implementApprovedIssues("), "the start ref is resolved after the sync, before the session");
 });
 
 test("seat runtime: a checkout behind its upstream is fast-forwarded (branch read from upstream)", async () => {

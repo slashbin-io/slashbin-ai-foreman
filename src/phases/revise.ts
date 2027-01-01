@@ -1,5 +1,6 @@
 // The revise phase: address review feedback on an open PR.
 
+import { withActivity } from "../activity/session.js";
 import { preflightBeforeReview } from "./preflight-gate.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -244,10 +245,10 @@ export async function tryRevision(
     await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp() } }, null, revLogger);
     // QA before the merge: its FAIL is a PR comment, not a review, so the session is handed its failing lines.
     const qaFeedback = (await qaBeforeMergeApplies(repoConfig, config)) === true ? await latestQaFailLines(repoConfig, pending.pr.number, head, revLogger) : undefined;
-    const result = await revisePRFeedback(
+    const result = await withActivity(session, () => revisePRFeedback(
       rt.trust, repoConfig, revLogger, runAbort.signal,
       pending.pr.number, pending.issueNumbers, qaFeedback, beforeSha, headBranch,
-    ).catch(reportLaunchThrew);
+    )).catch(reportLaunchThrew);
     reportRefusal(runnerName(), result.upstreamLimit);
     ended = result.success
       ? { status: "finished", outcome: result.noCommit ? "noWork" : "completed", detail: result.noCommit ? `no commit: ${result.noCommitReason ?? "branch already correct"}` : "changes pushed, back to review" }

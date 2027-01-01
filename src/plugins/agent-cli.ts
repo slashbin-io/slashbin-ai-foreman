@@ -4,6 +4,8 @@ import { dirname, join } from "node:path";
 import type { AgentConfig } from "../config.js";
 import { createStreamRedactor, secretValues } from "../session/env.js";
 import { redactAll } from "../redact.js";
+import { ActivityLineFilter } from "../activity/line.js";
+import { currentActivity } from "../activity/session.js";
 import type { ReviewTrailer } from "../session/protocol.js";
 import type { UnrelatedErrors } from "./contract.js";
 
@@ -30,7 +32,9 @@ export interface CliRunOptions {
 /**
  * Run `node <dir>/<script> ...args`: cwd the agent's checkout, its own env, a
  * kill at `maxMs` or on abort, and the session secrets redacted at every sink
- * (the transcript as it streams, and the stdout/stderr returned).
+ * (the transcript as it streams, and the stdout/stderr returned). Its `AGENT_ACTIVITY`
+ * lines (docs/activity.md) are its steps: they stay in the transcript and are taken out
+ * of what is returned, so no reader of its last line or its tail meets one.
  */
 export async function runAgentCli(
   dir: string,
@@ -46,13 +50,17 @@ export async function runAgentCli(
   const secrets = secretValues(agentConfig.sessionEnv ?? []);
   const outRedactor = createStreamRedactor(secrets);
   const errRedactor = createStreamRedactor(secrets);
+  const activity = currentActivity();
+  const steps = activity?.source();
+  const outLines = new ActivityLineFilter((l) => steps?.line(l));
+  const errLines = new ActivityLineFilter((l) => steps?.line(l));
   const flags = opts.appendTranscript === false ? "w" : "a";
   return new Promise<CliRun>((resolveRun) => {
     const child = spawn("node", [join(dir, script), ...args], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     const log = transcriptPath ? (mkdirSync(dirname(transcriptPath), { recursive: true }), createWriteStream(transcriptPath, { flags })) : null;
-    child.stdout.on("data", (b: Buffer) => { const t = b.toString(); stdout += t; log?.write(outRedactor.push(t)); });
-    child.stderr.on("data", (b: Buffer) => { const t = b.toString(); stderr += t; log?.write(errRedactor.push(t)); opts.onStderr?.(t); });
+    child.stdout.on("data", (b: Buffer) => { const t = b.toString(); stdout += outLines.push(t); log?.write(outRedactor.push(t)); });
+    child.stderr.on("data", (b: Buffer) => { const t = b.toString(), said = errLines.push(t); stderr += said; log?.write(errRedactor.push(t)); if (said) opts.onStderr?.(said); });
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, maxMs);
     const onAbort = () => child.kill("SIGTERM");
     abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -60,6 +68,11 @@ export async function runAgentCli(
     child.on("close", (code) => {
       clearTimeout(timer);
       abortSignal?.removeEventListener("abort", onAbort);
+      stdout += outLines.flush();
+      const errRest = errLines.flush();
+      stderr += errRest;
+      if (errRest) opts.onStderr?.(errRest);
+      activity?.exited(code, timedOut);
       opts.onClose?.();
       if (log) {
         log.write(outRedactor.flush());

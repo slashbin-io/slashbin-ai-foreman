@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import type { SessionEvent, SessionOutcome, WorkItem } from "./adapters.js";
 import type { Logger } from "./logger.js";
+import { withActivity } from "./activity/session.js";
 import { emitProcessEvent } from "./work-source.js";
 import { BASE_URL_ENV } from "./metrics/ship.js";
 
@@ -39,7 +40,7 @@ export async function recordRun<T>(
   await emitProcessEvent({ kind: "session", session: { ...base, runId, status: "started", at: stamp() } }, logger);
   let result: T;
   try {
-    result = await run();
+    result = await withActivity({ ...base, runId }, run);
   } catch (err) {
     await emitProcessEvent({
       kind: "session",

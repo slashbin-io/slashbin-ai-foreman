@@ -3,6 +3,7 @@
 // head and hand its findings back to a fix session on the same branch. QA's `check --local` stays the independent
 // gate; this only moves the cheap defects from after the Tech Lead's review to the build. It never blocks the PR:
 // could-not-run and findings still unresolved after the rounds are said on the PR and the PR goes on.
+import { withActivity } from "../activity/session.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { PreflightOutcome } from "../plugins/contract.js";
@@ -94,6 +95,7 @@ export function realPreflightDeps(
   pr: number, headBranch: string, issueNumbers: number[],
 ): PreflightGateDeps {
   const host = codeHost();
+  const about = { phase: "preflight", repo: repoConfig.githubRepo, items: issueNumbers.map((issueNumber) => ({ issueNumber, repo: repoConfig.githubRepo })), pr };
   return {
     covers: async () => { const qa = await qaFor(repoConfig, config); return qa === "unknown" ? "unknown" : qa !== undefined; },
     headSha: () => host.getRemoteBranchSha(repoConfig.githubRepo, headBranch, repoConfig.repoPath, logger),
@@ -101,10 +103,10 @@ export function realPreflightDeps(
       const qa = await qaFor(repoConfig, config);
       if (!qa || qa === "unknown" || !qa.preflight) return null;
       const out = qaOutputDir("preflight", repoConfig.githubRepo.replace("/", "__"), String(pr), String(round));
-      return qa.preflight(repoConfig, config, { repo: repoConfig.githubRepo, ref: sha, out }, logger);
+      return withActivity(about, () => qa.preflight!(repoConfig, config, { repo: repoConfig.githubRepo, ref: sha, out }, logger));
     },
     fix: async (findings) => {
-      const r = await revisePRFeedback(trust, repoConfig, logger, signal, pr, issueNumbers, findings, undefined, headBranch, "preflight");
+      const r = await withActivity({ ...about, phase: "preflightFix" }, () => revisePRFeedback(trust, repoConfig, logger, signal, pr, issueNumbers, findings, undefined, headBranch, "preflight"));
       return r.success && !r.noCommit;
     },
     comment: (body) => host.commentOnPr(repoConfig, pr, body),

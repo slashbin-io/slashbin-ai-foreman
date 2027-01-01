@@ -11,6 +11,7 @@ import { loadConfig } from "../dist/config.js";
 import { reviewLandedRange, landedReviewEnabled, landedDedupeKey } from "../dist/phases/landed-range.js";
 import { parseLandedTrailer, reviewLandedViaTechLead, TECH_LEAD_APPROVE_MAX_DURATION_MS } from "../dist/plugins/tech-lead.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
+import { agentSteps, assertLive, recordActivity } from "./activity-agent.mjs";
 import { EmHandoffs, HandoffNotSaved, UNSTICK_KINDS, UNSTICK_LIFECYCLES, EVENT_KINDS } from "../dist/unstick.js";
 
 await startAgentPlugins();
@@ -29,6 +30,7 @@ import { appendFileSync } from "node:fs";
 const argv = process.argv.slice(2);
 appendFileSync(${JSON.stringify(join(dir, "calls.jsonl"))}, JSON.stringify(argv) + "\\n");
 const at = (f) => argv[argv.indexOf(f) + 1];
+${agentSteps(join(dir, "activity"))}
 const out = ${JSON.stringify(out)}.replace("{from}", at("--from")).replace("{to}", at("--to"));
 const finish = () => { if (out) console.log(out); process.exit(${code}); };
 ${sleepMs ? `setTimeout(finish, ${sleepMs});` : "finish();"}
@@ -254,7 +256,7 @@ test("parseLandedTrailer matches only this range and a known verdict", () => {
 test("asActiveRun: registered while it runs with the controller's signal, gone after success or failure", async () => {
   const { asActiveRun, activeRuns } = await import("../dist/phases/common.js");
   const before = activeRuns.size;
-  const got = await asActiveRun("r", async (signal) => {
+  const got = await asActiveRun("r", "recorded", async (signal) => {
     const mine = [...activeRuns].find(([ac, name]) => ac.signal === signal && name === "r");
     assert.ok(mine, "registered under the repo name with its own signal");
     mine[0].abort();
@@ -263,6 +265,14 @@ test("asActiveRun: registered while it runs with the controller's signal, gone a
   });
   assert.equal(got, 7);
   assert.equal(activeRuns.size, before);
-  await assert.rejects(asActiveRun("r", async () => { throw new Error("boom"); }), /boom/);
+  await assert.rejects(asActiveRun("r", "recorded", async () => { throw new Error("boom"); }), /boom/);
   assert.equal(activeRuns.size, before);
 });
+
+test("activity: a landed review shows a start, its live step and an end, and its verdict counts as before", () => flag(true, async () => {
+  const h = harness({ record: { landedHead: A } });
+  const tl = fakeTechLead();
+  const q = await recordActivity(join(tl.dir, "activity"), "steps", async () => assert.equal(await pass(h, tl, B), "checked"));
+  assertLive(q, "landedReview", { repo: "o/r", cards: [] });
+  assert.equal(h.record().landedHead, B);
+}));

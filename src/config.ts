@@ -551,6 +551,8 @@ export const configSchema = z.object({
     enabled: z.boolean().default(false),
     // The `service.name` on every span.
     serviceName: z.string().min(1).default("foreman"),
+    // Also send one line per step of every session, through a local queue (docs/activity.md). Needs `enabled`. Off by default.
+    activity: z.boolean().default(false),
   }).prefault({}),
 
   // --- Work board ---
@@ -581,7 +583,7 @@ export interface DependabotConfig { readonly securityOnly: boolean }
 export interface MetricsConfig { readonly enabled: boolean; readonly path?: string; readonly retentionDays: number }
 
 /** The OpenTelemetry observer's settings (`otel` block). */
-export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string }
+export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string; readonly activity: boolean }
 
 /** The work-board observer's settings (`workBoard` block). */
 export interface WorkBoardConfig { readonly enabled: boolean }
@@ -1137,7 +1139,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     github,
     dependabot: Object.freeze({ securityOnly: parsed.dependabot.securityOnly }),
     metrics: Object.freeze({ enabled: parsed.metrics.enabled, path: parsed.metrics.path, retentionDays: parsed.metrics.retentionDays }),
-    otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName }),
+    otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName, activity: parsed.otel.activity }),
     workBoard: Object.freeze({ enabled: parsed.workBoard.enabled }),
     workRequests: Object.freeze({ enabled: parsed.workRequests.enabled, to: Object.freeze({ ...parsed.workRequests.to }) }),
     epicRefLabel: parsed.epicRefLabel,

@@ -9,6 +9,8 @@ import { isUntrustedWarning, type ClaudeTrust } from "../claude-trust.js";
 import { contractBlock, contractReaderPath } from "../handoff-contract.js";
 import { SESSION_SECRET_GATE, sessionSettings } from "./secret-gate.js";
 import { buildSessionEnv, createStreamRedactor, secretValues, type SpawnOptions } from "./env.js";
+import { currentActivity } from "../activity/session.js";
+import { StreamOutput } from "../activity/stream.js";
 import { confineBwrap, confineCommand, createSessionHome, removeSessionHome, writeSessionGitConfig } from "./confine.js";
 
 const FOREMAN_OVERRIDES = resolve(
@@ -144,7 +146,11 @@ export async function spawnClaudeWithOptions(
     args.push("--append-system-prompt-file", FOREMAN_OVERRIDES);
   }
 
-  if (opts.streamJson) {
+  // With activity on (docs/activity.md) the session prints its tool calls as it makes them. StreamOutput turns them into
+  // steps and hands back the text a plain run prints, so the transcript and every reader of stdout are unchanged.
+  const activity = currentActivity();
+  const stream = activity && new StreamOutput(activity.source(), opts.maxTurns);
+  if (stream) {
     args.push("--output-format", "stream-json", "--verbose");
   }
 
@@ -252,6 +258,7 @@ export async function spawnClaudeWithOptions(
     const finish = (r: SpawnResult) => {
       if (finished) return;
       finished = true;
+      activity?.exited(r.exitCode, r.timedOut);
       if (sessionHome) {
         const home = sessionHome;
         sessionHome = null;
@@ -307,11 +314,11 @@ export async function spawnClaudeWithOptions(
     child.stdin?.on("error", () => {});
     child.stdin?.end(prompt);
 
-    child.stdout?.on("data", (data: Buffer) => {
-      const text = data.toString();
+    const onStdout = (text: string) => {
       stdout += text;
       transcript?.write(outRedactor.push(text));
-    });
+    };
+    child.stdout?.on("data", (data: Buffer) => onStdout(stream ? stream.push(data) : data.toString()));
 
     child.stderr?.on("data", (data: Buffer) => {
       const text = data.toString();
@@ -335,6 +342,7 @@ export async function spawnClaudeWithOptions(
       clearTimeout(timeout);
       if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
       child = null;
+      if (stream) onStdout(stream.end());
       finish({ stdout, stderr, exitCode: code, timedOut });
     });
   });

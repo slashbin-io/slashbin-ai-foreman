@@ -1,5 +1,6 @@
 // The verify phase: dev verification of merged work, with holds and retries.
 
+import { withActivity } from "../activity/session.js";
 import { resolve } from "node:path";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -586,7 +587,7 @@ export async function tryVerify(
   try {
     await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp() } }, null, vlog);
     const forceKey = `${repoName}#${target.prNumber}`;
-    const sre = await verifier.verifyDev(repoConfig, config, target.prNumber, vlog, runAbort.signal, transcriptPath, rt.memory.verifyForce.has(forceKey))
+    const sre = await withActivity(session, () => verifier.verifyDev(repoConfig, config, target.prNumber, vlog, runAbort.signal, transcriptPath, rt.memory.verifyForce.has(forceKey)))
       .catch((e: unknown) => ({ kind: "error" as const, error: `SRE launch threw: ${String(e)}` }));
     // The SRE is a foreign process that writes labels and comments: its run must invalidate what the next scan reads.
     codeHost().forgetOpenPrs(repoConfig.githubRepo);
@@ -614,7 +615,7 @@ export async function tryVerify(
       // QA runs inside this verify run: its own run, parented, so the verify run's time is never counted twice.
       const qaSession = { ...session, phase: "qa" as const, reviewer: "QA", runId: newRunId(), parentRunId: session.runId };
       await emit(rt, { kind: "session", session: { ...qaSession, status: "started", at: stamp() } }, null, vlog);
-      r = await applyQaGate(sre, repoConfig.githubRepo, target.prNumber, realQaDeps(repoConfig, config, vlog), vlog);
+      r = await withActivity(qaSession, () => applyQaGate(sre, repoConfig.githubRepo, target.prNumber, realQaDeps(repoConfig, config, vlog), vlog));
       // A QA verdict is delivered whether it passes or fails; a hold, an error or a crash is not.
       await emit(rt, { kind: "session", session: { ...qaSession, status: r.kind === "verdict" && r.pass ? "finished" : "failed", outcome: isDeliveredVerdict(r) ? "completed" : "failed", workedItems: items, at: stamp() } }, null, vlog);
     }
