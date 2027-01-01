@@ -196,7 +196,9 @@ export class OtelPlugin implements ForemanPlugin {
   }
 
   reconfigure(config: AgentConfig, ctx: PluginContext): void {
-    if (config.otel.serviceName !== this.name || (config.otel.activity === true) !== this.activity || (!this.provider && !this.sender)) {
+    // Nothing running is tried again only when there is an address to try: without one, a reload just repeats the warning.
+    const retry = !this.provider && !this.sender && (otelEndpointSet() || Boolean(logsEndpoint()));
+    if (config.otel.serviceName !== this.name || (config.otel.activity === true) !== this.activity || retry) {
       this.stop();
       this.start(config, ctx);
     }

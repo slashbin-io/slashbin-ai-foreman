@@ -81,7 +81,7 @@ out and are dropped by age, whichever Foreman wrote them.
   A batch whose answer was lost is sent again.
 - **Refused batch** (HTTP 400, 413 or 422): dropped and counted, since sending it again cannot help. Any other
   failure waits and is retried.
-- **Queue limit:** 2 GB. Past it the oldest lines are dropped and counted. A line caught in the middle of that may be counted and still sent.
+- **Queue limit:** 2 GB, measured at every write over every file in the queue. Past it the oldest files are dropped and their lines counted. A line caught in the middle of that may be counted and still sent.
 - **Daily limit:** 1.5 GB a day (UTC), measured as sent. Past it only the minute report goes out and the lines wait.
 
 Look for `activity:` in the daemon log: it says when the store stops and starts taking lines, and when lines are dropped.

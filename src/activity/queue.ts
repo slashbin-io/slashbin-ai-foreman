@@ -46,6 +46,10 @@ export function linesIn(text: string): number {
   }, 0);
 }
 
+const lineOf = (record: ActivityRecord): Buffer => Buffer.from(`${JSON.stringify(record)}\n`);
+/** The losses a writer reports in the queue itself. */
+const OWED = ["write-failed", "queue-full"] as const;
+
 /**
  * One writer of the queue. Writers that share the directory share its cap, so any of them may remove another's segment,
  * the one being written included. A removed segment's name never comes back: its writer sees it gone and opens a new
@@ -58,7 +62,7 @@ export class ActivityQueue {
   private opened = 0;
   private size = 0;
   /** Lines lost and not yet reported in the queue itself: a write that failed, and segments removed at the cap. */
-  private readonly owed: Record<Extract<LostReason, "write-failed" | "queue-full">, number> = { "write-failed": 0, "queue-full": 0 };
+  private readonly owed: Record<(typeof OWED)[number], number> = { "write-failed": 0, "queue-full": 0 };
 
   constructor(readonly dir: string, private readonly instance: string, private readonly logger: Logger, private readonly limits: QueueLimits = QUEUE_LIMITS) {}
 
@@ -66,8 +70,9 @@ export class ActivityQueue {
   write(record: ActivityRecord): void {
     try {
       for (let move = 0; ; move++) {
-        if (!this.path || this.size >= this.limits.segmentBytes || Date.now() - this.opened >= SEGMENT_MAX_AGE_MS) this.roll();
-        if (this.settle() && this.append(record)) return;
+        this.makeRoom(lineOf(record).length);
+        this.ensureOpen();
+        if (this.settle() && this.append(record)) break;
         if (move === MOVES) throw Object.assign(new Error("segment removed"), { code: "ENOENT" });
         this.path = "";
       }
@@ -76,15 +81,28 @@ export class ActivityQueue {
       this.owed["write-failed"] += 1;
       // A failed write may have left half a line: the next one starts a new file.
       this.path = "";
+      return;
     }
+    // Another process may have written between the measure and the write. Each measures again after its own, so the last one puts it right.
+    try {
+      while (this.makeRoom(0)) {
+        this.ensureOpen();
+        if (!this.settle()) this.path = "";
+      }
+    } catch { this.path = ""; /* what was dropped stays owed, and the next line reports it */ }
+  }
+
+  /** The line that reports what is owed for `reason`. */
+  private lost(reason: LostReason, lines: number): ActivityRecord {
+    return { kind: "lost", instance: this.instance, time: new Date().toISOString(), lines, reason };
   }
 
   /** Report in the queue what was lost before this line. Owed until that is written. False when the segment was removed. */
   private settle(): boolean {
-    for (const reason of ["write-failed", "queue-full"] as const) {
+    for (const reason of OWED) {
       const lines = this.owed[reason];
       if (!lines) continue;
-      if (!this.append({ kind: "lost", instance: this.instance, time: new Date().toISOString(), lines, reason })) return false;
+      if (!this.append(this.lost(reason, lines))) return false;
       this.owed[reason] = 0;
       if (reason === "write-failed") this.logger.warn("activity: the local queue can be written again");
     }
@@ -96,7 +114,7 @@ export class ActivityQueue {
    * been counted as lost there, so the caller writes it again to a new one.
    */
   private append(record: ActivityRecord): boolean {
-    const line = Buffer.from(`${JSON.stringify(record)}\n`);
+    const line = lineOf(record);
     let fd: number;
     // Never creates the file: a removed segment must not come back under its old name.
     try { fd = openSync(this.path, constants.O_WRONLY | constants.O_APPEND); } catch (err) {
@@ -111,20 +129,33 @@ export class ActivityQueue {
     return existsSync(this.path);
   }
 
-  /** Start a new segment, first dropping the oldest ones that would take the queue past its cap. */
-  private roll(): void {
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+  /**
+   * Drop the oldest segments, whoever wrote them, until `bytes` more and the report of what is owed fit under the cap.
+   * Every file counts at its size now, other writers' open ones too. Says whether any had to go.
+   */
+  private makeRoom(bytes: number): boolean {
     const held = segments(this.dir).flatMap(({ name }) => { try { return [{ name, size: statSync(join(this.dir, name)).size }]; } catch { return []; } });
-    let total = held.reduce((n, s) => n + s.size, 0), dropped = 0;
+    const needed = (): number => OWED.reduce((n, reason) => n + (this.owed[reason] ? lineOf(this.lost(reason, this.owed[reason])).length : 0), bytes);
+    let total = held.reduce((n, s) => n + s.size, 0), dropped = 0, removed = false;
     for (const s of held) {
-      if (total + this.limits.segmentBytes <= this.limits.capBytes) break;
-      dropped += this.evict(s.name);
+      if (total + needed() <= this.limits.capBytes) break;
+      const path = join(this.dir, s.name), lines = this.evict(s.name);
+      // One that cannot be removed still takes its space.
+      if (existsSync(path)) continue;
+      if (path === this.path) this.path = "";
+      this.owed["queue-full"] += lines;
+      dropped += lines;
       total -= s.size;
+      removed = true;
     }
-    if (dropped) {
-      this.owed["queue-full"] += dropped;
-      this.logger.warn(`activity: the local queue is full; the oldest ${dropped} line(s) were dropped`);
-    }
+    if (dropped) this.logger.warn(`activity: the local queue is full; the oldest ${dropped} line(s) were dropped`);
+    return removed;
+  }
+
+  /** Start a new segment when there is none open, or the open one is full or old. */
+  private ensureOpen(): void {
+    if (this.path && this.size < this.limits.segmentBytes && Date.now() - this.opened < SEGMENT_MAX_AGE_MS) return;
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     // Later than this writer's last one even if the clock stepped back, so its segments stay in order.
     this.opened = Math.max(Date.now(), this.opened + 1);
     this.index += 1;

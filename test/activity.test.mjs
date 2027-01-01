@@ -129,6 +129,7 @@ test("a queue that cannot be written never throws, warns once, and counts what i
 });
 
 const readAll = (dir) => segments(dir).flatMap((s) => readFileSync(join(dir, s.name), "utf8").trim().split("\n").filter(Boolean).map(readRecord));
+const bytesIn = (dir) => segments(dir).reduce((n, s) => n + statSync(join(dir, s.name)).size, 0);
 const tally = (rows) => ({ seqs: rows.filter((r) => r.kind === "step").map((r) => r.seq), lost: rows.filter((r) => r.kind === "lost").reduce((n, r) => n + r.lines, 0) });
 
 for (const restarted of [false, true]) {
@@ -153,6 +154,34 @@ for (const restarted of [false, true]) {
   });
 }
 
+test("writers that take turns stay under the shared cap after every write, and drop the oldest first", (t) => {
+  const size = JSON.stringify(rec(100)).length + 1;
+  for (const [writers, segment, cap] of [[2, 5, 8], [3, 4, 9], [5, 6, 10], [2, 3, 30]]) {
+    const dir = scratch(t), all = Array.from({ length: writers }, () => new ActivityQueue(dir, INSTANCE, logger(), { segmentBytes: size * segment, capBytes: size * cap }));
+    let gone = [], before = [];
+    for (let i = 0; i < 90; i++) {
+      all[i % writers].write(rec(100 + i));
+      const at = `${writers} writers, line ${i + 1}`, now = segments(dir).map((s) => s.name), { seqs, lost } = tally(readAll(dir));
+      assert.ok(bytesIn(dir) <= size * cap, `${at}: ${bytesIn(dir)} bytes, cap ${size * cap}`);
+      assert.equal(seqs.length + lost, i + 1, `${at}: kept and counted lost add up`);
+      assert.ok(seqs.includes(100 + i), `${at}: the newest line is kept`);
+      const left = before.filter((n) => !now.includes(n));
+      assert.deepEqual(left, before.slice(0, left.length), `${at}: the oldest files went first`);
+      assert.ok(!now.some((n) => gone.includes(n)), `${at}: no removed name comes back`);
+      gone = gone.concat(left); before = now;
+    }
+    assert.ok(gone.length > 0);
+  }
+});
+
+test("a full queue whose files cannot be removed does not hang a write", { skip: process.getuid?.() === 0 }, (t) => {
+  const dir = scratch(t), size = JSON.stringify(rec(100)).length + 1, q = new ActivityQueue(dir, INSTANCE, logger(), { segmentBytes: size * 9, capBytes: size * 2 });
+  q.write(rec(100)); q.write(rec(101));
+  chmodSync(dir, 0o500);
+  try { q.write(rec(102)); } finally { chmodSync(dir, 0o700); }
+  assert.equal(tally(readAll(dir)).seqs.at(-1), 102);
+});
+
 test("files go out and are dropped by age, not by which writer started first", async (t) => {
   const dir = scratch(t), st = await store(t), size = JSON.stringify(rec(100)).length + 1, pause = () => new Promise((ok) => setTimeout(ok, 3));
   const queue = async (capBytes) => { const q = new ActivityQueue(dir, INSTANCE, logger(), { segmentBytes: size * 3, capBytes }); await pause(); return q; };
@@ -176,6 +205,7 @@ const r = ${JSON.stringify(rec(1))}, from = Number(process.argv[1]);
 for (let i = 0; i < ${N}; i++) q.write({ ...r, seq: from + i });`;
   await Promise.all([1, 10_001].map((from) => promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, String(from)])));
   const { seqs, lost } = tally(readAll(dir));
+  assert.ok(bytesIn(dir) <= size * 12, "under the shared cap once both are done");
   // A line caught in a removal is written again, so the count can only be over.
   assert.ok(new Set(seqs).size + lost >= 2 * N, `${new Set(seqs).size} kept + ${lost} lost < ${2 * N}`);
 });
@@ -243,6 +273,9 @@ test("a logs address alone sends steps and no traces; a reload starts, keeps and
   p.start(cfg(true), ctx);
   assert.equal(activityQueue() ?? null, null, "no address: nothing is queued");
   assert.ok(ctx.logger.lines.some((m) => m.includes("logs address")));
+  const said = ctx.logger.lines.length;
+  p.reconfigure(cfg(true), ctx);
+  assert.equal(ctx.logger.lines.length, said, "a reload does not say it again");
   p.stop();
   process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = (await store(t)).url;
   p.start(cfg(false), ctx);
