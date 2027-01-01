@@ -3,6 +3,7 @@
 // client gets an injected fake fetch — no Paperclip, no network.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { hostname } from "node:os";
 import { PaperclipClient } from "../dist/paperclip/client.js";
 import { PaperclipMirror } from "../dist/paperclip/mirror.js";
 import { createRepoIdentity, REPO_KEY_TTL_MS } from "../dist/paperclip/repo-identity.js";
@@ -511,6 +512,9 @@ test("each step hands the card to its configured agent with exactly one stage la
   assert.equal(r.labelIds.filter((id) => fake.labels.find((l) => l.id === id)?.name === "issue").length, 1, "never twice");
 });
 
+/** `row` as this computer's lease carries it, renewed at whatever time the lease says. */
+const leaseRow = (fake, row) => ({ ...row, computer: hostname(), at: fake.agent.metadata.foremanLive.leaseAt });
+
 test("a review session holds the card in progress under the reviewer, noted by name, and returns it when it ends", async () => {
   const fake = fakePaperclip([row("r7", 7, { status: "in_review", assigneeAgentId: "agent-rev" })]);
   const { mirror } = mirrorOn(fake, TEAM);
@@ -518,7 +522,7 @@ test("a review session holds the card in progress under the reviewer, noted by n
   await mirror.onSession({ phase: "review", status: "started", repo: "example/r", items: [item], pr: 9, reviewer: "Tech Lead" }, logger());
   assert.equal(r.status, "in_progress");
   assert.equal(r.assigneeAgentId, "agent-rev");
-  assert.deepEqual(fake.agent.metadata.foremanLive.rows, [{ id: "r7", phase: "review" }]);
+  assert.deepEqual(fake.agent.metadata.foremanLive.rows, [leaseRow(fake, { id: "r7", phase: "review" })]);
   // The verdict lands while the session still runs: kept, applied at the end.
   await mirror.onState(item, "inReview", "approved", repoConfig, logger());
   assert.equal(r.status, "in_progress", "a live session keeps its card in progress");
@@ -583,7 +587,89 @@ test("a key set on the agent while the Foreman runs survives its next lease writ
   fake.agent.metadata = { ...fake.agent.metadata, githubLogin: "slashbin-foreman" };
   await mirror.onSession({ phase: "review", status: "started", repo: "example/r", items: [item], pr: 9, reviewer: "Tech Lead" }, logger());
   assert.equal(fake.agent.metadata.githubLogin, "slashbin-foreman");
-  assert.deepEqual(fake.agent.metadata.foremanLive.rows, [{ id: "r7", phase: "review" }]);
+  assert.deepEqual(fake.agent.metadata.foremanLive.rows, [leaseRow(fake, { id: "r7", phase: "review" })]);
+});
+
+// --- One lease shared by Foremen on several computers (Foreman #586) ---
+
+const minutesAgo = (n) => new Date(Date.now() - n * 60_000).toISOString();
+const theirs = (id, at) => ({ id, phase: "implement", fallback: "changesRequested", computer: "other-computer", at });
+const onLease = (fake, ...rows) => { fake.agent.metadata = { foremanLive: { leaseAt: minutesAgo(1), rows } }; };
+const leased = (fake) => fake.agent.metadata.foremanLive.rows.map((r) => r.id).sort();
+
+test("a card another computer took is left alone, whatever status this Foreman last saw", async () => {
+  const fake = fakePaperclip([row("r7", 7, { status: "todo" })]);
+  const { mirror } = mirrorOn(fake, TEAM);
+  await mirror.onState(item, "new", "inReview", repoConfig, logger()); // the index now reads it out of progress
+  fake.rows[0].status = "in_progress";
+  onLease(fake, theirs("r7", minutesAgo(1)));
+  await mirror.onState(item, "inReview", "changesRequested", repoConfig, logger());
+  assert.equal(fake.rows[0].status, "in_progress", "the other computer's session keeps its card");
+  assert.deepEqual(leased(fake), ["r7"]);
+});
+
+test("an unreadable lease returns no card and writes nothing", async () => {
+  const base = fakePaperclip([row("r7", 7, { status: "in_progress" })]);
+  onLease(base, theirs("r7", minutesAgo(40)));
+  const fake = { ...base, fetch: async (url, init) => (new URL(url).pathname === `/api/agents/${AGENT}`
+    ? new Response(JSON.stringify({ error: "down" }), { status: 503 }) : base.fetch(url, init)) };
+  const { mirror } = mirrorOn(fake, TEAM);
+  await mirror.recoverLease();
+  await mirror.onState(item, "new", "inReview", repoConfig, logger());
+  assert.equal(base.rows[0].status, "in_progress");
+  assert.deepEqual(base.calls.filter((c) => c.method === "PATCH"), []);
+});
+
+for (const status of ["in_progress", "in_review"]) test(`a row renewed between the read that found it lapsed and the write that would drop it stays (card ${status})`, async () => {
+  const base = fakePaperclip([row("r7", 7, { status })]);
+  onLease(base, theirs("r7", minutesAgo(40)));
+  // The other computer renews just as this Foreman reads the card it means to return.
+  const renewed = new Date().toISOString();
+  const fake = { ...base, fetch: async (url, init = {}) => {
+    if ((init.method ?? "GET") === "GET" && new URL(url).pathname === "/api/issues/r7") onLease(base, theirs("r7", renewed));
+    return base.fetch(url, init);
+  } };
+  const { mirror } = mirrorOn(fake, TEAM);
+  await mirror.recoverLease();
+  assert.equal(base.rows[0].status, status, "not returned: the lease is read again before the card moves");
+  assert.deepEqual(base.agent.metadata.foremanLive.rows, [theirs("r7", renewed)]);
+});
+
+test("a lapsed row whose card could not be moved stays, and is tried again", async () => {
+  const base = fakePaperclip([row("r7", 7, { status: "in_progress" })]);
+  onLease(base, theirs("r7", minutesAgo(40)));
+  let down = true;
+  const fake = { ...base, fetch: async (url, init = {}) => (down && init.method === "PATCH" && new URL(url).pathname === "/api/issues/r7"
+    ? new Response(JSON.stringify({ error: "down" }), { status: 503 }) : base.fetch(url, init)) };
+  const { mirror } = mirrorOn(fake, TEAM);
+  await mirror.recoverLease();
+  assert.deepEqual(leased(base), ["r7"]);
+  down = false;
+  await mirror.housekeep();
+  assert.equal(base.rows[0].status, "todo");
+  assert.deepEqual(leased(base), []);
+});
+
+test("a session started while a housekeeping pass returns a lapsed card waits for the pass", async () => {
+  const base = fakePaperclip([row("r7", 7, { status: "in_progress" })]);
+  let gate, reached;
+  const blocked = new Promise((r) => { gate = r; }), reading = new Promise((r) => { reached = r; });
+  let hold = false;
+  const fake = { ...base, fetch: async (url, init = {}) => {
+    if (hold && (init.method ?? "GET") === "GET" && new URL(url).pathname === "/api/issues/r7") { hold = false; reached(); await blocked; }
+    return base.fetch(url, init);
+  } };
+  const { mirror } = mirrorOn(fake, TEAM);
+  await mirror.recoverLease();
+  onLease(base, theirs("r7", minutesAgo(40)));
+  hold = true;
+  const pass = mirror.housekeep();
+  await reading;
+  const session = mirror.onSession({ phase: "review", status: "started", repo: "example/r", items: [item], pr: 9, reviewer: "Tech Lead" }, logger());
+  gate();
+  await Promise.all([pass, session]);
+  assert.equal(base.rows[0].status, "in_progress", "the new session's card is not moved out from under it");
+  assert.deepEqual(base.agent.metadata.foremanLive.rows, [leaseRow(base, { id: "r7", phase: "review" })]);
 });
 
 test("no labels endpoint: the status still moves, and the failure is logged once", async () => {

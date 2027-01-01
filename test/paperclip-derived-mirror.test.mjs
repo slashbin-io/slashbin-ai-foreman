@@ -351,11 +351,11 @@ test("EM#2088: the labels unread, a descriptor-less Blocked card is held (fail c
   down = false;
   const placement = mirror.placement ?? mirror.snapshotSync?.placement;
   assert.ok(placement, "the mirror exposes its placement");
-  assert.equal(placement.holdLabel, "unread");
+  assert.equal(placement.operatorHoldLabel.labelId, "unread");
   await placement.loadOperatorHoldLabel(Date.now() + 60_000);
-  assert.equal(placement.holdLabel, "unread", "inside the retry window the failed read is not asked again");
+  assert.equal(placement.operatorHoldLabel.labelId, "unread", "inside the retry window the failed read is not asked again");
   await placement.loadOperatorHoldLabel(Date.now() + 5 * 60_000 + 1);
-  assert.equal(placement.holdLabel, "L-hold", "at the retry window the recovered endpoint is read");
+  assert.equal(placement.operatorHoldLabel.labelId, "L-hold", "at the retry window the recovered endpoint is read");
   assert.equal(placement.operatorHold("r7"), true, "the card still carries the label");
 });
 
@@ -373,7 +373,7 @@ test("EM#2088: a failed label read recovers, the label comes off, and the card m
   fake.rows[0].labelIds = ["L-pv"];
   const placement = mirror.placement ?? mirror.snapshotSync?.placement;
   await placement.loadOperatorHoldLabel(Date.now() + 10 * 60_000);
-  assert.equal(placement.holdLabel, "L-hold");
+  assert.equal(placement.operatorHoldLabel.labelId, "L-hold");
   await placement.index.refreshRow("r7");
   assert.equal(placement.operatorHold("r7"), false, "the label off and read, no operator hold");
   assert.equal(await placement.holdOutranksLive("r7", "merged"), false, "the event may move it");

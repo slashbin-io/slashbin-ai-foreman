@@ -207,7 +207,7 @@ export const paperclipConfigSchema = z.object({
   board: boardStagesSchema,
   // The stage labels, by key: { name, color }. Created in the company on first use; a card carries at most one, and a stage change swaps it. Other labels on a card are never touched, except the customer label (registryUrl).
   stageLabels: stageLabelsSchema,
-  // Minutes a live-session lease (the Foreman agent's metadata.foremanLive) stays valid without renewal. Past it, a card left in progress belongs to a session that died with the Foreman; the Foreman restores such cards when it next starts, and any external sync can read the lease the same way.
+  // Minutes a live-session lease row (the Foreman agent's metadata.foremanLive) stays valid without renewal, judged by the row's `at`. A starting Foreman returns its own computer's cards at once; another computer's card is returned, at start or while running, only once its row is older than this. Any external sync can read the lease the same way.
   liveLeaseMinutes: z.number().int().positive().default(15),
   // Publish the config file the Foreman loaded, verbatim, on its agent's metadata (foremanConfig: { sha256, publishedAt, text }) at start and on every reload that changes it, so a tool that places the same cards reads the mapping the Foreman runs instead of keeping its own copy. A file holding a secret-shaped key or a known secret value is never published.
   publishConfig: z.boolean().default(true),
