@@ -138,7 +138,7 @@ function checkoutPolicy(t, files, links = {}) {
 }
 const UNKNOWN = { withheld: "secrets-unknown" }, plain = (s) => s.replace(/[^a-z0-9]/gi, "").toLowerCase();
 /** Ways a step may print `v`: whole, its first and last 12 characters, and encoded. */
-const shownAs = (v) => [v, v.slice(0, 12), v.slice(-12), JSON.stringify(v).slice(1, -1), Buffer.from(v).toString("hex"), Buffer.from(v).toString("base64")];
+const shownAs = (v) => [v, v.slice(0, 12), v.slice(-12), JSON.stringify(v).slice(1, -1), encodeURIComponent(v), Buffer.from(v).toString("hex"), Buffer.from(v).toString("base64")];
 /** Which of `printed` can still be read in what a finished step and a failed session export. */
 const readable = (policy, printed) => printed.filter((s) => plain(exported(policy, `printed ${s} here`)).includes(plain(s)));
 const goes = (policy) => exported(policy, "12 tests passed").includes("12 tests passed");
@@ -151,8 +151,9 @@ test("a value in a .env-style file never gets out; a file with a line its reader
     bare: (v) => `KEY=${v}`, double: (v) => `KEY="${v}"`, exported: (v) => `export KEY=${v}\n`, "exported, quoted": (v) => `export KEY="${v}"\n`, indented: (v) => `  KEY=${v}  \n`, "before a comment": (v) => `# it's a comment\n\nKEY=${v} # the key's\n`,
     "quoted, before a comment": (v) => `KEY="${v}" # the key\n`, "after others": (v) => `A=1\nB="two"\nKEY=${v}\nC=3\n`, "after a byte order mark": (v) => `\ufeffKEY=${v}\n`, "in an address": (v) => `KEY=https://example.test/a%20b?x=1,${v}\n`,
     single: (v) => `KEY='${v}'`, backticks: (v) => `KEY=\`${v}\``, "ended by a mark": (v) => `KEY=${v}#more\nB=${v};more\n`, "in a query": (v) => `KEY=https://example.test/?a=1&key=${v}&b=2\n`, spaced: (v) => `KEY = ${v}\n`,
+    "turned off": (v) => `A=1\n# KEY=${v}\n`, "turned off, quoted": (v) => `#export KEY="${v}" # old\n`,
   };
-  const NOT_PLAIN = { ".envrc": ["backticks", "ended by a mark", "in a query", "in an address"], ".npmrc": ["single", "backticks"] };
+  const NOT_PLAIN = { ".envrc": ["backticks", "ended by a mark", "in a query", "in an address"], ".npmrc": ["single", "backticks", "quoted, before a comment"] };
   for (const file of FILES) for (const n of [4, 5, 6, 7, 8, 16]) for (const [form, line] of Object.entries(LINES)) {
     const v = MADE_UP.slice(0, n), what = `${file} / ${form} / ${n}`, policy = checkoutPolicy(t, { [`app/${file}`]: line(v) });
     if (NOT_PLAIN[file]?.includes(form)) { assert.deepEqual(policy("12 tests passed"), UNKNOWN, what); continue; }
@@ -168,7 +169,7 @@ test("a value in a .env-style file never gets out; a file with a line its reader
     ...['"', "'", "`"].flatMap((q) => [`${q}${A}`, `${q}\n${A}${q}`, `${q}${A}${q}${B}`, `${q}${A}${q} ${B}`, `${q}${A}${q}#${B}`, `${q}${A}${q} # ${q}${B}${q}`, `${A}${q}`, `${q}${A}\\${q}`].map((v) => [file, `KEY=${v}\n`])),
     ...[`KEY=${A}\r\n`, `KEY=${A} B=${B}\n`, `KEY=${A};B=${B}\n`, `KEY=\${OTHER:-${A}}\n`, `{"KEY":"${A}"}`, `KEY: ${A}\n`, `${A}\n`, `"KEY"=${A}\n`].map((content) => [file, content]),
   ]);
-  files.push([".envrc", `if true; then\nexport KEY=${A}\nfi`], [".envrc", `export KEY=${A}; echo`], [".envrc", "dotenv"], [".npmrc", "[section]"]);
+  files.push([".envrc", `if true; then\nexport KEY=${A}\nfi`], [".envrc", `export KEY=${A}; echo`], [".envrc", "dotenv"], [".npmrc", "[section]"], [".npmrc", `KEY="${A}#${B}" # note`]);
   for (const [file, content] of files) {
     const policy = checkoutPolicy(t, { [file]: content });
     // Between no quotes, a line break only ends the line: what is after it is then a line of its own, and no plain one.
@@ -182,12 +183,27 @@ test("a value in a .env-style file never gets out; a file with a line its reader
   ]) assert.ok(goes(checkoutPolicy(t, { [file]: content })), file);
 });
 
+test("a value that looks like a variable's name never gets out as it stands, or stops all text", (t) => {
+  setTextOn(true);
+  t.after(() => setTextOn(false));
+  const out = [], went = new Set();
+  for (const file of [".env", ".env.local", ".envrc", ".dev.vars", ".npmrc"]) for (const v of ["$zqkdwmxhrvtjbnfp", "${zqkdwmxhrvtjbnfp}", "$_zqkdwmxhrvtjbnfp", "$1zqkdwmxhrvtjbnfp", "${1zqkdwmxhrvtjbnfp}"])
+    for (const q of ["", '"', "'", "`"]) for (const [before, after] of [["KEY=", ""], ["export KEY=", ""], ["  KEY = ", " "], ["KEY=\t", "\t"], ["KEY=", " # note"]]) {
+      const line = `${before}${q}${v}${q}${after}\n`, policy = checkoutPolicy(t, { [file]: line });
+      if (!goes(policy)) { assert.deepEqual(policy("12 tests passed"), UNKNOWN); continue; }
+      went.add(file);
+      for (const s of readable(policy, [...shownAs(v).filter((x) => !v.includes(x) || x === v), "zqkdwmxhrvtj", "wmxhrvtjbnfp"])) out.push(`${file}: ${JSON.stringify(line)}: ${s}`);
+    }
+  assert.deepEqual(out, []);
+  assert.equal(went.size, 5, "a plain name in no quotes does not stop text in any of the files");
+});
+
 test("whatever Node itself reads from a .env-style file is known, or the file stops all text", () => {
   const PARTS = ["", "\n", "\r", "\r\n", "\\n", "\\r", "\\\\n", "\\", "\\\"", "\\\n", '"', "'", "`", "$", "#", " #", " ", ";", "&", "=", "\t", "\u00a0", " B=", "("], QUOTES = ["", '"', "'", "`"];
   let known = 0;
   const out = [];
-  for (const open of QUOTES) for (const close of QUOTES) for (const x of PARTS) for (const y of PARTS) {
-    const content = `KEY=${open}zqkd${x}wmxh${y}rvtj${close}\n`;
+  for (const open of QUOTES) for (const close of QUOTES) for (const x of PARTS) for (const y of PARTS) for (const inside of [`zqkd${x}wmxh${y}rvtj`, `${x}zqkdwmxhrvtj${y}`]) {
+    const content = `KEY=${open}${inside}${close}\n`;
     let values;
     try { values = envFileValues(".env", content); } catch { continue; }
     known++;

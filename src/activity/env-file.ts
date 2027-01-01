@@ -11,22 +11,28 @@ const ODD = /[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]/;
 const LINE = /^[ \t]*(?:export[ \t]+)?[\w.-]+[ \t]*=(.*)$/, NPM_LINE = /^[ \t]*[^\s=#;"'`[][^="'`]*=(.*)$/;
 /** One pair of quotes around no other, with at most a comment after it. */
 const QUOTED = /^[ \t]*(["'`])([^"'`]*)\1[ \t]*(?:[ \t]#[^"'`]*)?$/;
-/** A value that is only a name: what it stands for is not in this file. */
-const ONLY_A_NAME = /^\s*(["']?)\$(?:\w+|\{\w+\})\1\s*$/;
+/** A value that is only a name. Some readers keep it as it stands. What others put in its place is no value of this line: it is another line's, or a variable the session was given. */
+const ONLY_A_NAME = /^[ \t]*(["']?)(\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\}))\1[ \t]*$/;
+/** An assignment turned off. No program reads it, but the session can. */
+const OFF = /^[ \t]*[#;][#; \t]*(?:export[ \t]+)?[^\s=]+[ \t]*=(.*)$/;
 
 /** `name`: the file's own, since `.envrc` is a shell script and `.npmrc` has names and comments of its own. */
 export function envFileValues(name: string, content: string): string[] {
   const npm = name === ".npmrc", shell = name === ".envrc", text = content.replace(/^\ufeff/, "");
   if (ODD.test(text)) unknown();
   return text.split("\n").flatMap((line) => {
-    if (/^[ \t]*(?:#|$)/.test(line) || (npm && /^[ \t]*;/.test(line))) return [];
+    if (/^[ \t]*(?:#|$)/.test(line) || (npm && /^[ \t]*;/.test(line))) {
+      const was = (OFF.exec(line)?.[1] ?? "").trim(), word = was.split(/[ \t]/)[0]!;
+      return [was, word].flatMap((v) => [v, v.replace(/^["'`]|["'`]$/g, "")]);
+    }
     const raw = (npm ? NPM_LINE : LINE).exec(line)?.[1] ?? unknown();
-    if (ONLY_A_NAME.test(raw)) return [];
+    const named = ONLY_A_NAME.exec(raw);
+    if (named && !(npm && named[1] === "'")) return [raw, raw.trim(), named[2]!];
     const quoted = QUOTED.exec(raw);
     if (quoted) {
       if (/[\\$]/.test(raw)) unknown();
-      // npm reads what single quotes hold as JSON, and a backtick runs a command in a shell.
-      if ((npm && quoted[1] !== '"') || (shell && quoted[1] === "`")) unknown();
+      // npm reads what single quotes hold as JSON and can end a value at a mark inside quotes. A backtick runs a command in a shell.
+      if ((npm && (quoted[1] !== '"' || /[#;]/.test(raw))) || (shell && quoted[1] === "`")) unknown();
       return [raw, raw.trim(), quoted[2], quoted[2].trim()];
     }
     const value = raw.replace(/[ \t]#.*$/, "").trim(), ends = [...value.matchAll(/[\s#;&|<>()]/g)].map((m) => value.slice(0, m.index));

@@ -103,8 +103,8 @@ the checkout's own, the variables in the checkout's `.claude/settings.json` and 
 in its `.env`-style files (three folders deep), and the Foreman's own keys. A file that is not there is skipped; one that
 cannot be read or parsed stops all text (`secrets-unknown`). Programs read `.env`-style files differently (Node, a
 shell, npm and Docker each have their own rules for escapes and quotes), so a file is read only when every line is one they
-all take alike: a name and a one-line value, bare or in one pair of quotes, or `$NAME` alone. A file with anything else in it
-(a backslash, a `$` inside other text, a value over several lines, Windows line ends) stops all text for that session.
+all take alike: a name and a one-line value, bare or in one pair of quotes, or `$NAME` alone, which
+is a secret as it stands. So is the value of a line turned off by a `#`. A file with anything else in it (a backslash, a `$` inside other text, a value over several lines, Windows line ends) stops all text for that session.
 Folder links are followed; one that leads back to a folder it is in, or a settings link that leads nowhere, stops all text.
 Each secret is removed as it is, and as base64, hex, percent-encoded or JSON-escaped text.
 
