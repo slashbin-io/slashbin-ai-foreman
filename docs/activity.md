@@ -36,14 +36,14 @@ AGENT_ACTIVITY {"v":1,"step":3,"state":"finished","tool":"Bash","at":"2026-01-01
 | `at` | When it started, ISO 8601 UTC |
 | `ms`, `exit`, `ok`, `bytes` | On `finished`, each optional: duration, exit code, success, and the size of the output |
 
-Never put the output, a command or a path in it: the Foreman drops every other field. The Foreman adds the
+Never put the output, a command or a path in it: the Foreman drops every other field, text included. The Foreman adds the
 session, repo, issues, pull request and phase itself. The lines stay in the transcript and are taken out of
 the output the Foreman reads results from.
 
 ## What is sent
 
 Each line is one log record with a fixed body and these attributes. Nothing else is sent: no prompt, command,
-path, output or message text.
+path, output or message text, unless you turn on [text](#text).
 
 | Attribute | On | Meaning |
 |---|---|---|
@@ -54,7 +54,9 @@ path, output or message text.
 | `foreman.step`, `foreman.step.state`, `foreman.tool`, `foreman.step.start` | `step` | The step |
 | `foreman.duration_ms`, `foreman.exit_code`, `foreman.ok`, `foreman.output_bytes` | finished `step` | How it went (`end` carries the session's own duration and exit code) |
 | `foreman.steps`, `foreman.steps.missed`, `foreman.timed_out` | `end` | Steps seen, agent lines that were unreadable or skipped, and whether the session ran out of time |
-| `foreman.text` | `start`, `step`, `end` | Always `withheld`: what the session printed, errors included, is not sent |
+| `foreman.text` | `start`, `step`, `end` | `sent`: the record's body is what the step printed. `withheld`: it is not, and the body is fixed wording |
+| `foreman.text.withheld` | `start`, `step`, `end` | Why it was withheld: see [Text](#text) |
+| `foreman.text.cut` | `step`, `end` | Characters left off the start of a text longer than 16,384 |
 | `foreman.covered` | `start`, `step`, `end` | `false` while the session has shown no step, so nobody can say what it is doing. A running session whose latest line says `false` is not reporting its steps |
 | `foreman.lost.lines`, `foreman.lost.reason` | `lost` | Lines dropped from the queue: `queue-full` or `write-failed` |
 
@@ -66,9 +68,57 @@ run when the base branch moves). Short questions the Foreman asks a command, suc
 agent work and are not sessions.
 
 Once a minute the sender reports on itself: `foreman.sender.behind_seconds`, `foreman.sender.behind_bytes`,
-`foreman.sender.sent_today_bytes`, `foreman.sender.limit_reached`, and `foreman.sender.dropped.<reason>`, the
+`foreman.sender.sent_today_bytes`, `foreman.sender.limit_reached`, `foreman.sender.text_limit_reached`, and `foreman.sender.dropped.<reason>`, the
 lines dropped since the queue was created (`queue-full`, `write-failed`, `refused`, `unreadable`). No report
 for a few minutes means the sender or the Foreman is down.
+
+## Text
+
+Off by default. With `otel.text` on, a finished step's line also carries what its command printed, or why its tool
+failed, and a failed session's `end` line carries what the session printed.
+
+```json
+{ "otel": { "enabled": true, "activity": true, "text": true },
+  "repos": [{ "name": "app", "repoPath": "/srv/app", "activityText": true }] }
+```
+
+Text goes only when all of this holds. Otherwise the line says why in `foreman.text.withheld`, and the step is sent without it.
+
+| Reason | The text was not sent because |
+|---|---|
+| `off` | `otel.text` is off, or was off when the session began |
+| `not-a-build-session` | Only build, revision and custom-stage sessions send text. Any other agent's never do |
+| `not-fenced` | The session did not run inside the fence (`confineSessions`), so the Foreman cannot tell what it could read |
+| `repo-not-marked` | The repo's entry in `repos` does not say `activityText: true`. There is no setting for every repo at once, and none in single-repo mode |
+| `secrets-unknown` | A file whose secrets must be removed could not be read |
+| `secret-shape` | After the known secrets were removed, something still looked like one |
+| `too-large` | It is over 65,536 characters |
+| `daily-limit` | 1 GB has been sent today (UTC). Steps go on without text |
+| `not-command-output` | It is a file's content, an outside tool server's answer, or nothing was printed |
+| `no-output-yet` | The step or session has only started |
+
+**Known secrets** are replaced with `[***]`: the session's GitHub token, the variables it is given (`sessionEnv`), the
+model sign-in (read again as it is renewed), every string in the tool-server settings, both those the Foreman passes and
+the checkout's own, the variables in the checkout's `.claude/settings.json` and `.claude/settings.local.json`, the values
+in its `.env`-style files (three folders deep), and the Foreman's own keys. A file that is not there is skipped; one that
+cannot be read or parsed stops all text (`secrets-unknown`). Each secret is removed as it is, and as base64, hex,
+percent-encoded or JSON-escaped text.
+
+A value is a secret even when it names a file or folder that is here. The one thing left out is where the checkout is: of a
+tool server's `args`, the folders an argument shares with the checkout at its start are not secret, and the rest of it is.
+A path to the checkout in a variable or a header makes most of that repo's output withheld, so give it as an argument.
+
+**Everything else that looks like a secret** withholds the whole text, not just the match: any 12 letters and digits in a
+row of a known secret or of an encoded form of it, in capitals or not, whatever stands between them (spaces, line breaks, punctuation), a known
+vendor's token, a private key, a `password=` line, a hex dump, or a long run of mixed letters and digits. Ordinary output
+that happens to look like that, such as a lock file, is withheld too.
+
+**What this cannot catch:** a secret the Foreman was not told of that looks like ordinary words, a known one shorter than
+4 visible characters, one of under 8 letters (or digits) alone that is both split and joined to other letters, a piece of one with fewer than 12 letters and digits, and one a session changed on purpose (reversed,
+compressed, encoded in some other way). Mark only repos whose output you would let everyone who can read the log store see.
+
+**Turning text off** (`otel.text` or `otel.activity`, by a reload or a restart) ends the sender at once, so no request
+begun after it carries text. Steps already queued go out without theirs, and the batch under way may be sent twice.
 
 ## How it is sent
 

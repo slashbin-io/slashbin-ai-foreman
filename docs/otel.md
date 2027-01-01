@@ -21,7 +21,7 @@ The destination and credentials come only from the standard environment variable
 Enabled with no endpoint set, the Foreman logs a warning and exports nothing. Disabled, no `OTEL_*`
 variable is read and nothing touches the network. To undo, set `enabled` to `false`.
 
-Set `activity` to also send one line per step while a session runs: [activity.md](activity.md).
+Set `activity` to also send one line per step while a session runs, and `text` to add what commands print: [activity.md](activity.md).
 
 ## What is exported
 

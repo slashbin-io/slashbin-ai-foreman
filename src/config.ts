@@ -97,6 +97,9 @@ const repoEntrySchema = z.object({
   // out of production. Opt-in per repo, default OFF: the batch is filed unapproved, and
   // nothing builds until a person approves it.
   dependencyPreApproved: z.union([z.boolean(), z.literal("develop-only")]).optional(),
+  // This repo is ours: with `otel.text` on, what its build sessions print may be sent with their step lines
+  // (docs/activity.md). Per repo only, with no global default. Unset: nothing it prints is sent.
+  activityText: z.boolean().optional(),
   // GitHub logins (case-insensitive) whose `approved` label counts on this repo. Unset or empty: any actor's does.
   trustedActors: z.array(z.string().min(1)).optional(),
   // The skills this repo's copy follows when skillSync is on, in place of
@@ -553,6 +556,9 @@ export const configSchema = z.object({
     serviceName: z.string().min(1).default("foreman"),
     // Also send one line per step of every session, through a local queue (docs/activity.md). Needs `enabled`. Off by default.
     activity: z.boolean().default(false),
+    // Also send what commands print, with secrets removed, for fenced sessions in repos marked `activityText`.
+    // Needs `activity`. Off by default.
+    text: z.boolean().default(false),
   }).prefault({}),
 
   // --- Work board ---
@@ -583,7 +589,7 @@ export interface DependabotConfig { readonly securityOnly: boolean }
 export interface MetricsConfig { readonly enabled: boolean; readonly path?: string; readonly retentionDays: number }
 
 /** The OpenTelemetry observer's settings (`otel` block). */
-export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string; readonly activity: boolean }
+export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string; readonly activity: boolean; readonly text: boolean }
 
 /** The work-board observer's settings (`workBoard` block). */
 export interface WorkBoardConfig { readonly enabled: boolean }
@@ -652,6 +658,8 @@ export interface RepoConfig {
   reviewerLogin?: string;
   // File the dependency batch issue pre-approved. Per-repo opt-in, default false.
   dependencyPreApproved: DependencyPreApproval;
+  /** What this repo's build sessions print may be sent with their step lines (`otel.text`). Only a `repos` entry can set it. */
+  activityText?: boolean;
   /** Logins whose `approved` label counts here (case-insensitive); undefined or empty: any actor's. */
   trustedActors?: readonly string[];
   /** The fleet-wide Dependabot selection — the global value. */
@@ -1139,7 +1147,7 @@ export function loadConfig(configPath?: string): AgentConfig {
     github,
     dependabot: Object.freeze({ securityOnly: parsed.dependabot.securityOnly }),
     metrics: Object.freeze({ enabled: parsed.metrics.enabled, path: parsed.metrics.path, retentionDays: parsed.metrics.retentionDays }),
-    otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName, activity: parsed.otel.activity }),
+    otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName, activity: parsed.otel.activity, text: parsed.otel.text }),
     workBoard: Object.freeze({ enabled: parsed.workBoard.enabled }),
     workRequests: Object.freeze({ enabled: parsed.workRequests.enabled, to: Object.freeze({ ...parsed.workRequests.to }) }),
     epicRefLabel: parsed.epicRefLabel,
@@ -1182,6 +1190,7 @@ export function loadConfig(configPath?: string): AgentConfig {
         reviewEnabled: entry.reviewEnabled ?? parsed.reviewEnabled,
         reviewerLogin: entry.reviewerLogin ?? parsed.reviewerLogin,
         dependencyPreApproved: entry.dependencyPreApproved ?? false,
+        activityText: entry.activityText ?? false,
         ...((entry.trustedActors ?? parsed.trustedActors)?.length ? { trustedActors: Object.freeze([...(entry.trustedActors ?? parsed.trustedActors)!]) } : {}),
         ...(entry.skillSyncSkills ? { skillSyncSkills: Object.freeze([...entry.skillSyncSkills]) } : {}),
         ...globals,
