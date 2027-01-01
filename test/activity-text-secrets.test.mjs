@@ -118,7 +118,11 @@ test("every settings file a session loads gives up its secrets before any text g
 test("a setting that is a path on this machine is not a secret; the same words where nothing is, are", (t) => {
   setTextOn(true);
   t.after(() => setTextOn(false));
-  const dir = scratch(t), cwd = join(dir, "repo"), server = join(cwd, "scripts", "toolserver.mjs"), mcpConfig = join(dir, "given.json"), absent = "/nowhere/onthis/machine";
+  // A plain name: a random one can itself look like a secret, and is then withheld.
+  const dir = join(tmpdir(), `activity-text-${process.pid}`);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cwd = join(dir, "repo"), server = join(cwd, "scripts", "toolserver.mjs"), mcpConfig = join(dir, "given.json"), absent = "/nowhere/onthis/machine";
   mkdirSync(join(cwd, "scripts"), { recursive: true });
   writeFileSync(server, "");
   writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { x: { args: [server, "scripts/toolserver.mjs", absent, "toolserversecret"], env: { LIST: `${cwd}:${dir}` } } } }));
