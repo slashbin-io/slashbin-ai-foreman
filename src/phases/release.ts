@@ -1736,7 +1736,9 @@ async function previewPrerequisites(rt: ForemanRuntime, repoConfig: RepoConfig, 
     const comments = await codeHost().commentsWithTimes(repoConfig, pr);
     if (comments.some((c) => c.body.startsWith(PREREQ_PREVIEW_HEADING) && c.body.includes(`sha=${sha}`))) return;
     const key = `${repoConfig.githubRepo}#${pr}`, held = rt.memory.previewHeld.get(key);
-    if (held?.sha === sha && (await codeHost().viewIssue(repoConfig, held.on))?.labels.some((l) => l.toLowerCase() === held.label)) return;
+    // `viewIssue` reads a PR by its number too. A failed read does not show that the hold stands, so the deployer is asked.
+    const on = held?.sha === sha ? await codeHost().viewIssue(repoConfig, held.on).catch(() => null) : null;
+    if (on?.labels.some((l) => l.toLowerCase() === held?.label)) return;
     rt.memory.previewHeld.delete(key);
     const deployer = roleFor("deployer", config);
     const r = await asRun(repoConfig, releaseRun(repoConfig, "prerequisitePreview", pr, issues), (signal) => preview.call(deployer, repoConfig, config, pr, sha, logger, signal));

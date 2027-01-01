@@ -41,7 +41,9 @@ const flags = (n) => a.flatMap((x, i) => (x === n ? [a[i + 1]] : []));
 const fields = () => Object.fromEntries(flags("-f").map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]));
 const comment = (n, body) => { st.seq = (st.seq || 0) + 1; (st.comments[n] = st.comments[n] || []).push({ url: "https://github.com/${REPO}/issues/" + n + "#issuecomment-" + st.seq, body, at: new Date().toISOString(), by: "foreman-bot" }); };
 if (a[0] === "issue") {
-  const is = st.issues[a[2]];
+  // As the real gh: \`issue view\` of a PR's number answers with the PR's own state and labels.
+  const pr = a[1] === "view" && st.prs[a[2]], is = pr ? { state: pr.state, labels: pr.labels || [] } : st.issues[a[2]];
+  if (a[1] === "view" && st.unreadable) fail("HTTP 502");
   if (a[1] === "list") out(Object.values(st.issues).filter((i) => i.state === "OPEN").map((i) => ({ number: i.number, title: i.title, labels: i.labels.map((name) => ({ name })) })));
   if (a[1] === "view") out(is ? { state: is.state, labels: is.labels.map((name) => ({ name })) } : "null");
   if (!is) fail("no issue " + a[2]);
@@ -93,7 +95,7 @@ if (${JSON.stringify(name)} === "sre" && args[0] === "deploy" && args.includes("
   // The real SRE's words (its lib/deploy.mjs): the PR's own label first, then the first held issue's.
   const refuse = (why) => { process.stderr.write("deploy refused: ${REPO}#" + pr + " " + why + ". Nothing ran.\\n"); process.exit(1); };
   if (ctl.refuse) refuse(ctl.refuse);
-  for (const n of [pr, 5, 7]) for (const l of st.issues[n]?.labels ?? []) if (["hold", "dev-only", "needs-signoff"].includes(l.toLowerCase())) refuse("is held by the owner (label \`" + l.toLowerCase() + "\` on #" + n + ")");
+  for (const n of [pr, 5, 7]) for (const l of (st.issues[n] ?? st.prs[n])?.labels ?? []) if (["hold", "dev-only", "needs-signoff"].includes(l.toLowerCase())) refuse("is held by the owner (label \`" + l.toLowerCase() + "\` on #" + n + ")");
   (st.comments[pr] = st.comments[pr] || []).push({ url: "https://github.com/${REPO}/pull/" + pr + "#issuecomment-p" + sha.slice(0, 4), at: new Date().toISOString(),
     body: "## Production Prerequisites (preview)\\n\\nVerdict: PROMOTE\\n\\nSRE_PREREQ_PREVIEW pr=#" + pr + " sha=" + sha + " verdict=PROMOTE at=" + new Date().toISOString() });
   fs.writeFileSync(${JSON.stringify(GH_STATE)}, JSON.stringify(st));
@@ -201,13 +203,11 @@ test("an unavailable preview (exit 3) posts nothing, leaves the wait unchanged a
   assert.ok(neverMergedOrVerified());
 });
 
-const relabel = (n, f) => { const g = gh(); g.issues[n].labels = f(g.issues[n].labels); putGh(g); };
+const relabel = (n, f) => { const g = gh(), at = g.issues[n] ?? g.prs[n]; at.labels = f(at.labels ?? []); putGh(g); };
 // 2027-01-01: three held releases were each refused about once a minute, some 160 times in three hours.
-for (const [label, on] of [["hold", 7], ["dev-only", 7], ["needs-signoff", 5], ["Hold", 100]]) test(`a preview refused for \`${label}\` on #${on} is not asked again while it stands; it is once the label is gone`, async () => {
+for (const [label, on, what] of [["hold", 7, "an open issue"], ["dev-only", 7, "an open issue"], ["needs-signoff", 5, "a closed issue"], ["Hold", 100, "the PR itself"]]) test(`a preview refused for \`${label}\` on ${what} is not asked again while it stands; it is once the label is gone`, async () => {
   world({ flagOn: true });
-  const g = gh();
-  g.issues[100] = { ...issue(100), state: "CLOSED" }; // the PR's own labels: GitHub answers an issue read of a PR too
-  putGh(g);
+  if (what === "a closed issue") { const g = gh(); g.issues[on].state = "CLOSED"; putGh(g); }
   relabel(on, (l) => [...l, label]);
   await run(); await run(); await run();
   assert.equal(previewCalls().length, 1);
@@ -235,6 +235,17 @@ test("a held preview is asked again at a new head, once, and for a second hold w
   assert.equal(previewCalls().length, 3);
   assert.equal(previews().length, 0);
   relabel(7, (l) => l.filter((x) => x !== "needs-signoff"));
+  await run();
+  assert.equal(previews().length, 1);
+});
+
+test("a hold whose label cannot be read is asked about again: a failed read never leaves a preview waiting for good", async () => {
+  world({ flagOn: true });
+  relabel(7, (l) => [...l, "hold"]);
+  await run(); await run();
+  assert.equal(previewCalls().length, 1);
+  relabel(7, (l) => l.filter((x) => x !== "hold"));
+  putGh({ ...gh(), unreadable: true });
   await run();
   assert.equal(previews().length, 1);
 });
