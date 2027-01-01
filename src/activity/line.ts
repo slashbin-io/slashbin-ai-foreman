@@ -6,6 +6,8 @@
 
 /** The start of an activity line an agent prints on its own stdout or stderr. */
 export const ACTIVITY_PREFIX = "AGENT_ACTIVITY ";
+/** The most text a line carries, in characters: the end of what was printed, where a failure is. */
+export const MAX_TEXT = 16 * 1024;
 /** The longest activity line read. A longer one is counted as unreadable. */
 export const MAX_LINE = 2048;
 
@@ -20,6 +22,15 @@ export const knownTool = (name: unknown): string =>
   typeof name !== "string" ? "other" : KNOWN_TOOLS.has(name) ? name : name.startsWith("mcp__") ? "mcp" : "other";
 
 export type StepState = "started" | "finished";
+
+/** Why a line carries no text. */
+export const WITHHELD = [
+  "off", "not-a-build-session", "not-fenced", "repo-not-marked", "secrets-unknown", "secret-shape", "too-large", "daily-limit",
+  "not-command-output", "no-output-yet",
+] as const;
+export type Withheld = (typeof WITHHELD)[number];
+/** What a step printed, after src/activity/secrets.ts let it go (`cut` = characters left off its start), or why it is not here. */
+export type TextFields = { readonly text: string; readonly cut?: number } | { readonly withheld: Withheld };
 
 /** What a step line says. `at` is when it started. */
 export interface StepFields {
