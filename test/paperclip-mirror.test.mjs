@@ -672,6 +672,19 @@ test("a session started while a housekeeping pass returns a lapsed card waits fo
   assert.deepEqual(base.agent.metadata.foremanLive.rows, [leaseRow(base, { id: "r7", phase: "review" })]);
 });
 
+test("a session's card is on the lease before it is moved into the session's stage", async () => {
+  const base = fakePaperclip([row("r7", 7, { status: "todo" })]);
+  const seen = [];
+  const fake = { ...base, fetch: async (url, init = {}) => {
+    if (init.method === "PATCH" && new URL(url).pathname === "/api/issues/r7") seen.push((base.agent.metadata?.foremanLive?.rows ?? []).map((r) => r.id));
+    return base.fetch(url, init);
+  } };
+  const { mirror } = mirrorOn(fake, TEAM);
+  await mirror.onSession({ phase: "implement", status: "started", repo: "example/r", items: [item] }, logger());
+  assert.equal(base.rows[0].status, "in_progress");
+  assert.deepEqual(seen[0], ["r7"]);
+});
+
 test("no labels endpoint: the status still moves, and the failure is logged once", async () => {
   const base = fakePaperclip([row("r7", 7, { status: "todo" })]);
   const fake = { ...base, fetch: async (url, init) => (new URL(url).pathname.endsWith("/labels")

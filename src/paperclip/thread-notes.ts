@@ -133,12 +133,16 @@ export class ThreadNotes {
         const h = this.holds.get(id);
         if (h) h.count++;
         else {
-          // The card takes the session's stage first (the claim may already
-          // have put it there), then is held there.
+          // The card is held, and on the lease, before it takes the session's
+          // stage (the claim may already have put it there): another
+          // computer never sees it in progress with no row (Foreman #586).
           const stage = SESSION_STAGE[phase];
+          const hold = { count: 1, phase, restore: null, placed: false };
+          this.holds.set(id, hold);
+          await this.lease.writeLease();
           const placed = (this.placement.rowStage.get(id) === stage && this.index.rowState.get(id) === `status:${this.env.statusName(stageTarget(this.env.cfg, stage).bucket)}`)
-            || await this.placement.move(id, stage);
-          this.holds.set(id, { count: 1, phase, restore: null, placed });
+            || await this.placement.move(id, stage, true);
+          hold.placed = placed;
           // The Foreman working the card again (the revision after a ruling) is its block over, persisted one too.
           if (placed) this.placement.clearBlock(id);
         }
