@@ -41,7 +41,9 @@ const flags = (n) => a.flatMap((x, i) => (x === n ? [a[i + 1]] : []));
 const fields = () => Object.fromEntries(flags("-f").map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]));
 const comment = (n, body) => { st.seq = (st.seq || 0) + 1; (st.comments[n] = st.comments[n] || []).push({ url: "https://github.com/${REPO}/issues/" + n + "#issuecomment-" + st.seq, body, at: new Date().toISOString(), by: "foreman-bot" }); };
 if (a[0] === "issue") {
-  const is = st.issues[a[2]];
+  // As the real gh: \`issue view\` of a PR's number answers with the PR's own state and labels.
+  const pr = a[1] === "view" && st.prs[a[2]], is = pr ? { state: pr.state, labels: pr.labels || [] } : st.issues[a[2]];
+  if (a[1] === "view" && st.unreadable) fail("HTTP 502");
   if (a[1] === "list") out(Object.values(st.issues).filter((i) => i.state === "OPEN").map((i) => ({ number: i.number, title: i.title, labels: i.labels.map((name) => ({ name })) })));
   if (a[1] === "view") out(is ? { state: is.state, labels: is.labels.map((name) => ({ name })) } : "null");
   if (!is) fail("no issue " + a[2]);
@@ -90,6 +92,10 @@ if (${JSON.stringify(name)} === "sre" && args[0] === "deploy" && args.includes("
   if (ctl.previewExit === 3) { process.stdout.write("could not run: codex unavailable\\n"); process.exit(3); }
   const pr = arg("--pr"), sha = arg("--sha");
   const st = JSON.parse(fs.readFileSync(${JSON.stringify(GH_STATE)}, "utf8"));
+  // The real SRE's words (its lib/deploy.mjs): the PR's own label first, then the first held issue's.
+  const refuse = (why) => { process.stderr.write("deploy refused: ${REPO}#" + pr + " " + why + ". Nothing ran.\\n"); process.exit(1); };
+  if (ctl.refuse) refuse(ctl.refuse);
+  for (const n of [pr, 5, 7]) for (const l of (st.issues[n] ?? st.prs[n])?.labels ?? []) if (["hold", "dev-only", "needs-signoff"].includes(l.toLowerCase())) refuse("is held by the owner (label \`" + l.toLowerCase() + "\` on #" + n + ")");
   (st.comments[pr] = st.comments[pr] || []).push({ url: "https://github.com/${REPO}/pull/" + pr + "#issuecomment-p" + sha.slice(0, 4), at: new Date().toISOString(),
     body: "## Production Prerequisites (preview)\\n\\nVerdict: PROMOTE\\n\\nSRE_PREREQ_PREVIEW pr=#" + pr + " sha=" + sha + " verdict=PROMOTE at=" + new Date().toISOString() });
   fs.writeFileSync(${JSON.stringify(GH_STATE)}, JSON.stringify(st));
@@ -195,6 +201,63 @@ test("an unavailable preview (exit 3) posts nothing, leaves the wait unchanged a
   assert.equal(previewCalls().length, 2);
   assert.equal(previews().length, 1);
   assert.ok(neverMergedOrVerified());
+});
+
+const relabel = (n, f) => { const g = gh(), at = g.issues[n] ?? g.prs[n]; at.labels = f(at.labels ?? []); putGh(g); };
+// 2027-01-01: three held releases were each refused about once a minute, some 160 times in three hours.
+for (const [label, on, what] of [["hold", 7, "an open issue"], ["dev-only", 7, "an open issue"], ["needs-signoff", 5, "a closed issue"], ["Hold", 100, "the PR itself"]]) test(`a preview refused for \`${label}\` on ${what} is not asked again while it stands; it is once the label is gone`, async () => {
+  world({ flagOn: true });
+  if (what === "a closed issue") { const g = gh(); g.issues[on].state = "CLOSED"; putGh(g); }
+  relabel(on, (l) => [...l, label]);
+  await run(); await run(); await run();
+  assert.equal(previewCalls().length, 1);
+  assert.ok(statuses().length >= 1 && statuses().every((s) => s.state !== "success"), "the release still waits on its sign-off");
+  relabel(7, (l) => [...l, "another"]);
+  await run();
+  assert.equal(previewCalls().length, 1, "another label changes nothing");
+  relabel(on, (l) => l.filter((x) => x !== label));
+  await run();
+  assert.equal(previewCalls().length, 2);
+  assert.equal(previews().length, 1);
+  assert.ok(neverMergedOrVerified());
+});
+
+test("a held preview is asked again at a new head, once, and for a second hold when the first is gone", async () => {
+  world({ flagOn: true });
+  relabel(5, (l) => [...l, "hold"]); relabel(7, (l) => [...l, "needs-signoff"]);
+  await run(); await run();
+  assert.equal(previewCalls().length, 1);
+  setHead(HEAD_B);
+  await run(); await run();
+  assert.equal(previewCalls().length, 2);
+  relabel(5, (l) => l.filter((x) => x !== "hold"));
+  await run(); await run();
+  assert.equal(previewCalls().length, 3);
+  assert.equal(previews().length, 0);
+  relabel(7, (l) => l.filter((x) => x !== "needs-signoff"));
+  await run();
+  assert.equal(previews().length, 1);
+});
+
+test("a hold whose label cannot be read is asked about again: a failed read never leaves a preview waiting for good", async () => {
+  world({ flagOn: true });
+  relabel(7, (l) => [...l, "hold"]);
+  await run(); await run();
+  assert.equal(previewCalls().length, 1);
+  relabel(7, (l) => l.filter((x) => x !== "hold"));
+  putGh({ ...gh(), unreadable: true });
+  await run();
+  assert.equal(previews().length, 1);
+});
+
+test("a preview refused for anything but a hold is asked again next scan, as before", async () => {
+  world({ flagOn: true });
+  writeFileSync(join(tmp, "ctl.json"), JSON.stringify({ refuse: "is not open" }));
+  await run(); await run(); await run();
+  assert.equal(previewCalls().length, 3);
+  writeFileSync(join(tmp, "ctl.json"), "{}");
+  await run();
+  assert.equal(previews().length, 1);
 });
 
 test("no path runs a deploy or a verify, or asks the Tech Lead", async () => {

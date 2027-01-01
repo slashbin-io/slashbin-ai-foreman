@@ -237,7 +237,8 @@ export async function deployViaSre(
 /**
  * The SRE's read-only production-prerequisites preview (`deploy --preview`) of a release PR that waits on
  * sign-off. Enabled SRE-side only by SRE_PREREQ_PREVIEW=1. Exit 0 posted its comment; exit 3 could not run
- * (retry, nothing posted); anything else, flag off included, is a refusal. It never merges, verifies or
+ * (retry, nothing posted); a refusal that names a hold label is `held`: which labels hold is the SRE's own list, so
+ * it is read from the answer and not repeated here. Anything else, flag off included, is a refusal. It never merges, verifies or
  * writes a ledger row, and its result is never merge evidence.
  */
 export async function previewPrerequisitesViaSre(
@@ -258,6 +259,8 @@ export async function previewPrerequisitesViaSre(
   if (r.timedOut) return { kind: "retry", reason: "SRE preview timed out" };
   if (r.code === 0) return { kind: "posted" };
   if (r.code === 3) return { kind: "retry", reason: `the SRE could not run the preview: ${cliTail(r)}` };
+  const held = r.code === 1 ? /is held by the owner \(label `([^`]+)` on #(\d+)\)/.exec(cliTail(r)) : null;
+  if (held) return { kind: "held", label: held[1], on: Number(held[2]) };
   return { kind: "refused", reason: `exit ${r.code}: ${cliTail(r)}` };
 }
 

@@ -1726,17 +1726,26 @@ const PREREQ_PREVIEW_HEADING = "## Production Prerequisites (preview)";
  * While a release waits on sign-off, ask the SRE for its read-only production-prerequisites preview, once per
  * head sha: "already previewed" is the PR's own preview comment carrying `sha=<head>`, so a restart forgets
  * nothing. Never throws, never charges an attempt, and its result reaches nothing that approves, merges or
- * verifies: a refused or unavailable preview only logs, and the sign-off sync that follows still runs.
+ * verifies: a refused or unavailable preview only logs, and the sign-off sync that follows still runs. One refused
+ * for a hold label is asked again once that label is gone or the head moves; any other, on the next pass.
  */
-async function previewPrerequisites(repoConfig: RepoConfig, config: AgentConfig, pr: number, sha: string, issues: readonly number[], logger: Logger): Promise<void> {
+async function previewPrerequisites(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, pr: number, sha: string, issues: readonly number[], logger: Logger): Promise<void> {
   const preview = roleFor("deployer", config)?.previewPrerequisites;
   if (!preview) return;
   try {
     const comments = await codeHost().commentsWithTimes(repoConfig, pr);
     if (comments.some((c) => c.body.startsWith(PREREQ_PREVIEW_HEADING) && c.body.includes(`sha=${sha}`))) return;
+    const key = `${repoConfig.githubRepo}#${pr}`, held = rt.memory.previewHeld.get(key);
+    // `viewIssue` reads a PR by its number too. A failed read does not show that the hold stands, so the deployer is asked.
+    const on = held?.sha === sha ? await codeHost().viewIssue(repoConfig, held.on).catch(() => null) : null;
+    if (on?.labels.some((l) => l.toLowerCase() === held?.label)) return;
+    rt.memory.previewHeld.delete(key);
     const deployer = roleFor("deployer", config);
     const r = await asRun(repoConfig, releaseRun(repoConfig, "prerequisitePreview", pr, issues), (signal) => preview.call(deployer, repoConfig, config, pr, sha, logger, signal));
-    if (r.kind !== "posted") logger.info(`Release PR #${pr}: no prerequisite preview at ${short(sha)} (${r.kind}: ${r.reason})`);
+    if (r.kind === "held") {
+      rt.memory.previewHeld.set(key, { sha, label: r.label.toLowerCase(), on: r.on });
+      logger.info(`Release PR #${pr}: no prerequisite preview at ${short(sha)} while #${r.on} carries \`${r.label}\``);
+    } else if (r.kind !== "posted") logger.info(`Release PR #${pr}: no prerequisite preview at ${short(sha)} (${r.kind}: ${r.reason})`);
   } catch (err) {
     logger.warn(`Release PR #${pr}: prerequisite preview failed: ${errText(err)}`);
   }
@@ -1779,7 +1788,7 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   if (unsigned.length > 0) {
     try {
       const headSha = (await codeHost().viewReleasePr(repoConfig, open.number)).headSha;
-      await previewPrerequisites(repoConfig, config, open.number, headSha, [...listed], logger);
+      await previewPrerequisites(rt, repoConfig, config, open.number, headSha, [...listed], logger);
       await codeHost().syncSignoff(repoConfig, open.number, headSha, unsigned, logger);
     } catch (err) {
       logger.warn(`Could not read release PR #${open.number}: ${errText(err)}`);
@@ -1848,7 +1857,7 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
   const late = { ...head, unsigned: await withoutDark(repoConfig, pr.number, head.unsigned, logger, pr.headSha, dark) };
   if (late.unsigned.length > 0 || late.unresolved.length > 0) {
     await trackHold(rt, repoConfig, "release-sign-off", late.unsigned, pr.number, gate.loaded.records, logger);
-    await previewPrerequisites(repoConfig, config, pr.number, pr.headSha, pending, logger);
+    await previewPrerequisites(rt, repoConfig, config, pr.number, pr.headSha, pending, logger);
     await codeHost().syncSignoff(repoConfig, pr.number, pr.headSha, late.unsigned, logger, late.unresolved);
     logger.info(`Release PR #${pr.number}: ${late.unsigned.map((n) => `#${n}`).join(", ")} merged but not signed off by the EM, ${late.unresolved.length} merged PR(s) unread; not deploying`);
     return false;
