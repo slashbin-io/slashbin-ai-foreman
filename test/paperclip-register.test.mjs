@@ -236,3 +236,20 @@ test("script: roles found by name (never duplicated), wake off, reportsTo set, t
   assert.equal(requests.filter((q) => q.method === "POST").length, 0);
   assert.equal(readFileSync(p, "utf8"), after);
 });
+
+test("script: a config joined from two files is never written; the ids to set are printed", async () => {
+  agents = [{ id: "fm", name: "Foreman" }, { id: "lead-1", name: "Lead" }]; requests.length = 0; failPatch = false;
+  const second = writeCfg({ paperclip: { companyId: CID, roles: { lead: { name: "Lead" } } } });
+  const main = writeCfg({ ...baseCfg(), settingsFile: second, paperclip: { url: URL_BASE } });
+  const before = [main, second].map((p) => readFileSync(p, "utf8"));
+  const r = await run([main]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /paperclip\.agentId: "fm"/);
+  assert.match(r.stdout, /paperclip\.roles\.lead\.id: "lead-1"/);
+  assert.deepEqual([main, second].map((p) => readFileSync(p, "utf8")), before);
+
+  writeFileSync(second, JSON.stringify({ paperclip: { companyId: CID, agentId: "fm", roles: { lead: { name: "Lead", id: "lead-1" } } } }));
+  const again = await run([main]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already records every agent id; unchanged/);
+});

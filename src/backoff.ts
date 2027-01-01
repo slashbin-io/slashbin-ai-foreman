@@ -211,7 +211,7 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
  * then the file's `backoff` block, then the old env names, then
  * `AI_AGENT_BACKOFF_*`. A non-object block is passed through for zod to reject.
  */
-export function mergeBackoff(fromFile: unknown, legacyFile: LegacyBackoffKeys = {}, legacyEnv: LegacyBackoffKeys = {}): unknown {
+export function mergeBackoff(fromFile: unknown, legacyFile: LegacyBackoffKeys = {}, legacyEnv: LegacyBackoffKeys = {}, env: NodeJS.ProcessEnv = process.env): unknown {
   if (fromFile !== undefined && !isObject(fromFile)) return fromFile;
   const out: Record<string, Record<string, unknown> | unknown> = {};
   const set = (group: string, field: string | undefined, v: unknown) => {
@@ -231,11 +231,11 @@ export function mergeBackoff(fromFile: unknown, legacyFile: LegacyBackoffKeys = 
   }
   legacy(legacyEnv);
   for (const [group, v] of Object.entries(DEFAULT_BACKOFF)) {
-    if (isObject(v)) for (const field of Object.keys(v)) set(group, field, process.env[backoffEnvName(group, field)]);
-    else set(group, undefined, process.env[backoffEnvName(group)]);
+    if (isObject(v)) for (const field of Object.keys(v)) set(group, field, env[backoffEnvName(group, field)]);
+    else set(group, undefined, env[backoffEnvName(group)]);
   }
   // The give-up's own name, FOREMAN_HOLD_MAX_AGE, stands in when the generic one is unset.
-  if (process.env[backoffEnvName("holdMaxAgeMs")] === undefined) set("holdMaxAgeMs", undefined, process.env.FOREMAN_HOLD_MAX_AGE);
+  if (env[backoffEnvName("holdMaxAgeMs")] === undefined) set("holdMaxAgeMs", undefined, env.FOREMAN_HOLD_MAX_AGE);
   return out;
 }
 

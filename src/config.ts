@@ -2,16 +2,17 @@ import { z } from "zod";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve, isAbsolute } from "node:path";
 import { homedir } from "node:os";
+import { readSettings, type Settings } from "./settings-file.js";
 import { stagesSchema, hasStage, type StageEntry } from "./stages.js";
 import { enabledFor } from "./plugins/registry.js";
 import {
-  paperclipConfigSchema, mergePaperclip, leniencyForDisabled, resolvePaperclipConfig, type PaperclipConfig,
+  paperclipConfigSchema, mergePaperclip, leniencyForDisabled, paperclipProblems, resolvePaperclipConfig, unknownPaperclipRepos, type PaperclipConfig,
 } from "./config-schema/paperclip.js";
 import { WORK_REQUEST_NEEDS, type WorkRequestNeed } from "./handoff.js";
 import { githubConventionsSchema, freezeGithubConventions, type GithubConventions } from "./config-schema/github.js";
 import { backoffConfigSchema, mergeBackoff, type BackoffConfig } from "./backoff.js";
 import { runnerConfigSchema, type RunnerConfig } from "./refusal.js";
-import { skillSyncConfigSchema, mergeSkillSync, resolveSkillSync, type SkillSyncConfig } from "./skill-sync.js";
+import { skillSyncConfigSchema, mergeSkillSync, resolveSkillSync, skillSyncProblems, type SkillSyncConfig } from "./skill-sync.js";
 
 // --- Schemas ---
 
@@ -158,6 +159,11 @@ export const configSchema = z.object({
 
   // --- Global settings ---
 
+  // A second settings file for this one to be joined with: a path (absolute, `~/`, or
+  // relative to this file). One block may be split across the two; a list is one setting.
+  // A setting in both is refused, and so is a file that is missing. Only the main file,
+  // the one the Foreman is started with, may name one. Additive + OSS-safe: unset by default.
+  settingsFile: z.string().min(1).optional(),
   // Removed: a deployment's own values (logins, repo names, MCP tool lists) go in
   // this file, which stays out of git. Set, it stops startup (see loadConfig).
   profile: z.unknown().optional(),
@@ -893,99 +899,95 @@ export function findConfigFile(configPath?: string): string | undefined {
   return paths.find((p) => existsSync(p));
 }
 
-function loadConfigFile(configPath?: string): Record<string, unknown> {
+/** The settings `loadConfig` reads, as text: joined when the config file names a second one. Null with no config file. */
+export function settingsText(configPath?: string): string | null {
   const p = findConfigFile(configPath);
-  return p ? (JSON.parse(readFileSync(p, "utf-8")) as Record<string, unknown>) : {};
+  return p ? readSettings(p).text : null;
 }
 
 
 // --- Config Loading ---
 
-export function loadConfig(configPath?: string): AgentConfig {
-  const fileConfig = loadConfigFile(configPath);
-  // Built-in profiles are gone: the code is public, so a deployment's names live only in its
-  // own .ai-agent.json. Fail loud rather than silently dropping the values a profile supplied.
-  if (fileConfig.profile !== undefined) {
-    throw new Error("Config key \"profile\" was removed: set its keys (unstickEscalationOwner, qaRepos, reviewAllowedTools, ...) directly in .ai-agent.json. See docs/upgrading.md.");
-  }
-
+/** The settings with the AI_AGENT_* overrides in `env` applied: what the schema parses. */
+function withEnv(fileConfig: Settings, env: NodeJS.ProcessEnv): Settings {
   const merged = {
-    repoPath: process.env.AI_AGENT_REPO_PATH ?? fileConfig.repoPath,
-    githubRepo: process.env.AI_AGENT_GITHUB_REPO ?? fileConfig.githubRepo,
-    triggerLabel: process.env.AI_AGENT_TRIGGER_LABEL ?? fileConfig.triggerLabel,
-    pollIntervalMs: process.env.AI_AGENT_POLL_INTERVAL_MS ?? fileConfig.pollIntervalMs,
+    settingsFile: fileConfig.settingsFile,
+    repoPath: env.AI_AGENT_REPO_PATH ?? fileConfig.repoPath,
+    githubRepo: env.AI_AGENT_GITHUB_REPO ?? fileConfig.githubRepo,
+    triggerLabel: env.AI_AGENT_TRIGGER_LABEL ?? fileConfig.triggerLabel,
+    pollIntervalMs: env.AI_AGENT_POLL_INTERVAL_MS ?? fileConfig.pollIntervalMs,
     laneIntervalsMs: fileConfig.laneIntervalsMs,
     plugins: fileConfig.plugins,
     changeSignal: fileConfig.changeSignal,
-    maxConcurrentRepos: process.env.AI_AGENT_MAX_CONCURRENT_REPOS ?? fileConfig.maxConcurrentRepos,
-    maxConcurrentSessions: process.env.AI_AGENT_MAX_CONCURRENT_SESSIONS ?? fileConfig.maxConcurrentSessions,
-    trustManagedRepos: process.env.AI_AGENT_TRUST_MANAGED_REPOS ?? fileConfig.trustManagedRepos,
-    confineSessions: process.env.AI_AGENT_CONFINE_SESSIONS ?? fileConfig.confineSessions,
-    onboarding: process.env.AI_AGENT_ONBOARDING ?? fileConfig.onboarding,
-    buildBatchSize: process.env.AI_AGENT_BUILD_BATCH_SIZE ?? fileConfig.buildBatchSize,
-    buildWaitsForDevVerify: process.env.AI_AGENT_BUILD_WAITS_FOR_DEV_VERIFY ?? fileConfig.buildWaitsForDevVerify,
-    toolingHoldLimitMs: process.env.AI_AGENT_TOOLING_HOLD_LIMIT_MS ?? fileConfig.toolingHoldLimitMs,
+    maxConcurrentRepos: env.AI_AGENT_MAX_CONCURRENT_REPOS ?? fileConfig.maxConcurrentRepos,
+    maxConcurrentSessions: env.AI_AGENT_MAX_CONCURRENT_SESSIONS ?? fileConfig.maxConcurrentSessions,
+    trustManagedRepos: env.AI_AGENT_TRUST_MANAGED_REPOS ?? fileConfig.trustManagedRepos,
+    confineSessions: env.AI_AGENT_CONFINE_SESSIONS ?? fileConfig.confineSessions,
+    onboarding: env.AI_AGENT_ONBOARDING ?? fileConfig.onboarding,
+    buildBatchSize: env.AI_AGENT_BUILD_BATCH_SIZE ?? fileConfig.buildBatchSize,
+    buildWaitsForDevVerify: env.AI_AGENT_BUILD_WAITS_FOR_DEV_VERIFY ?? fileConfig.buildWaitsForDevVerify,
+    toolingHoldLimitMs: env.AI_AGENT_TOOLING_HOLD_LIMIT_MS ?? fileConfig.toolingHoldLimitMs,
     backoff: mergeBackoff(fileConfig.backoff, {
       skipBackoffMs: fileConfig.skipBackoffMs,
       upstreamBackoffBaseMs: fileConfig.upstreamBackoffBaseMs,
       upstreamBackoffCapMs: fileConfig.upstreamBackoffCapMs,
     }, {
-      skipBackoffMs: process.env.AI_AGENT_SKIP_BACKOFF_MS,
-      upstreamBackoffBaseMs: process.env.AI_AGENT_UPSTREAM_BACKOFF_BASE_MS,
-      upstreamBackoffCapMs: process.env.AI_AGENT_UPSTREAM_BACKOFF_CAP_MS,
-    }),
-    issueCacheTtlMs: process.env.AI_AGENT_ISSUE_CACHE_TTL_MS ?? fileConfig.issueCacheTtlMs,
-    issueSnapshotLimit: process.env.AI_AGENT_ISSUE_SNAPSHOT_LIMIT ?? fileConfig.issueSnapshotLimit,
-    skillPath: process.env.AI_AGENT_SKILL_PATH ?? fileConfig.skillPath,
+      skipBackoffMs: env.AI_AGENT_SKIP_BACKOFF_MS,
+      upstreamBackoffBaseMs: env.AI_AGENT_UPSTREAM_BACKOFF_BASE_MS,
+      upstreamBackoffCapMs: env.AI_AGENT_UPSTREAM_BACKOFF_CAP_MS,
+    }, env),
+    issueCacheTtlMs: env.AI_AGENT_ISSUE_CACHE_TTL_MS ?? fileConfig.issueCacheTtlMs,
+    issueSnapshotLimit: env.AI_AGENT_ISSUE_SNAPSHOT_LIMIT ?? fileConfig.issueSnapshotLimit,
+    skillPath: env.AI_AGENT_SKILL_PATH ?? fileConfig.skillPath,
     revisionSkillPath: fileConfig.revisionSkillPath,
     skillOverlayPath: fileConfig.skillOverlayPath,
     revisionSkillOverlayPath: fileConfig.revisionSkillOverlayPath,
-    prompt: process.env.AI_AGENT_PROMPT ?? fileConfig.prompt,
-    baseBranch: process.env.AI_AGENT_BASE_BRANCH ?? fileConfig.baseBranch,
-    productionBranch: process.env.AI_AGENT_PRODUCTION_BRANCH ?? fileConfig.productionBranch,
-    featureBranch: process.env.AI_AGENT_FEATURE_BRANCH ?? fileConfig.featureBranch,
-    branchPrefix: process.env.AI_AGENT_BRANCH_PREFIX ?? fileConfig.branchPrefix,
-    maxTurns: process.env.AI_AGENT_MAX_TURNS ?? fileConfig.maxTurns,
-    maxDurationMs: process.env.AI_AGENT_MAX_DURATION_MS ?? fileConfig.maxDurationMs,
-    model: process.env.AI_AGENT_MODEL ?? fileConfig.model,
+    prompt: env.AI_AGENT_PROMPT ?? fileConfig.prompt,
+    baseBranch: env.AI_AGENT_BASE_BRANCH ?? fileConfig.baseBranch,
+    productionBranch: env.AI_AGENT_PRODUCTION_BRANCH ?? fileConfig.productionBranch,
+    featureBranch: env.AI_AGENT_FEATURE_BRANCH ?? fileConfig.featureBranch,
+    branchPrefix: env.AI_AGENT_BRANCH_PREFIX ?? fileConfig.branchPrefix,
+    maxTurns: env.AI_AGENT_MAX_TURNS ?? fileConfig.maxTurns,
+    maxDurationMs: env.AI_AGENT_MAX_DURATION_MS ?? fileConfig.maxDurationMs,
+    model: env.AI_AGENT_MODEL ?? fileConfig.model,
     allowedTools: fileConfig.allowedTools,
-    builderMcpConfig: process.env.AI_AGENT_BUILDER_MCP_CONFIG ?? fileConfig.builderMcpConfig,
+    builderMcpConfig: env.AI_AGENT_BUILDER_MCP_CONFIG ?? fileConfig.builderMcpConfig,
     sessionEnv: fileConfig.sessionEnv,
     runner: fileConfig.runner,
-    logFormat: process.env.AI_AGENT_LOG_FORMAT ?? fileConfig.logFormat,
-    logLevel: process.env.AI_AGENT_LOG_LEVEL ?? fileConfig.logLevel,
+    logFormat: env.AI_AGENT_LOG_FORMAT ?? fileConfig.logFormat,
+    logLevel: env.AI_AGENT_LOG_LEVEL ?? fileConfig.logLevel,
     repos: fileConfig.repos,
     // Review phase
-    emRepoPath: process.env.AI_AGENT_EM_REPO_PATH ?? fileConfig.emRepoPath,
-    unstickEscalationOwner: process.env.AI_AGENT_UNSTICK_ESCALATION_OWNER ?? fileConfig.unstickEscalationOwner,
+    emRepoPath: env.AI_AGENT_EM_REPO_PATH ?? fileConfig.emRepoPath,
+    unstickEscalationOwner: env.AI_AGENT_UNSTICK_ESCALATION_OWNER ?? fileConfig.unstickEscalationOwner,
     epicRefLabel: fileConfig.epicRefLabel,
     epicRepo: fileConfig.epicRepo,
     prodGrantLabel: fileConfig.prodGrantLabel,
-    techLeadPath: process.env.AI_AGENT_TECH_LEAD_PATH ?? fileConfig.techLeadPath,
-    srePath: process.env.AI_AGENT_SRE_PATH ?? fileConfig.srePath,
-    qaPath: process.env.AI_AGENT_QA_PATH ?? fileConfig.qaPath,
+    techLeadPath: env.AI_AGENT_TECH_LEAD_PATH ?? fileConfig.techLeadPath,
+    srePath: env.AI_AGENT_SRE_PATH ?? fileConfig.srePath,
+    qaPath: env.AI_AGENT_QA_PATH ?? fileConfig.qaPath,
     qaRepos: fileConfig.qaRepos,
     qaSecretsRunner: fileConfig.qaSecretsRunner,
     qaBearerKey: fileConfig.qaBearerKey,
     qaGate: fileConfig.qaGate,
     qaBeforeMerge: fileConfig.qaBeforeMerge,
-    sreDeployMaxDurationMs: process.env.AI_AGENT_SRE_DEPLOY_MAX_DURATION_MS ?? fileConfig.sreDeployMaxDurationMs,
+    sreDeployMaxDurationMs: env.AI_AGENT_SRE_DEPLOY_MAX_DURATION_MS ?? fileConfig.sreDeployMaxDurationMs,
     reviewEnabled: fileConfig.reviewEnabled,
     reviewModel: fileConfig.reviewModel,
-    reviewCheckoutRoot: process.env.AI_AGENT_REVIEW_CHECKOUT_ROOT ?? fileConfig.reviewCheckoutRoot,
-    reviewMaxTurns: process.env.AI_AGENT_REVIEW_MAX_TURNS ?? fileConfig.reviewMaxTurns,
-    reviewMaxDurationMs: process.env.AI_AGENT_REVIEW_MAX_DURATION_MS ?? fileConfig.reviewMaxDurationMs,
+    reviewCheckoutRoot: env.AI_AGENT_REVIEW_CHECKOUT_ROOT ?? fileConfig.reviewCheckoutRoot,
+    reviewMaxTurns: env.AI_AGENT_REVIEW_MAX_TURNS ?? fileConfig.reviewMaxTurns,
+    reviewMaxDurationMs: env.AI_AGENT_REVIEW_MAX_DURATION_MS ?? fileConfig.reviewMaxDurationMs,
     reviewAllowedTools: fileConfig.reviewAllowedTools,
     reviewerLogin: fileConfig.reviewerLogin,
     trustedActors: fileConfig.trustedActors,
-    reviewLabelReconcile: process.env.AI_AGENT_REVIEW_LABEL_RECONCILE ?? fileConfig.reviewLabelReconcile,
+    reviewLabelReconcile: env.AI_AGENT_REVIEW_LABEL_RECONCILE ?? fileConfig.reviewLabelReconcile,
     lifecycleLabels: fileConfig.lifecycleLabels,
     stages: fileConfig.stages,
     github: fileConfig.github,
     workSource: fileConfig.workSource,
     codeHost: fileConfig.codeHost,
-    paperclip: leniencyForDisabled(mergePaperclip(fileConfig.paperclip)),
-    skillSync: mergeSkillSync(fileConfig.skillSync),
+    paperclip: leniencyForDisabled(mergePaperclip(fileConfig.paperclip, env)),
+    skillSync: mergeSkillSync(fileConfig.skillSync, env),
     dependabot: fileConfig.dependabot,
     metrics: fileConfig.metrics,
     otel: fileConfig.otel,
@@ -994,29 +996,133 @@ export function loadConfig(configPath?: string): AgentConfig {
   };
 
   // Remove undefined keys so Zod defaults apply
-  const cleaned = Object.fromEntries(
-    Object.entries(merged).filter(([, v]) => v !== undefined)
-  );
+  return Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined));
+}
 
-  const parsed = configSchema.parse(cleaned);
+// Built-in profiles are gone: the code is public, so a deployment's names live only in its
+// own .ai-agent.json. Fail loud rather than silently dropping the values a profile supplied.
+const PROFILE_REMOVED = "Config key \"profile\" was removed: set its keys (unstickEscalationOwner, qaRepos, reviewAllowedTools, ...) directly in .ai-agent.json. See docs/upgrading.md.";
 
+type Parsed = z.infer<typeof configSchema>;
+/** One rule: the settings it reads, and a message for each way they break it. `listedStages` is `stages` as written. */
+interface Rule { readonly reads: ReadonlyArray<keyof Parsed>; readonly broken: (s: Parsed, listedStages: unknown) => string[] }
+/** The rule sees only the settings it says it reads, so `reads` cannot fall behind the code. */
+const rule = <K extends keyof Parsed>(reads: readonly K[], broken: (s: Pick<Parsed, K>, listedStages: unknown) => string[]): Rule => ({ reads, broken });
+
+/** The settings that say which repos there are; one repo's own are at the top level when `repos` is unset. */
+const REPOS = ["repos", "repoPath", "githubRepo"] as const;
+const PER_REPO = [...REPOS, "triggerLabel", "reviewEnabled"] as const;
+const perRepo = (s: Pick<Parsed, (typeof PER_REPO)[number]>) =>
+  (s.repos?.length ? s.repos : [{ ...s, name: s.githubRepo?.split("/").pop() ?? s.repoPath }]).map((r) => ({
+    name: r.name,
+    triggerLabel: r.triggerLabel ?? s.triggerLabel,
+    reviewEnabled: r.reviewEnabled ?? s.reviewEnabled,
+  }));
+
+/** The rules the schema cannot state, in the order `loadConfig` reports them. */
+const RULES: readonly Rule[] = [
   // A session gets exactly one GitHub token, as GH_TOKEN, chosen by phase. A
   // token name in sessionEnv would hand it a second one (or, for the names `gh`
   // reads, outrank the one assigned), which is the leak this list exists to stop.
-  for (const name of parsed.sessionEnv) {
-    if (SESSION_ENV_FORBIDDEN.includes(name)) {
-      throw new Error(`sessionEnv must not name a GitHub token: "${name}"`);
-    }
-  }
+  rule(["sessionEnv"], ({ sessionEnv }) => sessionEnv.filter((name) => SESSION_ENV_FORBIDDEN.includes(name))
+    .map((name) => `sessionEnv must not name a GitHub token: "${name}"`)),
+
   // A fenced session's home is its scratch home and its Claude config lives there; a name that hands it the
   // host's home, config dir or SSH agent reopens what the fence closes.
-  if (parsed.confineSessions) {
-    for (const name of parsed.sessionEnv) {
-      if (SESSION_ENV_CONFINED.includes(name)) {
-        throw new Error(`sessionEnv must not name "${name}" while confineSessions is on: it reaches past the session's fence`);
-      }
-    }
-  }
+  rule(["confineSessions", "sessionEnv"], ({ confineSessions, sessionEnv }) => (confineSessions ? sessionEnv : [])
+    .filter((name) => SESSION_ENV_CONFINED.includes(name))
+    .map((name) => `sessionEnv must not name "${name}" while confineSessions is on: it reaches past the session's fence`)),
+
+  // Review enabled with no reviewer to run it. Review runs only through the Tech
+  // Lead (techLeadPath); without one every review would wait forever. Only when the
+  // review stage is configured at all — without it `reviewEnabled` selects nothing.
+  rule(["stages", "techLeadPath", ...PER_REPO], (s) => {
+    const unreviewed = hasStage(s.stages, "review") && !s.techLeadPath ? perRepo(s).filter((r) => r.reviewEnabled) : [];
+    return unreviewed.length === 0 ? [] : [
+      `reviewEnabled is true for repo(s) ${unreviewed.map((r) => `"${r.name}"`).join(", ")} but techLeadPath is not set. ` +
+      "Review runs through the Tech Lead: set techLeadPath, or turn reviewEnabled off.",
+    ];
+  }),
+
+  // The same for the release stage (EM#578): it is one Tech Lead approval and
+  // one SRE deploy, so it needs both. Listed explicitly in `stages` without
+  // them is a refusal; the default list just skips it (releaseStageWarning).
+  rule(["stages", "techLeadPath", "srePath"], ({ techLeadPath, srePath }, listedStages) => {
+    const listsRelease = Array.isArray(listedStages)
+      && (listedStages as unknown[]).some((s) => (s as { type?: unknown } | null)?.type === "release");
+    return !listsRelease || (srePath && techLeadPath) ? [] : [
+      `stages lists "release" but ${[!techLeadPath && "techLeadPath", !srePath && "srePath"].filter(Boolean).join(" and ")} ` +
+      "is not set. The release stage has the Tech Lead approve the release PR and the SRE deploy it: set both, or drop \"release\" from stages.",
+    ];
+  }),
+
+  // A label that means two things. The phases tell work apart by label alone, so
+  // two lifecycle states sharing a name are one state, and a trigger label that is
+  // also a lifecycle label excludes every issue it selects.
+  rule(["lifecycleLabels"], ({ lifecycleLabels }) => {
+    const names = Object.values(lifecycleLabels);
+    return new Set(names).size === names.length ? [] : [`lifecycleLabels must be distinct names; got ${JSON.stringify(lifecycleLabels)}`];
+  }),
+  rule(["lifecycleLabels", "github"], ({ lifecycleLabels, github: { blockedLabel } }) =>
+    Object.values<string>(lifecycleLabels).includes(blockedLabel)
+      ? [`github.blockedLabel "${blockedLabel}" is also a lifecycle label — every issue at that stage would read as blocked.`] : []),
+  rule(["github", ...PER_REPO], (s) => perRepo(s).filter((r) => r.triggerLabel === s.github.blockedLabel)
+    .map((r) => `triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also github.blockedLabel — every issue it selects would be held back.`)),
+  rule(["lifecycleLabels", ...PER_REPO], (s) => perRepo(s).filter((r) => Object.values<string>(s.lifecycleLabels).includes(r.triggerLabel))
+    .map((r) => `triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also a lifecycle label — ` +
+      "an issue carrying it would be selected and excluded at once, so nothing would ever build.")),
+
+  rule(["paperclip"], ({ paperclip }) => paperclipProblems(paperclip)),
+  // A repo that leaves `githubRepo` to its clone's remote has no name here, so the
+  // comparison is then left to loadConfig, which reads the clone.
+  rule(["paperclip", ...REPOS], (s) => {
+    const named = (s.repos?.length ? s.repos : [s]).map((r) => r.githubRepo);
+    return named.every((r) => r !== undefined) ? unknownPaperclipRepos(s.paperclip, named) : [];
+  }),
+  rule(["skillSync"], ({ skillSync }) => skillSyncProblems(skillSync)),
+];
+
+/** A message for each rule broken, skipping a rule that reads a setting in `refused`: its answer would be a guess. */
+function brokenRules(parsed: Parsed, listedStages: unknown, refused: ReadonlySet<PropertyKey> = new Set()): string[] {
+  return RULES.filter((r) => !r.reads.some((key) => refused.has(key))).flatMap((r) => r.broken(parsed, listedStages));
+}
+
+/**
+ * Every reason the Foreman would refuse these settings; empty when it would take them. These are the
+ * rules `loadConfig` applies, and checking reads no file and starts nothing, so any program may ask
+ * before it saves or installs a change. A setting the schema refuses hides no other problem, except a
+ * rule that reads that same setting. `env` is the environment whose AI_AGENT_* overrides count: none
+ * unless given; pass `process.env` on the machine the Foreman runs on. It takes whole settings: for one
+ * file's share, `joinSettings` it with the other's, or with stand-ins for what the other supplies. What
+ * needs the disk is left to `loadConfig`: the file `settingsFile` names, and a repo whose `githubRepo`
+ * must be read from its clone.
+ */
+export function checkSettings(settings: unknown, env: NodeJS.ProcessEnv = {}): string[] {
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return ["the settings must be a JSON object"];
+  const given = settings as Settings;
+  const removed = given.profile !== undefined ? [PROFILE_REMOVED] : [];
+  const merged = withEnv(given, env);
+  const whole = configSchema.safeParse(merged);
+  if (whole.success) return [...removed, ...brokenRules(whole.data, given.stages)];
+
+  // Judge the rest without the refused settings. No top-level key is required, so the rest parses.
+  const refused = new Set<PropertyKey>(whole.error.issues.map((i) => i.path[0]));
+  const rest = configSchema.parse(Object.fromEntries(Object.entries(merged).filter(([key]) => !refused.has(key))));
+  return [
+    ...removed,
+    ...whole.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`),
+    ...brokenRules(rest, given.stages, refused),
+  ];
+}
+
+export function loadConfig(configPath?: string): AgentConfig {
+  const file = findConfigFile(configPath);
+  const fileConfig: Settings = file ? readSettings(file).settings : {};
+  if (fileConfig.profile !== undefined) throw new Error(PROFILE_REMOVED);
+
+  const parsed = configSchema.parse(withEnv(fileConfig, process.env));
+  const [broken] = brokenRules(parsed, fileConfig.stages);
+  if (broken !== undefined) throw new Error(broken);
 
   // Global settings shared by all repos (used as fallback when a per-repo entry
   // doesn't specify its own value)
@@ -1119,52 +1225,7 @@ export function loadConfig(configPath?: string): AgentConfig {
   // Resolve emRepoPath to absolute once (used by the review phase as the spawn cwd).
   const emRepoPath = parsed.emRepoPath ? resolve(parsed.emRepoPath) : undefined;
 
-  // Fail fast on misconfiguration: review enabled with no reviewer to run it.
-  // Review runs only through the Tech Lead (techLeadPath); without one every
-  // review would wait forever. Only when the review stage is configured at all —
-  // without it `reviewEnabled` selects nothing.
   const stages: readonly StageEntry[] = Object.freeze(parsed.stages.map((s) => Object.freeze({ ...s })));
-  const unreviewed = hasStage(stages, "review") && !parsed.techLeadPath ? repos.filter((r) => r.reviewEnabled) : [];
-  if (unreviewed.length > 0) {
-    throw new Error(
-      `reviewEnabled is true for repo(s) ${unreviewed.map((r) => `"${r.name}"`).join(", ")} but techLeadPath is not set. ` +
-      "Review runs through the Tech Lead: set techLeadPath, or turn reviewEnabled off."
-    );
-  }
-
-  // The same for the release stage (EM#578): it is one Tech Lead approval and
-  // one SRE deploy, so it needs both. Listed explicitly in `stages` without
-  // them is a refusal; the default list just skips it (releaseStageWarning).
-  const listsRelease = Array.isArray(fileConfig.stages)
-    && (fileConfig.stages as unknown[]).some((s) => (s as { type?: unknown } | null)?.type === "release");
-  if (listsRelease && (!parsed.srePath || !parsed.techLeadPath)) {
-    throw new Error(
-      `stages lists "release" but ${[!parsed.techLeadPath && "techLeadPath", !parsed.srePath && "srePath"].filter(Boolean).join(" and ")} ` +
-      "is not set. The release stage has the Tech Lead approve the release PR and the SRE deploy it: set both, or drop \"release\" from stages.",
-    );
-  }
-
-  // Fail fast on a label that means two things. The phases tell work apart by
-  // label alone, so two lifecycle states sharing a name are one state, and a
-  // trigger label that is also a lifecycle label excludes every issue it selects.
-  const names = Object.values(lifecycleLabels);
-  if (new Set(names).size !== names.length) {
-    throw new Error(`lifecycleLabels must be distinct names; got ${JSON.stringify(lifecycleLabels)}`);
-  }
-  if (names.includes(github.blockedLabel)) {
-    throw new Error(`github.blockedLabel "${github.blockedLabel}" is also a lifecycle label — every issue at that stage would read as blocked.`);
-  }
-  for (const r of repos) {
-    if (r.triggerLabel === github.blockedLabel) {
-      throw new Error(`triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also github.blockedLabel — every issue it selects would be held back.`);
-    }
-    if (names.includes(r.triggerLabel)) {
-      throw new Error(
-        `triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also a lifecycle label — ` +
-        "an issue carrying it would be selected and excluded at once, so nothing would ever build.",
-      );
-    }
-  }
 
   const paperclip = resolvePaperclipConfig(parsed.paperclip, repos.map((r) => r.githubRepo));
 

@@ -21,6 +21,7 @@ Every setting the Foreman reads, with its default, its environment override and 
 
 - **Where it lives.** `.ai-agent.json` (or `ai-agent.config.json`) in the daemon's working directory,
   or the file named by `--config <path>`. Start from `.ai-agent.example.json`.
+  It may name a second file to be joined with ([config-guide.md](config-guide.md#a-second-settings-file)).
 - **Precedence.** An environment variable beats the file; the file beats the neutral default.
   Every key is optional except
   `repos[].name` and `repos[].repoPath`.
@@ -115,6 +116,12 @@ Type: object[] · Default: none
 One entry per repo: `{ name, repoPath, ... }` plus any key marked per repo. When set, the top-level repoPath is ignored.
 
 ## Global settings
+
+### `settingsFile`
+
+Type: string · Default: none
+
+A second settings file for this one to be joined with: a path (absolute, `~/`, or relative to this file). One block may be split across the two; a list is one setting. A setting in both is refused, and so is a file that is missing. Only the main file, the one the Foreman is started with, may name one. Additive + OSS-safe: unset by default.
 
 ### `profile`
 

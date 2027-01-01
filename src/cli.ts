@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findConfigFile, loadConfig, type AgentConfig } from "./config.js";
+import { findConfigFile, loadConfig, settingsText, type AgentConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 import { startDaemon } from "./daemon.js";
 import { runCycle } from "./orchestrator.js";
@@ -179,10 +179,7 @@ async function main(rt: ForemanRuntime): Promise<void> {
   // and hands the reloaded config to one that stays on.
   const pluginCtx: PluginContext = {
     logger,
-    configText: () => {
-      const p = findConfigFile(configPath);
-      return p ? readFileSync(p, "utf-8") : null;
-    },
+    configText: () => settingsText(configPath),
   };
   await registerExternalPlugins(config, logger, dirname(findConfigFile(configPath) ?? resolve(".")));
   // `stalls` only reads: it starts the plugins that fill the work-source and code-host roles, never an

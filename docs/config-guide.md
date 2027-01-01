@@ -8,6 +8,7 @@
 - [Lifecycle labels](#lifecycle-labels)
 - [Multi-repo mode](#multi-repo-mode)
 - [A deployment's own values](#a-deployments-own-values)
+- [A second settings file](#a-second-settings-file)
 - [GitHub tokens](#github-tokens)
 - [Discord notifications](#discord-notifications)
 
@@ -206,6 +207,49 @@ own `.ai-agent.json`, which git ignores, and never in this repo: the code is pub
 
 The `profile` key that once bundled these in `src/profiles/` is gone; a config that still
 sets it stops startup with a message naming the keys to set instead.
+
+## A second settings file
+
+The config file may name one more with `settingsFile`, so settings that belong to one machine (paths,
+say) stay beside it while the rest come from a file something else writes:
+
+```json
+{
+  "settingsFile": "~/shared/foreman-settings.json",
+  "repos": [{ "name": "app", "repoPath": "../app", "githubRepo": "org/app" }],
+  "skillSync": { "repoPath": "../app" }
+}
+```
+
+```json
+{
+  "pollIntervalMs": 120000,
+  "skillSync": { "enabled": true, "source": "git", "dirs": [".claude/skills"] }
+}
+```
+
+- **The path** is absolute, starts with `~/`, or is relative to the file that names it.
+- **Blocks are joined key by key**, at every depth: `skillSync` above is one block. Anything else is one
+  setting, and that includes a list: `repos` is wholly in one file or the other.
+- **A setting in both files is refused**, by its full name, even when the values agree. So a second file
+  cannot name a third.
+- **A named file that is missing, or is not a JSON object, stops startup** and the error names it. Once
+  running, the daemon logs it and keeps the last good config, as for any bad edit.
+- **Everything else is as with one file.** Environment variables still win, both files are re-read every
+  cycle, and a relative `plugins` path is still relative to the main file. What the Paperclip mirror
+  publishes is the joined settings; the main file alone is published as written.
+
+A program that writes one of the files can ask first whether the Foreman would take it. The check applies
+the loader's own rules, reads no file and starts nothing:
+
+```js
+import { checkSettings, joinSettings } from "slashbin-ai-agent";
+
+const problems = checkSettings(joinSettings(mainFile, secondFile), process.env); // [] = good
+```
+
+`joinSettings` throws on a setting in both. The second argument to `checkSettings` is the environment whose
+`AI_AGENT_*` overrides count; leave it out on a machine the Foreman does not run on.
 
 ## GitHub tokens
 

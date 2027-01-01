@@ -1,6 +1,7 @@
 export {
-  loadConfig, defaultLifecycleLabels, type AgentConfig, type RepoConfig, type LifecycleLabels,
+  loadConfig, checkSettings, defaultLifecycleLabels, type AgentConfig, type RepoConfig, type LifecycleLabels,
 } from "./config.js";
+export { joinSettings, type Settings } from "./settings-file.js";
 export {
   BUILTIN_STAGES, defaultStages, type StageEntry, type StageType, type StageOutcome,
 } from "./stages.js";

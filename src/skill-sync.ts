@@ -81,10 +81,10 @@ export type SkillSyncConfig = Readonly<Omit<z.infer<typeof skillSyncConfigSchema
 }>;
 
 /** The block with its env overrides applied (see mergePaperclip for the pattern). */
-export function mergeSkillSync(fromFile: unknown): unknown {
+export function mergeSkillSync(fromFile: unknown, from: NodeJS.ProcessEnv = process.env): unknown {
   const env = Object.fromEntries(Object.entries({
-    enabled: process.env.AI_AGENT_SKILL_SYNC_ENABLED,
-    repoPath: process.env.AI_AGENT_SKILL_SYNC_REPO_PATH,
+    enabled: from.AI_AGENT_SKILL_SYNC_ENABLED,
+    repoPath: from.AI_AGENT_SKILL_SYNC_REPO_PATH,
   }).filter(([, v]) => v !== undefined));
   if (Object.keys(env).length === 0) return fromFile;
   if (fromFile === undefined) return env;
@@ -92,13 +92,20 @@ export function mergeSkillSync(fromFile: unknown): unknown {
   return { ...fromFile, ...env };
 }
 
+/** Every reason the block cannot run. One that is off, or uses the built-in skills, has none. */
+export function skillSyncProblems(s: z.infer<typeof skillSyncConfigSchema>): string[] {
+  if (!s.enabled || s.source !== "git") return [];
+  return [
+    ...(s.repoPath ? [] : ['skillSync.source is "git" but skillSync.repoPath is not set (or AI_AGENT_SKILL_SYNC_REPO_PATH).']),
+    ...(s.dirs.length ? [] : ['skillSync.source is "git" but skillSync.dirs is empty — name the directories that hold the skills.']),
+  ];
+}
+
 /** The parsed block, checked and frozen. A git source with nowhere to read from is refused at load. */
 export function resolveSkillSync(s: z.infer<typeof skillSyncConfigSchema>): SkillSyncConfig {
   const repoPath = s.repoPath ? resolve(s.repoPath.replace(/^~(?=$|\/)/, homedir())) : undefined;
-  if (s.enabled && s.source === "git") {
-    if (!repoPath) throw new Error('skillSync.source is "git" but skillSync.repoPath is not set (or AI_AGENT_SKILL_SYNC_REPO_PATH).');
-    if (s.dirs.length === 0) throw new Error('skillSync.source is "git" but skillSync.dirs is empty — name the directories that hold the skills.');
-  }
+  const [problem] = skillSyncProblems(s);
+  if (problem !== undefined) throw new Error(problem);
   return Object.freeze({ ...s, repoPath, dirs: Object.freeze([...s.dirs]), skills: Object.freeze([...s.skills]) });
 }
 
