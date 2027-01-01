@@ -22,6 +22,8 @@ export interface IssueSnapshot {
   number: number;
   title: string;
   labels: { name: string }[];
+  /** Who it is assigned to. Absent when the read did not ask. */
+  assignees?: { login: string }[];
 }
 
 /** One open PR in the per-repo snapshot, with the scalar fields every lookup filters on. */

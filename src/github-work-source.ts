@@ -299,6 +299,7 @@ export class GitHubIssueConnector implements WorkSourceAdapter {
         stage,
         ...(hold ? { hold } : {}),
         labels: labelsOf(i),
+        assignees: (i.assignees ?? []).map((a) => a.login),
         ...(stage === "awaitingSignoff" && signoff ? { signoff } : {}),
         ...(pr ? { pr } : {}),
         ...(stage === "approved" && pick !== undefined ? { pickup: { reason: pick } } : {}),

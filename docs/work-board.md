@@ -31,7 +31,7 @@ Every message is JSON with `v: 1`, `kind`, `eventId` (also the `x-slashbin-job-i
 | `change` | Something happened to a card | `repo`, `number`, `type`, and when known `stage`, `agent`, `detail`, `url` |
 | `heartbeat` | At start, then every 5 minutes | `repos`, and `stages`: `id`, `name`, `meaning`, `owner`, in lifecycle order |
 
-A card always has every key: `number`, `title`, `url`, `stage`, `labels`, `hold` (`action`, `commentUrl`),
+A card always has every key: `number`, `title`, `url`, `stage`, `labels`, `assignees` (GitHub logins, `[]` when none), `hold` (`action`, `commentUrl`),
 `waitReason`, `signoff` (`pr`, `url`, `unsigned`), `pr`, and `agent` (`seat`, `phase`, `startedAt`); one that
 does not apply is `null`. Its stage is the running session's, else an announced hold's, else the one its labels say.
 
