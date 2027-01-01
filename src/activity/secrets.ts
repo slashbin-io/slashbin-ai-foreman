@@ -198,7 +198,8 @@ export class SecretRemover {
     const known = this.known(whole);
     if (this.hasPiece(whole, known)) return secret;
     const text = [...runs(whole, known)].join("");
-    if (this.hasPiece(text) || hasSecretShape(text)) return secret;
+    // Nor may taking out a word that a known value happens to be, such as `password`, hide what stands beside it.
+    if (this.hasPiece(text) || [coded, whole, text].some(hasSecretShape)) return secret;
     const cut = text.length - MAX_TEXT;
     return cut > 0 ? { text: wellFormed(text.slice(cut)), cut } : { text };
   }
