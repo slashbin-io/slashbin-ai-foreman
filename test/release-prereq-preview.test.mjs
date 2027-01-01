@@ -90,6 +90,10 @@ if (${JSON.stringify(name)} === "sre" && args[0] === "deploy" && args.includes("
   if (ctl.previewExit === 3) { process.stdout.write("could not run: codex unavailable\\n"); process.exit(3); }
   const pr = arg("--pr"), sha = arg("--sha");
   const st = JSON.parse(fs.readFileSync(${JSON.stringify(GH_STATE)}, "utf8"));
+  // The real SRE's words (its lib/deploy.mjs): the PR's own label first, then the first held issue's.
+  const refuse = (why) => { process.stderr.write("deploy refused: ${REPO}#" + pr + " " + why + ". Nothing ran.\\n"); process.exit(1); };
+  if (ctl.refuse) refuse(ctl.refuse);
+  for (const n of [pr, 5, 7]) for (const l of st.issues[n]?.labels ?? []) if (["hold", "dev-only", "needs-signoff"].includes(l.toLowerCase())) refuse("is held by the owner (label \`" + l.toLowerCase() + "\` on #" + n + ")");
   (st.comments[pr] = st.comments[pr] || []).push({ url: "https://github.com/${REPO}/pull/" + pr + "#issuecomment-p" + sha.slice(0, 4), at: new Date().toISOString(),
     body: "## Production Prerequisites (preview)\\n\\nVerdict: PROMOTE\\n\\nSRE_PREREQ_PREVIEW pr=#" + pr + " sha=" + sha + " verdict=PROMOTE at=" + new Date().toISOString() });
   fs.writeFileSync(${JSON.stringify(GH_STATE)}, JSON.stringify(st));
@@ -195,6 +199,54 @@ test("an unavailable preview (exit 3) posts nothing, leaves the wait unchanged a
   assert.equal(previewCalls().length, 2);
   assert.equal(previews().length, 1);
   assert.ok(neverMergedOrVerified());
+});
+
+const relabel = (n, f) => { const g = gh(); g.issues[n].labels = f(g.issues[n].labels); putGh(g); };
+// 2027-01-01: three held releases were each refused about once a minute, some 160 times in three hours.
+for (const [label, on] of [["hold", 7], ["dev-only", 7], ["needs-signoff", 5], ["Hold", 100]]) test(`a preview refused for \`${label}\` on #${on} is not asked again while it stands; it is once the label is gone`, async () => {
+  world({ flagOn: true });
+  const g = gh();
+  g.issues[100] = { ...issue(100), state: "CLOSED" }; // the PR's own labels: GitHub answers an issue read of a PR too
+  putGh(g);
+  relabel(on, (l) => [...l, label]);
+  await run(); await run(); await run();
+  assert.equal(previewCalls().length, 1);
+  assert.ok(statuses().length >= 1 && statuses().every((s) => s.state !== "success"), "the release still waits on its sign-off");
+  relabel(7, (l) => [...l, "another"]);
+  await run();
+  assert.equal(previewCalls().length, 1, "another label changes nothing");
+  relabel(on, (l) => l.filter((x) => x !== label));
+  await run();
+  assert.equal(previewCalls().length, 2);
+  assert.equal(previews().length, 1);
+  assert.ok(neverMergedOrVerified());
+});
+
+test("a held preview is asked again at a new head, once, and for a second hold when the first is gone", async () => {
+  world({ flagOn: true });
+  relabel(5, (l) => [...l, "hold"]); relabel(7, (l) => [...l, "needs-signoff"]);
+  await run(); await run();
+  assert.equal(previewCalls().length, 1);
+  setHead(HEAD_B);
+  await run(); await run();
+  assert.equal(previewCalls().length, 2);
+  relabel(5, (l) => l.filter((x) => x !== "hold"));
+  await run(); await run();
+  assert.equal(previewCalls().length, 3);
+  assert.equal(previews().length, 0);
+  relabel(7, (l) => l.filter((x) => x !== "needs-signoff"));
+  await run();
+  assert.equal(previews().length, 1);
+});
+
+test("a preview refused for anything but a hold is asked again next scan, as before", async () => {
+  world({ flagOn: true });
+  writeFileSync(join(tmp, "ctl.json"), JSON.stringify({ refuse: "is not open" }));
+  await run(); await run(); await run();
+  assert.equal(previewCalls().length, 3);
+  writeFileSync(join(tmp, "ctl.json"), "{}");
+  await run();
+  assert.equal(previews().length, 1);
 });
 
 test("no path runs a deploy or a verify, or asks the Tech Lead", async () => {

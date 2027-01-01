@@ -119,6 +119,8 @@ export class PhaseMemory {
   readonly fixForwardJudged = new Set<string>();
   /** `repo#pr` → the blocked issue list a release was last logged as held on (release.ts): logged at info when it changes. */
   readonly releaseBlockedLogged = new Map<string, string>();
+  /** `repo#pr` → the hold label the deployer last refused its prerequisite preview for, and at which head (release.ts `previewPrerequisites`): not asked again while both stand. */
+  readonly previewHeld = new Map<string, { sha: string; label: string; on: number }>();
   /** Per repo: when it was last scanned for releases to adopt. */
   readonly lastAdoptScan = new Map<string, number>();
   /** repo → when its next EM QA re-run read is due (verify.ts `QA_RERUN_POLL_MS`). */

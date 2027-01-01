@@ -203,6 +203,8 @@ export type DeployResult =
 export type PreviewResult =
   /** The SRE computed it and posted its `## Production Prerequisites (preview)` comment. */
   | { kind: "posted" }
+  /** A hold label (`label`) on issue or PR `on` keeps the release back: the expected answer until that label is gone. Nothing was written. */
+  | { kind: "held"; label: string; on: number }
   /** Refused (flag off, PR not open, head moved): nothing was written, and the sign-off wait is unchanged. */
   | { kind: "refused"; reason: string }
   /** It could not run: nothing was posted; ask again next scan, no attempt charged. */
