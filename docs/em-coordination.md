@@ -8,6 +8,21 @@ source (`src/`), not from the other docs; where they disagree, this file and the
 hold code, unstick kind or deploy stop this file does not name. Adding one means adding its
 row here.
 
+## What the EM owes
+
+Only these states wait on the EM. Anything else: none — wait. Details are in §1 and, for a hold's code, §2.
+
+| State | What you do |
+|---|---|
+| `pendingVerification` | run the release gate (`/deliver-to-prod` 3a), then apply `ready for prod release` |
+| `awaitingSignoff` | run the release gate for each unsigned issue and apply `ready for prod release`, or take the issue out of the release |
+| `awaitingRelease` | get that release PR merged, or close it |
+| `releaseParked` | lift `blocked`; for a repo-wide hold, on the production go, clear `github.prodHold` and its `repo-prod-holds.json` entry |
+| `prodVerifyHeld` | read the newest verification comment: wait, file the verifier defect, or file the corrective issue. Never re-verify by hand |
+| `awaitingEvidence` | sort the follow-up card, once one is filed |
+| `needsRuling` | `/rule-on-scope <repo> <pr>`, and a PR comment opening `**EM scope ruling`; for a skip that spent its attempts, change the issue |
+| `blocked` | fix the reason it names, then lift `blocked` on the issue, never on the board |
+
 **The EM's whole input surface is seven things:** `approved` on an issue · a spec that clears
 `## Pre-Flight` and `## Acceptance` · `ready for prod release` on each dev-verified issue ·
 a PR comment opening `**EM scope ruling` · a PR comment opening `**EM QA re-run` · an issue
