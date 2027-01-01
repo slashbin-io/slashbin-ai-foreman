@@ -139,7 +139,7 @@ source code:
 `could not read /srv/app/x.json` goes out as `could not read …`. The build lists every wording in the source, and a line is
 sent as the one it matches. Each part that varied becomes `…`, unless it is a number of up to seven digits or the name of a
 repo in `repos`. So nothing a line quotes, such as an error, a path, a branch or a title, can be in it. It does not need
-`otel.text`.
+`otel.text`. Turned off by a reload, no later line is queued; those already queued still go out.
 
 | Attribute | Meaning |
 |---|---|
