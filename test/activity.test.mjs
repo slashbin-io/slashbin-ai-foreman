@@ -9,13 +9,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { ActivityLineFilter, MAX_TEXT, knownTool, parseActivityLine, readRecord } from "../dist/activity/line.js";
+import { ActivityLineFilter, MAX_TEXT, knownTool, parseActivityLine, readRecord, withoutText } from "../dist/activity/line.js";
 import { ActivityQueue, segments, setActivityQueue } from "../dist/activity/queue.js";
 import { ActivitySession, INSTANCE, currentActivity, withActivity } from "../dist/activity/session.js";
 import { SecretRemover } from "../dist/activity/secrets.js";
 import { StreamOutput } from "../dist/activity/stream.js";
 import { ActivitySender, SENDER_LIMITS, takeLock } from "../dist/activity/sender.js";
 import { endpointProblem, logsEndpoint, logsHeaders } from "../dist/activity/otlp.js";
+import { builtWording, wordingOf } from "../dist/activity/wording.js";
+import { createLogger, setLogTap } from "../dist/logger.js";
 
 const logger = () => { const lines = []; return { lines, info() {}, debug() {}, error() {}, warn: (m) => lines.push(m), child() { return this; } }; };
 const scratch = (t) => { const d = mkdtempSync(join(tmpdir(), "activity-")); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
@@ -362,9 +364,52 @@ test("the address and headers come from the standard variables; an unusable addr
   for (const bad of ["nope secret", "file:///secret", "https://user:secret@h"]) assert.ok(endpointProblem(bad) && !endpointProblem(bad).includes("secret"));
 });
 
+test("a log message goes out as the Foreman's own wording, whatever it quotes", () => {
+  const word = wordingOf([["could not read ", " of ", ""], ["", " is done"], ["ready"]]), names = new Set(["app"]);
+  const say = (m) => word(m, names);
+  assert.equal(say("could not read /srv/x of app"), "could not read … of app");
+  assert.equal(say("could not read 404 of 12345678"), "could not read 404 of …");
+  assert.equal(say("could not read a of b of c"), "could not read … of …");
+  assert.equal(say("could not read  of "), "could not read  of ");
+  assert.equal(say("a secret is done"), "… is done");
+  assert.equal(say("ready"), "ready");
+  for (const m of ["ready or not", "could not read x", "anything else", "x".repeat(17_000) + " is done"]) assert.equal(say(m), undefined, m.slice(0, 30));
+  const t = Date.now();
+  say(`could not read ${" of".repeat(5_000)}`);
+  assert.ok(Date.now() - t < 200, "a hostile message is not slow");
+});
+
+test("the built list holds the source's wordings: plain, chosen, joined and through a const", () => {
+  const word = builtWording(), say = (m) => word(m, new Set());
+  assert.equal(say("Daemon starting"), "Daemon starting");
+  assert.equal(say("activity: could not write the local queue (ENOSPC); the lines lost are counted"), "activity: could not write the local queue (…); the lines lost are counted");
+  assert.equal(say("not a message of the Foreman at all"), undefined);
+});
+
+test("a tap that fails, or that logs itself, never stops or repeats a log line", (t) => {
+  t.after(() => setLogTap(null));
+  const printed = [];
+  t.mock.method(process.stdout, "write", (s) => { printed.push(s); return true; });
+  const logger = createLogger({ format: "json", level: "info" });
+  let calls = 0;
+  setLogTap(() => { calls++; logger.warn("from the tap"); throw new Error("broken"); });
+  logger.info("one"); logger.info("two"); logger.debug("below the level");
+  process.stdout.write.mock.restore();
+  assert.deepEqual([calls, printed.length], [2, 4]);
+});
+
+test("a log line is rebuilt from its own fields, and turning session text off keeps its wording", () => {
+  const line = { kind: "log", instance: INSTANCE, time: "2027-01-01T00:00:00.000Z", level: "warn", cards: [4], repo: "o/r", text: "ready" };
+  assert.deepEqual(readRecord(JSON.stringify({ ...line, error: "secret" })), line);
+  for (const bad of [{ level: "loud" }, { cards: ["x"] }, { cards: undefined }]) assert.equal(readRecord(JSON.stringify({ ...line, ...bad })), undefined);
+  assert.equal(withoutText(line, "off").text, "ready");
+  assert.equal(withoutText(line, "daily-limit").text, undefined);
+});
+
 for (const [name, file] of [
   ["build, failure, stall, outage, restart and hung store, on a local stand-in store", "foreman-activity-log-acceptance.mjs"],
   ["what a session prints, with planted secrets plain and encoded, on a local stand-in store", "foreman-activity-text-acceptance.mjs"],
+  ["the Foreman's own log, quoting planted values, on a local stand-in store", "foreman-service-log-acceptance.mjs"],
 ]) test(`end to end: ${name}`, async () => {
   const script = fileURLToPath(new URL(`../scripts/foreman/${file}`, import.meta.url));
   const { stdout } = await promisify(execFile)(process.execPath, [script], { timeout: 180_000 }).catch((e) => assert.fail(e.stdout || String(e)));

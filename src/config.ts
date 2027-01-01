@@ -559,6 +559,9 @@ export const configSchema = z.object({
     // Also send what commands print, with secrets removed, for fenced sessions in repos marked `activityText`.
     // Needs `activity`. Off by default.
     text: z.boolean().default(false),
+    // Also send the Foreman's own log, as the wording in its source with the variable parts left out.
+    // Needs `activity`. Off by default.
+    serviceLog: z.boolean().default(false),
   }).prefault({}),
 
   // --- Work board ---
@@ -589,7 +592,7 @@ export interface DependabotConfig { readonly securityOnly: boolean }
 export interface MetricsConfig { readonly enabled: boolean; readonly path?: string; readonly retentionDays: number }
 
 /** The OpenTelemetry observer's settings (`otel` block). */
-export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string; readonly activity: boolean; readonly text: boolean }
+export interface OtelConfig { readonly enabled: boolean; readonly serviceName: string; readonly activity: boolean; readonly text: boolean; readonly serviceLog: boolean }
 
 /** The work-board observer's settings (`workBoard` block). */
 export interface WorkBoardConfig { readonly enabled: boolean }
@@ -1190,7 +1193,7 @@ export function loadWithSettings(configPath?: string): { config: AgentConfig; se
     github,
     dependabot: Object.freeze({ securityOnly: parsed.dependabot.securityOnly }),
     metrics: Object.freeze({ enabled: parsed.metrics.enabled, path: parsed.metrics.path, retentionDays: parsed.metrics.retentionDays }),
-    otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName, activity: parsed.otel.activity, text: parsed.otel.text }),
+    otel: Object.freeze({ enabled: parsed.otel.enabled, serviceName: parsed.otel.serviceName, activity: parsed.otel.activity, text: parsed.otel.text, serviceLog: parsed.otel.serviceLog }),
     workBoard: Object.freeze({ enabled: parsed.workBoard.enabled }),
     workRequests: Object.freeze({ enabled: parsed.workRequests.enabled, to: Object.freeze({ ...parsed.workRequests.to }) }),
     epicRefLabel: parsed.epicRefLabel,

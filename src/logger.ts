@@ -31,6 +31,19 @@ export interface Logger {
   child(context: LogContext): Logger;
 }
 
+/** Sees each line after it is printed (docs/activity.md, the service log). */
+export type LogTap = (level: LogLevel, msg: string, data?: LogContext) => void;
+let tap: LogTap | null = null;
+export function setLogTap(next: LogTap | null): void { tap = next; }
+
+/** A line logged while the tap handles one is only printed: the tap's own trouble must not feed it again. */
+let tapping = false;
+function toTap(level: LogLevel, msg: string, data?: LogContext): void {
+  if (!tap || tapping) return;
+  tapping = true;
+  try { tap(level, msg, data); } catch { /* the line is printed already; a log line may never stop the work it describes */ } finally { tapping = false; }
+}
+
 export function createLogger(opts: {
   format: "json" | "text";
   level: LogLevel;
@@ -53,6 +66,7 @@ export function createLogger(opts: {
         : "";
       process.stdout.write(`[${ts}] ${tag} ${msg}${ctx}\n`);
     }
+    toTap(level, msg, data);
   }
 
   function makeLogger(baseContext: LogContext = {}): Logger {
