@@ -62,7 +62,7 @@ export interface ChangeSignal {
 /** What a plugin is handed when it starts or reloads. */
 export interface PluginContext {
   readonly logger: Logger;
-  /** The config file's current text, or null when there is none. */
+  /** The settings' current text, or null with no config file: that file's own, or the joined settings when it names a second. */
   configText(): string | null;
 }
 

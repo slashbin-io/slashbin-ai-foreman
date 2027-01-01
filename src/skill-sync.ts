@@ -81,10 +81,10 @@ export type SkillSyncConfig = Readonly<Omit<z.infer<typeof skillSyncConfigSchema
 }>;
 
 /** The block with its env overrides applied (see mergePaperclip for the pattern). */
-export function mergeSkillSync(fromFile: unknown): unknown {
+export function mergeSkillSync(fromFile: unknown, from: NodeJS.ProcessEnv = process.env): unknown {
   const env = Object.fromEntries(Object.entries({
-    enabled: process.env.AI_AGENT_SKILL_SYNC_ENABLED,
-    repoPath: process.env.AI_AGENT_SKILL_SYNC_REPO_PATH,
+    enabled: from.AI_AGENT_SKILL_SYNC_ENABLED,
+    repoPath: from.AI_AGENT_SKILL_SYNC_REPO_PATH,
   }).filter(([, v]) => v !== undefined));
   if (Object.keys(env).length === 0) return fromFile;
   if (fromFile === undefined) return env;

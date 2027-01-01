@@ -8,8 +8,8 @@
 //   - every key, its type and its default come from the BUILT `configSchema`;
 //   - each key's description is the comment above it in `src/config.ts`, and
 //     each section is a `// --- Name ---` header there;
-//   - each env override is read from `loadConfig`'s merge block, and which
-//     per-repo keys fall back to the top-level value from its `entry.X ?? parsed.X`;
+//   - each env override is read from `withEnv`, and which per-repo keys fall back
+//     to the top-level value from `loadConfig`'s `entry.X ?? parsed.X`;
 //   - the `backoff` groups, their defaults and descriptions come from the BUILT
 //     `DEFAULT_BACKOFF` and the comments in `src/backoff.ts`; their env names
 //     from `backoffEnvName`, the same function `mergeBackoff` reads them with.
@@ -91,13 +91,17 @@ const labels = readBlock(configSrc, "lifecycleLabelsSchema", "src/config.ts");
 const backoff = readBlock(backoffSrc, "backoffConfigSchema", "src/backoff.ts");
 const github = readBlock(readFileSync(GITHUB_SRC, "utf8"), "githubConventionsSchema", "src/config-schema/github.ts");
 
+const overrides = configSrc.match(/function withEnv\([\s\S]*?\n\}/);
+if (!overrides) fail("could not find `function withEnv` in src/config.ts.");
 const load = configSrc.match(/export function loadConfig\([\s\S]*?\n\}/);
 if (!load) fail("could not find `export function loadConfig` in src/config.ts.");
 const envOf = {};
-for (const [, key, env] of load[0].matchAll(/^\s+(\w+): process\.env\.(\w+) \?\?/gm)) envOf[key] = env;
+for (const [, key, env] of overrides[0].matchAll(/^\s+(\w+): env\.(\w+) \?\?/gm)) envOf[key] = env;
+if (!Object.keys(envOf).length) fail("found no env override in `withEnv`.");
 const legacyEnv = {};
-for (const [, key, env] of load[0].matchAll(/^\s+(\w+): process\.env\.(\w+),/gm)) legacyEnv[key] = env;
+for (const [, key, env] of overrides[0].matchAll(/^\s+(\w+): env\.(\w+),/gm)) legacyEnv[key] = env;
 const fallsBack = new Set([...load[0].matchAll(/^\s+(\w+): entry\.\1 \?\? parsed\.\1,/gm)].map((m) => m[1]));
+if (!fallsBack.size) fail("found no per-repo fallback in `loadConfig`.");
 
 // --- The schema ---
 
@@ -172,6 +176,7 @@ out(
   "",
   "- **Where it lives.** `.ai-agent.json` (or `ai-agent.config.json`) in the daemon's working directory,",
   "  or the file named by `--config <path>`. Start from `.ai-agent.example.json`.",
+  "  It may name a second file to be joined with ([config-guide.md](config-guide.md#a-second-settings-file)).",
   "- **Precedence.** An environment variable beats the file; the file beats the neutral default.",
   "  Every key is optional except",
   "  `repos[].name` and `repos[].repoPath`.",

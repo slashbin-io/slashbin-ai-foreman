@@ -18,22 +18,26 @@
 // with its title and reportsTo where the config sets them. The config file is
 // written only after all of that succeeds, and only when an id changes:
 // `paperclip.agentId` and `paperclip.roles.<key>.id` are set, every other key
-// kept, and the diff printed.
+// kept, and the diff printed. A config joined from two files (`settingsFile`) is
+// never written: only its operator knows which file each setting lives in, so the
+// ids are printed to be set there.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const builtConfig = join(root, "dist", "config.js");
+const builtSettings = join(root, "dist", "settings-file.js");
 const builtAgent = join(root, "dist", "paperclip", "agent.js");
 const builtClient = join(root, "dist", "paperclip", "client.js");
-for (const f of [builtConfig, builtAgent, builtClient]) {
+for (const f of [builtConfig, builtSettings, builtAgent, builtClient]) {
   if (!existsSync(f)) {
     console.error(`${f} not found — run \`npm run build\` first.`);
     process.exit(1);
   }
 }
 const { loadConfig } = await import(builtConfig);
+const { readSettings } = await import(builtSettings);
 const { registerPaperclipTeam, PAPERCLIP_AGENT_ADAPTER } = await import(builtAgent);
 const { PaperclipClient } = await import(builtClient);
 
@@ -44,7 +48,7 @@ function fail(msg) {
 
 const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 
-// Same resolution order as the daemon's loadConfigFile.
+// Same resolution order as the daemon's findConfigFile.
 const arg = process.argv[2];
 const candidates = arg ? [resolve(arg)] : [resolve(".ai-agent.json"), resolve("ai-agent.config.json")];
 const configPath = candidates.find((p) => existsSync(p));
@@ -56,6 +60,10 @@ try {
   raw = JSON.parse(before);
 } catch (err) {
   fail(`${configPath} is not valid JSON: ${err.message}`);
+}
+const twoFiles = isObject(raw) && raw.settingsFile !== undefined;
+if (twoFiles) {
+  try { raw = readSettings(configPath).settings; } catch (err) { fail(`${configPath} does not load: ${err.message}`); }
 }
 if (!isObject(raw) || !isObject(raw.paperclip)) {
   fail(`${configPath} has no "paperclip" block. Add one with at least "companyId" (and "url" if Paperclip is not at http://127.0.0.1:3100), then re-run.`);
@@ -91,6 +99,13 @@ for (const [key, reg] of Object.entries(result.roles)) said(reg, paperclip.roles
 const roleIdsChanged = Object.entries(result.roles).filter(([key, reg]) => raw.paperclip.roles?.[key]?.id !== reg.agent.id);
 if (raw.paperclip.agentId === agent.id && roleIdsChanged.length === 0) {
   console.log(`${configPath} already records every agent id; unchanged.`);
+  process.exit(0);
+}
+
+if (twoFiles) {
+  console.log(`${configPath} names a second settings file, so nothing was written. Set each of these in the file that holds its block:`);
+  if (raw.paperclip.agentId !== agent.id) console.log(`  paperclip.agentId: "${agent.id}"`);
+  for (const [key, reg] of roleIdsChanged) console.log(`  paperclip.roles.${key}.id: "${reg.agent.id}"`);
   process.exit(0);
 }
 

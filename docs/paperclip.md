@@ -82,7 +82,8 @@ A block that is off (or absent) is never validated, so a stale or partial one ca
 `companyId` is required once `enabled` is true; the Foreman refuses to start without it.
 The mirror runs only when `enabled` is true **and** both `companyId` and `agentId` are set;
 with `agentId` missing the daemon logs that it is skipping the mirror and runs without it.
-`agentId` is written by `npm run paperclip:register`, not by hand.
+`agentId` is written by `npm run paperclip:register`, not by hand. With a
+[second settings file](config-guide.md#a-second-settings-file) it prints the ids to set instead.
 
 A minimal block, before registration:
 

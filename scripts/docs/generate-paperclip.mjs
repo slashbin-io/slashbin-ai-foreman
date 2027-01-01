@@ -75,7 +75,8 @@ for (const line of block[1].split("\n")) {
 const merge = configSrc.match(/function mergePaperclip\([\s\S]*?\n\}/);
 if (!merge) fail("could not find `function mergePaperclip` in src/config-schema/paperclip.ts.");
 const envOf = {};
-for (const [, field, env] of merge[0].matchAll(/^\s+(\w+): process\.env\.(\w+),/gm)) envOf[field] = env;
+for (const [, field, env] of merge[0].matchAll(/^\s+(\w+): from\.(\w+),/gm)) envOf[field] = env;
+if (!Object.keys(envOf).length) fail("found no env override in `mergePaperclip`.");
 
 for (const f of fields) if (!descriptions[f]) fail(`paperclip.${f} has no comment above it in src/config-schema/paperclip.ts.`);
 for (const f of Object.keys(envOf)) if (!fields.includes(f)) fail(`mergePaperclip maps ${envOf[f]} to paperclip.${f}, which the schema does not have.`);
@@ -270,7 +271,8 @@ A block that is off (or absent) is never validated, so a stale or partial one ca
 \`companyId\` is required once \`enabled\` is true; the Foreman refuses to start without it.
 The mirror runs only when \`enabled\` is true **and** both \`companyId\` and \`agentId\` are set;
 with \`agentId\` missing the daemon logs that it is skipping the mirror and runs without it.
-\`agentId\` is written by \`npm run paperclip:register\`, not by hand.
+\`agentId\` is written by \`npm run paperclip:register\`, not by hand. With a
+[second settings file](config-guide.md#a-second-settings-file) it prints the ids to set instead.
 
 A minimal block, before registration:
 

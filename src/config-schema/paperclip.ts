@@ -246,20 +246,20 @@ export function sameRepoName(a: string, b: string): boolean {
  * Undefined when neither the file nor the env sets anything, so the schema's prefault applies. A file value that is not
  * an object is passed through untouched for the schema to reject.
  */
-export function mergePaperclip(fromFile: unknown): unknown {
+export function mergePaperclip(fromFile: unknown, from: NodeJS.ProcessEnv = process.env): unknown {
   const env = Object.fromEntries(Object.entries({
-    enabled: process.env.AI_AGENT_PAPERCLIP_ENABLED,
-    url: process.env.AI_AGENT_PAPERCLIP_URL,
-    companyId: process.env.AI_AGENT_PAPERCLIP_COMPANY_ID,
-    agentName: process.env.AI_AGENT_PAPERCLIP_AGENT_NAME,
-    agentId: process.env.AI_AGENT_PAPERCLIP_AGENT_ID,
-    apiKey: process.env.AI_AGENT_PAPERCLIP_API_KEY,
-    registryUrl: process.env.AI_AGENT_PAPERCLIP_REGISTRY_URL,
-    registryApiKey: process.env.AI_AGENT_PAPERCLIP_REGISTRY_API_KEY,
-    commentAuthorHeader: process.env.AI_AGENT_PAPERCLIP_COMMENT_AUTHOR_HEADER,
-    identityKeyFormat: process.env.AI_AGENT_PAPERCLIP_IDENTITY_KEY_FORMAT,
-    taskTitleFormat: process.env.AI_AGENT_PAPERCLIP_TASK_TITLE_FORMAT,
-    projectId: process.env.AI_AGENT_PAPERCLIP_PROJECT_ID,
+    enabled: from.AI_AGENT_PAPERCLIP_ENABLED,
+    url: from.AI_AGENT_PAPERCLIP_URL,
+    companyId: from.AI_AGENT_PAPERCLIP_COMPANY_ID,
+    agentName: from.AI_AGENT_PAPERCLIP_AGENT_NAME,
+    agentId: from.AI_AGENT_PAPERCLIP_AGENT_ID,
+    apiKey: from.AI_AGENT_PAPERCLIP_API_KEY,
+    registryUrl: from.AI_AGENT_PAPERCLIP_REGISTRY_URL,
+    registryApiKey: from.AI_AGENT_PAPERCLIP_REGISTRY_API_KEY,
+    commentAuthorHeader: from.AI_AGENT_PAPERCLIP_COMMENT_AUTHOR_HEADER,
+    identityKeyFormat: from.AI_AGENT_PAPERCLIP_IDENTITY_KEY_FORMAT,
+    taskTitleFormat: from.AI_AGENT_PAPERCLIP_TASK_TITLE_FORMAT,
+    projectId: from.AI_AGENT_PAPERCLIP_PROJECT_ID,
   }).filter(([, v]) => v !== undefined));
   if (Object.keys(env).length === 0) return fromFile;
   if (fromFile === undefined) return env;
