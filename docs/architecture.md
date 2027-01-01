@@ -227,6 +227,7 @@ revised or deleted. There is no shared build branch.
 src/
 ├── cli.ts             # CLI entry point; builds the ForemanRuntime, starts plugins
 ├── config.ts          # Configuration loading + Zod validation (file, env)
+├── settings-in-use.ts # The settings running now, what the environment supplied, what was refused
 ├── logger.ts          # Structured logging (JSON/text)
 ├── runtime.ts         # ForemanRuntime: the stores and PhaseMemory, one per daemon
 ├── phase-memory.ts    # What the phases remember between passes (in memory only)
@@ -295,7 +296,7 @@ const config = loadConfig();
 const logger = createLogger({ format: "json", level: "info" });
 const rt = new ForemanRuntime();
 registerBuiltinPlugins(rt);
-await startPlugins(config, { logger, configText: () => null }); // the work source and agents
+await startPlugins(config, context); // the work source and agents; context is a PluginContext (plugins.md)
 const daemon = startDaemon(rt, config, logger);
 
 // Graceful shutdown

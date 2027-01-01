@@ -1,6 +1,7 @@
 import type { AgentConfig } from "./config.js";
 import { concurrencyWarning, laneIntervalMs, loadConfig, releaseStageWarning } from "./config.js";
 import type { Logger } from "./logger.js";
+import type { LoadedSettings } from "./settings-in-use.js";
 import { runLanePass, drainInFlight, requestShutdown } from "./orchestrator.js";
 import { lanesFor, setSessionLimit } from "./lanes.js";
 import { stageName } from "./stages.js";
@@ -26,6 +27,8 @@ export interface DaemonOptions {
   repoFilter?: string;
   /** Called with each config a reload loads; not called when the reload fails. */
   onReload?: (config: AgentConfig) => void;
+  /** The holder `config` was loaded through; a reload loads through it too, so plugins are told the result. */
+  settings?: LoadedSettings;
 }
 
 export interface DaemonHandle {
@@ -187,7 +190,7 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
    */
   function reloadConfig(): AgentConfig {
     try {
-      let fresh = loadConfig(options?.configPath);
+      let fresh = options?.settings ? options.settings.load() : loadConfig(options?.configPath);
 
       // Apply repo filter if specified
       if (options?.repoFilter) {

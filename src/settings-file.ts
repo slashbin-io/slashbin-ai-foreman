@@ -36,7 +36,9 @@ export function joinSettings(main: Settings, second: Settings): Settings {
  */
 export function readSettings(mainPath: string): { settings: Settings; text: string } {
   const text = readFileSync(mainPath, "utf-8");
-  const main = JSON.parse(text) as Settings;
+  let main: Settings;
+  // The parser's own message quotes the file, which may hold a credential: say only which file.
+  try { main = JSON.parse(text) as Settings; } catch { throw new Error(`${mainPath} is not valid JSON.`); }
   if (!isObject(main) || main.settingsFile === undefined) return { settings: main, text };
 
   if (typeof main.settingsFile !== "string" || main.settingsFile === "") {

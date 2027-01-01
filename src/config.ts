@@ -912,6 +912,14 @@ export function settingsText(configPath?: string): string | null {
 
 /** The settings with the AI_AGENT_* overrides in `env` applied: what the schema parses. */
 function withEnv(fileConfig: Settings, env: NodeJS.ProcessEnv): Settings {
+  const merged = overlayEnv(fileConfig, env);
+  const paperclip = leniencyForDisabled(merged.paperclip);
+  const { paperclip: _raw, ...rest } = merged;
+  return paperclip === undefined ? rest : { ...rest, paperclip };
+}
+
+/** Which value comes from `env` and which from the file, setting by setting. */
+function overlayEnv(fileConfig: Settings, env: NodeJS.ProcessEnv): Settings {
   const merged = {
     settingsFile: fileConfig.settingsFile,
     repoPath: env.AI_AGENT_REPO_PATH ?? fileConfig.repoPath,
@@ -988,7 +996,7 @@ function withEnv(fileConfig: Settings, env: NodeJS.ProcessEnv): Settings {
     github: fileConfig.github,
     workSource: fileConfig.workSource,
     codeHost: fileConfig.codeHost,
-    paperclip: leniencyForDisabled(mergePaperclip(fileConfig.paperclip, env)),
+    paperclip: mergePaperclip(fileConfig.paperclip, env),
     skillSync: mergeSkillSync(fileConfig.skillSync, env),
     dependabot: fileConfig.dependabot,
     metrics: fileConfig.metrics,
@@ -999,6 +1007,35 @@ function withEnv(fileConfig: Settings, env: NodeJS.ProcessEnv): Settings {
 
   // Remove undefined keys so Zod defaults apply
   return Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined));
+}
+
+/** The dotted paths the overrides in `env` supply, e.g. `paperclip.url`. */
+export function environmentSettings(env: NodeJS.ProcessEnv): string[] {
+  // Each variable that is set carries a marker instead of its value, and no file is given: wherever a
+  // marker comes out of the overlay, the environment supplied that setting.
+  const mark = "\0env";
+  const marked = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined).map(([k]) => [k, mark]));
+  const paths = (value: unknown, path: string): string[] => {
+    if (value === mark) return [path];
+    if (typeof value !== "object" || value === null) return [];
+    return Object.entries(value).flatMap(([key, v]) => paths(v, path ? `${path}.${key}` : key));
+  };
+  return paths(overlayEnv({}, marked), "");
+}
+
+/** What the schema makes of settings already overlaid, without the pointer to a second file. */
+function parsedSettings(parsed: Parsed): Settings {
+  const { settingsFile: _named, ...settings } = parsed;
+  return structuredClone(settings) as Settings;
+}
+
+/**
+ * `settings` with every default filled in, as the Foreman would hold them on a computer with no
+ * AI_AGENT_* overrides. Reads no environment and no file; applying it twice changes nothing. Throws
+ * on a setting the schema refuses.
+ */
+export function fillDefaults(settings: Settings): Settings {
+  return parsedSettings(configSchema.parse(withEnv(settings, {})));
 }
 
 // Built-in profiles are gone: the code is public, so a deployment's names live only in its
@@ -1118,6 +1155,11 @@ export function checkSettings(settings: unknown, env: NodeJS.ProcessEnv = {}): s
 }
 
 export function loadConfig(configPath?: string): AgentConfig {
+  return loadWithSettings(configPath).config;
+}
+
+/** `loadConfig`, with the settings it was built from: overrides applied and defaults filled, from the same read. */
+export function loadWithSettings(configPath?: string): { config: AgentConfig; settings: Settings } {
   const file = findConfigFile(configPath);
   const fileConfig: Settings = file ? readSettings(file).settings : {};
   if (fileConfig.profile !== undefined) throw new Error(PROFILE_REMOVED);
@@ -1125,6 +1167,7 @@ export function loadConfig(configPath?: string): AgentConfig {
   const parsed = configSchema.parse(withEnv(fileConfig, process.env));
   const [broken] = brokenRules(parsed, fileConfig.stages);
   if (broken !== undefined) throw new Error(broken);
+  const settings = parsedSettings(parsed);
 
   // Global settings shared by all repos (used as fallback when a per-repo entry
   // doesn't specify its own value)
@@ -1231,7 +1274,7 @@ export function loadConfig(configPath?: string): AgentConfig {
 
   const paperclip = resolvePaperclipConfig(parsed.paperclip, repos.map((r) => r.githubRepo));
 
-  return Object.freeze({
+  const config: AgentConfig = Object.freeze({
     repos: Object.freeze(repos),
     pollIntervalMs: parsed.pollIntervalMs,
     laneIntervalsMs: Object.freeze({ ...parsed.laneIntervalsMs }),
@@ -1292,4 +1335,5 @@ export function loadConfig(configPath?: string): AgentConfig {
     workBoard: globals.workBoard,
     workRequests: globals.workRequests,
   });
+  return { config, settings };
 }

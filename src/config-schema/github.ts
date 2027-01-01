@@ -45,7 +45,8 @@ export const githubConventionsSchema = z.object({
   dependencyBranchPrefixes: z.array(name).min(1).default(["dependabot/"]),
   // The title every dependency-batch issue starts with. It is also how an open
   // batch is found, so changing it while one is open files a second.
-  dependencyBatchTitlePrefix: name.default("chore(deps): validate and land "),
+  // Kept exactly as written (its closing space separates it from the rest of the title); blank is refused.
+  dependencyBatchTitlePrefix: z.string().regex(/\S/).default("chore(deps): validate and land "),
   // Title of a promotion PR (base → production) carrying one issue. {title} is
   // the issue's title, {N} its number.
   promotionTitle: name.default("release: {title}"),

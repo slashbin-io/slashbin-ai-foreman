@@ -1,4 +1,5 @@
 import type { WorkObserver, WorkSourceAdapter } from "../adapters.js";
+import type { SettingsInUse } from "../settings-in-use.js";
 import type { CodeHost } from "../code-host.js";
 import type { ReviewResult, ReviewTrailer } from "../session/protocol.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
@@ -64,6 +65,10 @@ export interface PluginContext {
   readonly logger: Logger;
   /** The settings' current text, or null with no config file: that file's own, or the joined settings when it names a second. */
   configText(): string | null;
+  /** What the Foreman last loaded, and why anything newer was refused. A copy, never a fresh read of the file. */
+  settingsInUse(): SettingsInUse;
+  /** `text` with the secrets the Foreman knows, and anything shaped like a secret, replaced. */
+  redact(text: string): string;
 }
 
 /** A command a plugin adds to the CLI (`slashbin-ai-agent <name>`). Resolves true on success. */

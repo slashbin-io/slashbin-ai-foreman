@@ -8,6 +8,7 @@ plugin cut idle GitHub polling.
 ## Contents
 
 - [Loading an external plugin](#loading-an-external-plugin)
+- [What a plugin is handed](#what-a-plugin-is-handed)
 - [The change signal](#the-change-signal)
 - [Per-lane poll intervals](#per-lane-poll-intervals)
 - [Deploy step for a config](#deploy-step-for-a-config)
@@ -25,6 +26,32 @@ the config file's directory); anything else is a package name. The module's `def
 export is a `ForemanPlugin`, an array of them, or a factory `({ config, logger }) => plugin`. Each one
 is registered through the same registry as the built-ins, after them and before startup. A module
 that is missing, throws, or exports the wrong shape is logged and skipped; Foreman runs without it.
+
+## What a plugin is handed
+
+`start` and `reconfigure` receive the config and a context: `logger`, `configText()` and these two.
+
+`settingsInUse()` answers from what the Foreman last loaded, never by reading the file again:
+
+```ts
+{
+  settings: Record<string, unknown>;  // overrides applied, defaults filled, no `settingsFile`
+  fromEnvironment: string[];          // dotted paths the environment supplied, e.g. "paperclip.url"
+  startupOnly: string[];              // dotted paths read only at start; `settings` holds their startup values
+  loadedAt: string;                   // ISO time of that load
+  refused: { at: string; reason: string } | null;  // newer settings were refused, since `at`
+}
+```
+
+It is a copy: changing it changes nothing. A refusal repeated keeps its `at`; a different reason starts a
+new one, and the next good load clears it. The package exports `fillDefaults(settings)`, which gives saved
+settings the same shape (it reads no environment and no file), so the two can be compared value by value.
+
+`settings` holds real values, secrets included (`paperclip.apiKey`, for one). A plugin that sends any of it
+elsewhere removes those first.
+
+`redact(text)` replaces the secrets the Foreman knows (its tokens, the `sessionEnv` values, both Paperclip
+keys) and anything shaped like a secret.
 
 ## The change signal
 

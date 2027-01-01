@@ -15,6 +15,9 @@ import { registerBuiltinPlugins, registerExternalPlugins } from "./plugins/index
 import { exitAfterFlush } from "./exit-after-flush.js";
 import { codeHost, codeHostRefusal, pluginCommand, reconfigurePlugins, startPlugins } from "./plugins/registry.js";
 import type { PluginContext } from "./plugins/contract.js";
+import { LoadedSettings } from "./settings-in-use.js";
+import { redactText } from "./redact.js";
+import { mirrorSecrets } from "./session/env.js";
 import { flushObservers, workSourceRefusal } from "./work-source.js";
 import { ForemanRuntime } from "./runtime.js";
 import { stallsReadout, unresolvedStalls, type StallRecord } from "./stall-clock.js";
@@ -146,9 +149,10 @@ async function main(rt: ForemanRuntime): Promise<void> {
     process.exit(1);
   }
 
+  const loaded = new LoadedSettings(configPath);
   let config;
   try {
-    config = loadConfig(configPath);
+    config = loaded.load();
   } catch (err) {
     console.error(`Configuration error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);
@@ -177,9 +181,13 @@ async function main(rt: ForemanRuntime): Promise<void> {
   // Plugins (EM#1150): every registered plugin this config enables is started
   // here. A config reload starts one it newly enables, stops one it disables,
   // and hands the reloaded config to one that stays on.
+  // The newest good load: `redact` takes the Foreman's secrets from it.
+  let current = config;
   const pluginCtx: PluginContext = {
     logger,
     configText: () => settingsText(configPath),
+    settingsInUse: () => loaded.inUse(),
+    redact: (text) => redactText(text, mirrorSecrets(current.sessionEnv, current.paperclip.apiKey, current.paperclip.registryApiKey)),
   };
   await registerExternalPlugins(config, logger, dirname(findConfigFile(configPath) ?? resolve(".")));
   // `stalls` only reads: it starts the plugins that fill the work-source and code-host roles, never an
@@ -275,13 +283,14 @@ async function main(rt: ForemanRuntime): Promise<void> {
     if (config.confineSessions) await sweepSessionHomes();
 
     const onReload = (fresh: AgentConfig): void => {
+      current = fresh;
       void reconfigurePlugins(fresh, pluginCtx).then(() => {
         for (const lost of [workSourceRefusal(fresh), codeHostRefusal(fresh)]) {
           if (lost) logger.error(`Config reload: ${lost}. Every pass fails until it is restored.`);
         }
       });
     };
-    const daemon = startDaemon(rt, config, logger, { configPath, repoFilter, onReload });
+    const daemon = startDaemon(rt, config, logger, { configPath, repoFilter, onReload, settings: loaded });
 
     const shutdown = async () => {
       await daemon.stop();
