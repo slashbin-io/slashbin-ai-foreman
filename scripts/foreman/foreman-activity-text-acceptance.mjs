@@ -23,6 +23,8 @@ const PLANTED = {
   renewedSignIn: word("Tx8c", "RenewedOne", "64jMze", "53"),
   toolServer: word("Vk2d", "ToolServer", "55hBnu", "38"),
   checkoutFile: word("Rj6s", "DotEnvFile", "46fLxo", "71"),
+  checkoutToolServer: word("Wd9p", "CheckoutTool", "83mQsa", "24"),
+  smallLetters: word("qzvkw", "xjhpt", "bgfmr", "ndlcy"),
   urlPassword: word("p@ss", "Word/In", "Url9"),
 };
 const UNKNOWN = word("Qe4t", "NobodyKnows", "37dCvi", "62");
@@ -44,6 +46,8 @@ const WAYS = {
   "split by colours": (v) => `${v.slice(0, 7)}\u001b[31m${v.slice(7)}\u001b[0m`,
   "split by an invisible character": (v) => `${v.slice(0, 9)}\u200b${v.slice(9)}`,
   "one character a line": (v) => [...v].join("\n"),
+  "spaces between": (v) => [...v].join(" "),
+  "twelve from inside": (v) => v.slice(4, 16),
   "cut short": (v) => v.slice(0, -3),
 };
 /** Everything that would give a planted value away: any 12 characters of it, or of an encoded form, with the punctuation taken out. */
@@ -73,7 +77,8 @@ const signIn = join(home, ".claude", ".credentials.json"), mcpConfig = join(tmp,
 const writeSignIn = (v) => writeFileSync(signIn, JSON.stringify({ oauth: { accessToken: v, scopes: ["a:b"] } }));
 writeSignIn(PLANTED.signIn);
 writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { tools: { type: "http", url: "https://tools.example/mcp", headers: { Authorization: `Bearer ${PLANTED.toolServer}` } } } }));
-writeFileSync(join(repo, "app", ".env"), `# local\nNAME="${PLANTED.checkoutFile}"\nDB_URL=postgres://app:${encodeURIComponent(PLANTED.urlPassword)}@db.example/app\n`);
+writeFileSync(join(repo, "app", ".env"), `# local\nNAME="${PLANTED.checkoutFile}"\nWORDS=${PLANTED.smallLetters}\nDB_URL=postgres://app:${encodeURIComponent(PLANTED.urlPassword)}@db.example/app\n`);
+writeFileSync(join(repo, ".mcp.json"), JSON.stringify({ mcpServers: { own: { command: "node", args: ["server.mjs"], env: { KEY: PLANTED.checkoutToolServer } } } }));
 Object.assign(process.env, { HOME: home, PATH: `${bin}:${process.env.PATH}`, SESSION_VARIABLE: PLANTED.sessionVariable });
 
 // The fake session: runs the steps its plan lists, each `[tool, output, failed?]`, then ends as the plan says.
@@ -124,6 +129,12 @@ const m = Object.assign({}, ...await Promise.all(
   ["plugins/otel", "activity/session", "session/runner", "plugins/agent-cli", "runtime", "state-dir"].map((f) => import(`../../dist/${f}.js`))));
 m.setStateDir(state);
 const queue = join(state, "activity");
+/** A sender ended while text was on leaves its lock behind: it is over when the process the lock names is. */
+const senderEnded = () => until("the sender to end", () => {
+  let pid;
+  try { pid = Number.parseInt(readFileSync(join(queue, "sender.lock"), "utf8"), 10); } catch { return true; }
+  try { process.kill(pid, 0); return false; } catch { return true; }
+});
 const trust = new m.ForemanRuntime().trust;
 const start = (text, limits = {}) => {
   const p = new m.OtelPlugin({ idleMs: 50, reportMs: 300, requestMs: 1_500, retry: { baseMs: 100, capMs: 300, factor: 2 }, ...limits });
@@ -211,13 +222,13 @@ await check("text queued before it was turned off goes out without it", async ()
   store.mode = "down";
   await session(306, CLEAN);
   plugin.stop();
-  await until("the sender to end", () => !readdirSync(queue).includes("sender.lock"));
+  await senderEnded();
   plugin = start(false);
   store.mode = "ok";
   assert.deepEqual((await finished(306)).map((r) => [r.text, r["text.withheld"], r.body]), [["withheld", "off", "step finished"]]);
 });
 plugin.stop();
-await until("the sender to end", () => !readdirSync(queue).includes("sender.lock"));
+await senderEnded();
 plugin = start(true, { textDailyBytes: 1 });
 await check("past the day's limit for text, steps go on without it and the report says so", async () => {
   await session(307, CLEAN);
@@ -225,7 +236,7 @@ await check("past the day's limit for text, steps go on without it and the repor
   await until("the report", () => records().some((r) => r.activity === "report" && r["sender.text_limit_reached"] === true));
 });
 plugin.stop();
-await until("the sender to end", () => !readdirSync(queue).includes("sender.lock"));
+await senderEnded();
 
 await check("no trace of a planted value, in any form, in what the store received or in the local queue", () => {
   const lines = readdirSync(queue).filter((f) => f.endsWith(".jsonl")).flatMap((f) => readFileSync(join(queue, f), "utf8").split("\n"));

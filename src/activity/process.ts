@@ -52,10 +52,15 @@ export class SenderProcess {
     for (const s of [child.stdin, child.stdout] as unknown as { unref?(): void }[]) s.unref?.();
   }
 
-  /** Close its stdin: it sends what it can for a few seconds and exits on its own. */
+  /**
+   * Close its stdin: it sends what it can for a few seconds and exits on its own. One that may send text is ended at
+   * once instead, since stopping may be how text is turned off: what it had not sent waits for the next, which follows
+   * the setting of then.
+   */
   stop(): void {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    this.child?.stdin?.end();
+    if (this.opts.text) this.child?.kill("SIGKILL");
+    else this.child?.stdin?.end();
   }
 }

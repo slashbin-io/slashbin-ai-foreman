@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import { cliCredentialsPath } from "../session/confine.js";
 import { secretValues, type SpawnOptions } from "../session/env.js";
 import type { TextFields, Withheld } from "./line.js";
@@ -14,22 +14,28 @@ let on = false;
 export function setTextOn(value: boolean): void { on = value; }
 export const textIsOn = (): boolean => on;
 
-/** Settings that are not secrets and would match ordinary text. */
-const NOT_SECRET: ReadonlySet<string> = new Set(["type", "command", "subscriptionType", "rateLimitTier", "scopes"]);
+/** Settings that are not secrets and would match ordinary text. Only this near the top of the file: deeper, as in `env`, the names are the user's own. */
+const NOT_SECRET: ReadonlySet<string> = new Set(["type", "command", "subscriptionType", "rateLimitTier", "scopes"]), NOT_SECRET_DEPTH = 3;
 
-/** Every string in a JSON file, whatever it is called. None when the file is missing; one that cannot be read throws. */
-function stringsIn(path: string): string[] {
-  if (!existsSync(path)) return [];
-  const walk = (v: unknown): string[] =>
-    typeof v === "string" ? [v] : typeof v === "object" && v !== null ? Object.entries(v).flatMap(([k, x]) => (NOT_SECRET.has(k) ? [] : walk(x))) : [];
-  return walk(JSON.parse(readFileSync(path, "utf8")));
+/** Every string in a JSON file, or under one of its keys. None when there is no such file; one that cannot be read throws. */
+function stringsIn(path: string, key?: string): string[] {
+  const walk = (v: unknown, depth = 1): string[] =>
+    typeof v === "string" ? [v] : typeof v === "object" && v !== null ? Object.entries(v).flatMap(([k, x]) => (!key && depth <= NOT_SECRET_DEPTH && NOT_SECRET.has(k) ? [] : walk(x, depth + 1))) : [];
+  let json: string;
+  try { json = readFileSync(path, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
+  const all = JSON.parse(json) as Record<string, unknown> | null;
+  return walk(key ? all?.[key] : all);
 }
 
+/** The checkout's own tool servers and variables, which Claude Code loads besides what it is given. */
+const PROJECT_TOOL_SERVERS = ".mcp.json", PROJECT_SETTINGS = /^settings(?:\.local)?\.json$/;
 const LOCAL_SETTINGS = /^\.(?:env(?:\..+)?|envrc|dev\.vars|npmrc)$/;
 /** The values in the checkout's own settings files: the session can read those too. */
 function checkoutValues(dir: string, depth = 3): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
     const path = join(dir, e.name);
+    if (e.name === PROJECT_TOOL_SERVERS) return stringsIn(path);
+    if (basename(dir) === ".claude" && PROJECT_SETTINGS.test(e.name)) return stringsIn(path, "env");
     if (e.isDirectory()) return depth > 1 && e.name !== "node_modules" && e.name !== ".git" ? checkoutValues(path, depth - 1) : [];
     if (!LOCAL_SETTINGS.test(e.name) || !statSync(path).isFile()) return [];
     return readFileSync(path, "utf8").split("\n").flatMap((l) => {

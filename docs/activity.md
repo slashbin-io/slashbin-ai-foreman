@@ -98,18 +98,23 @@ Text goes only when all of this holds. Otherwise the line says why in `foreman.t
 | `no-output-yet` | The step or session has only started |
 
 **Known secrets** are replaced with `[***]`: the session's GitHub token, the variables it is given (`sessionEnv`), the
-model sign-in (read again as it is renewed), every string in the tool-server settings, the values in the checkout's own
-`.env`-style files (three folders deep), and the Foreman's own keys. Each is removed as it is, as base64, hex,
+model sign-in (read again as it is renewed), every string in the tool-server settings, both those the Foreman passes and
+the checkout's own, the variables in the checkout's `.claude/settings.json` and `.claude/settings.local.json`, the values
+in its `.env`-style files (three folders deep), and the Foreman's own keys. A file that is not there is skipped; one that
+cannot be read or parsed stops all text (`secrets-unknown`). Each secret is removed as it is, as base64, hex,
 percent-encoded or JSON-escaped text, and so is each long part of it.
 
-**Everything else that looks like a secret** withholds the whole text, not just the match: a piece of a known secret, one
-with spaces, line breaks or punctuation put through it, a known vendor's token, a private key, a `password=` line, a hex
-dump, or a long run of mixed letters and digits. Ordinary output that happens to look like that, such as a lock file, is
-withheld too.
+**Everything else that looks like a secret** withholds the whole text, not just the match: any 12 letters and digits in a
+row of a known secret, plain or encoded, whatever stands between them (spaces, line breaks, punctuation), a known
+vendor's token, a private key, a `password=` line, a hex dump, or a long run of mixed letters and digits. Ordinary output
+that happens to look like that, such as a lock file, is withheld too.
 
-**What this cannot catch:** a secret the Foreman was not told of that looks like ordinary words, a piece of one shorter than
-12 characters, and one a session changed on purpose (reversed, compressed, its letters' case changed). Mark only repos whose output you
-would let everyone who can read the log store see.
+**What this cannot catch:** a secret the Foreman was not told of that looks like ordinary words, a known one shorter than
+4 characters, a piece of one with fewer than 12 letters and digits, and one a session changed on purpose (reversed,
+compressed, its letters' case changed). Mark only repos whose output you would let everyone who can read the log store see.
+
+**Turning text off** (`otel.text` or `otel.activity`, by a reload or a restart) ends the sender at once, so no request
+begun after it carries text. Steps already queued go out without theirs, and the batch under way may be sent twice.
 
 ## How it is sent
 

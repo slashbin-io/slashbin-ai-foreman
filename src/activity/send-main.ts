@@ -1,6 +1,6 @@
 /**
  * The sender process (docs/activity.md). The Foreman starts it and holds its stdin; when that closes the Foreman is
- * gone or has turned activity off, so it sends what it can for a moment and exits. What it says goes to stdout, one
+ * gone or has turned activity off, so it sends what it can for a moment and exits; with text on it exits at once (process.ts says why). What it says goes to stdout, one
  * line each, and the Foreman logs it. Its address and headers come from the environment, never the command line.
  */
 import { mkdirSync } from "node:fs";
@@ -17,7 +17,9 @@ if (!url) process.exit(0);
 const stopping = new AbortController();
 process.stdout.on("error", () => undefined);
 process.stdin.on("error", () => undefined).on("close", () => {
-  setTimeout(() => { lock?.release(); process.exit(0); }, FLUSH_MS).unref();
+  const end = () => { lock?.release(); process.exit(0); };
+  if (text) end();
+  setTimeout(end, FLUSH_MS).unref();
   stopping.abort();
 }).resume();
 const pause = () => sleep(limits.idleMs, undefined, { signal: stopping.signal }).catch(() => undefined);
