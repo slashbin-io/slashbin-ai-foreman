@@ -67,7 +67,7 @@ const ESCAPES = {
 };
 const ENCODED = {
   plain: (v) => v, hex, HEX: FORMS.HEX, percent: encodeURIComponent, "percent, small": FORMS["percent, small"], "percent, a whole address": encodeURI,
-  "percent, every mark": (v) => inCapitals(strict(v)), "percent, every mark, small": (v) => strict(v).replace(/%../g, (x) => x.toLowerCase()), "a form field": (v) => new URLSearchParams({ a: v }).toString().slice(2), JSON: json,
+  "percent, strict": (v) => encodeURIComponent(v).replace(/[!'()*]/g, (c) => `%${hex(c)}`), "percent, every mark": (v) => inCapitals(strict(v)), "percent, every mark, small": (v) => strict(v).replace(/%../g, (x) => x.toLowerCase()), "a form field": (v) => new URLSearchParams({ a: v }).toString().slice(2), JSON: json,
   ...Object.fromEntries(Object.entries(ESCAPES).flatMap(([n, f]) => [[`JSON, ${n}`, f], [`JSON, ${n}, capitals`, (v) => inCapitals(f(v))]])),
 };
 // Base64 from the first character that carries any of the value to the last, in each alignment.
@@ -177,6 +177,71 @@ const exported = (policy, content) => {
   setActivityQueue(null);
   return logsRequest("foreman", records);
 };
+
+/** Whether the exported line of a step that printed `shown` between two words still has it: nothing was withheld, and nothing removed but a few shared characters. */
+const gotOut = (remover, shown, words = ["before: ", " :after"]) => {
+  const body = exported((raw) => remover.check(raw), words.join(shown));
+  if (body.includes("secret-shape")) return false;
+  const text = JSON.parse(body).resourceLogs.flatMap((r) => r.scopeLogs.flatMap((l) => l.logRecords)).at(-1).body.stringValue;
+  return !(text.includes("[***]") && count(text) <= count(words.join("")) + 6);
+};
+const mixedCase = (s) => [...s].map((c, i) => (i % 2 ? c.toUpperCase() : c.toLowerCase())).join("");
+
+test("a whole short secret is not exported in any form, in capitals or not, glued to other text or split anywhere, inside an escape too", () => {
+  let cases = 0;
+  const out = [];
+  for (const value of ["k9Tx", "a?bc", "ab-c", "a?b!", "?!*&", "Wm4!", "abcd", "1234", "é?ñ1", "pq/rs", "a\"b\\c", "a\nbc", "hunter2", "a b'c<d", "qwertyuiop"]) {
+    const remover = new SecretRemover([value]);
+    for (const [form, encode] of Object.entries(ENCODED)) {
+      // The case of base64 is part of the value.
+      for (const spell of form.startsWith("base64") ? [(s) => s] : [(s) => s, (s) => s.toLowerCase(), (s) => s.toUpperCase(), mixedCase]) {
+        const shown = spell(encode(value));
+        for (const [split, apart] of Object.entries(SPLITS)) { cases++; if (gotOut(remover, apart(shown))) out.push(`${JSON.stringify(value)} / ${form} / ${split}: ${shown}`); }
+        cases++;
+        if (gotOut(remover, shown, ["before", "after"])) out.push(`${JSON.stringify(value)} / ${form} / glued: ${shown}`);
+      }
+    }
+  }
+  assert.ok(cases > 10_000, `${cases} cases`);
+  assert.deepEqual(out.slice(0, 20), [], `${out.length} of ${cases} got out`);
+});
+
+const chars = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => String.fromCharCode(from + i));
+// Every byte a terminal code may have in each place, and every kind of character that is taken out.
+const TAKEN_OUT = [
+  ...chars(0x30, 0x7e).filter((c) => !"[]PX^_".includes(c)).flatMap((end) => [`\x1b${end}`, `\x1b(${end}`]), ...chars(0x20, 0x2f).map((c) => `\x1b${c}B`), "\x1b $B",
+  ...["\x1b[", "\x9b"].flatMap((csi) => [...chars(0x40, 0x7e).map((end) => `${csi}31${end}`), ...chars(0x30, 0x3f).map((c) => `${csi}${c}m`), ...chars(0x20, 0x2f).map((c) => `${csi}1${c}q`), `${csi}m`]),
+  "\x1b]8;;http://x\x07", "\x1b]0;title\x1b\\", "\x9d0;title\x9c", "\x1bPq\x1b\\", "\x00", "\x01", "\x08", "\x7f", "\x85", "\u200b", "\u2060", "\ufeff", "\u00ad", "\u034f", "\u3164", "\u115f", "\uffa0", "\ufe0f", "\u{e0041}",
+  "\x1b\x1b[31m[31m", "\x1b\u200b[31m", "\x1b[3\x011m",
+];
+
+test("a secret that holds characters taken out of the text is known with them and without, and so is any text that holds them", () => {
+  let cases = 0;
+  const out = [];
+  for (const code of TAKEN_OUT) for (const [times, mark] of [["once", code], ["twice", code + code]]) {
+    for (const [place, value] of Object.entries({ "at the start": `${mark}abcdefghijkl`, inside: `abcdef${mark}ghijkl`, "at the end": `abcdefghijkl${mark}`, everywhere: `${mark}abcd${mark}efgh${mark}ijkl${mark}`, "in a longer one": `abcdefghij${mark}klmnopqrstuv`, "in a short one": `k9${mark}Tx` })) {
+      const letters = value.startsWith("k9") ? "k9Tx" : place === "in a longer one" ? LOWER.slice(0, 22) : LOWER.slice(0, 12);
+      const known = new SecretRemover([value]), plainly = new SecretRemover([letters]);
+      for (const [remover, shown] of [
+        [known, value], [known, letters], [known, [...letters].join(" ")], [known, hex(letters)], [known, hex(value)], [known, encodeURIComponent(value)], [known, json(value)], [known, Buffer.from(value).toString("base64")],
+        [plainly, value], ...(place === "in a longer one" ? [[known, value.slice(4)], [known, letters.slice(4, 16)], [plainly, value.slice(4)]] : []),
+      ]) { cases++; if (gotOut(remover, shown)) out.push(`${JSON.stringify(code)} ${times} ${place}: ${JSON.stringify(shown)}`); }
+    }
+    // A code left open just before a secret takes its first letters with it.
+    for (const open of ["\x1b", "\x1b(", "\x1b[", "\x9b", "\x1b[31"]) { cases++; if (gotOut(new SecretRemover([LOWER.slice(0, 12)]), LOWER.slice(0, 12), [`before ${open}`, " :after"])) out.push(`after ${JSON.stringify(open)}`); }
+  }
+  assert.ok(cases > 10_000, `${cases} cases`);
+  assert.deepEqual(out.slice(0, 20), [], `${out.length} of ${cases} got out`);
+});
+
+test("coloured and ordinary output still goes, and codes nested without end do not", () => {
+  const r = new SecretRemover(["k9Tx", "a?bc", "--ci", LOWER]);
+  assert.deepEqual(r.check("\x1b[32m✔\x1b[0m 12 tests passed (3 files), run a b c"), { text: "✔ 12 tests passed (3 files), run a b c" });
+  assert.deepEqual(r.check(`${"\x1b".repeat(30)}${"[1m".repeat(30)} x`), { withheld: "secret-shape" });
+  const many = "?!".repeat(30_000), from = performance.now();
+  new SecretRemover(["?!?!*", "!!!!"]).check(many);
+  assert.ok(performance.now() - from < 2_000);
+});
 
 test("a secret stays one when it names a file or folder that is here, wherever it comes from", (t) => {
   const saved = { ...process.env };

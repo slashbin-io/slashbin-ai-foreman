@@ -114,7 +114,7 @@ vendor's token, a private key, a `password=` line, a hex dump, or a long run of 
 that happens to look like that, such as a lock file, is withheld too.
 
 **What this cannot catch:** a secret the Foreman was not told of that looks like ordinary words, a known one shorter than
-4 characters, a piece of one with fewer than 12 letters and digits, and one a session changed on purpose (reversed,
+4 visible characters, one of under 8 letters (or digits) alone that is both split and joined to other letters, a piece of one with fewer than 12 letters and digits, and one a session changed on purpose (reversed,
 compressed, encoded in some other way). Mark only repos whose output you would let everyone who can read the log store see.
 
 **Turning text off** (`otel.text` or `otel.activity`, by a reload or a restart) ends the sender at once, so no request
