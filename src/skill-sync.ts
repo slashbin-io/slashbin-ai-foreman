@@ -33,6 +33,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { Logger } from "./logger.js";
+import { raiseCondition, clearCondition } from "./conditions.js";
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BUILTIN_SKILLS_DIR = join(PACKAGE_ROOT, "skills");
@@ -328,24 +329,29 @@ export async function resolveStartRef(repo: Pick<SkillSyncRepo, "repoPath" | "ba
 /**
  * Hygiene only (correctness does not depend on it: the session starts from `resolveStartRef`). Make local `<base>` equal `origin/<base>` (fetch, then fast-forward only) before every session, sync or not: the
  * next skill sync commits on a level base. Never throws. Local commits origin lacks are left alone (reported, not discarded).
+ * Edited files do not stop it on `<base>`: git carries them across a fast-forward, or refuses when they clash. Switching
+ * branches is done only on a checkout with none. `behind`: the commits of `origin/<base>` still missing, null when unknown.
  */
-export async function alignLocalBase(repo: Pick<SkillSyncRepo, "repoPath" | "baseBranch">, logger: Logger): Promise<{ status: "level" | "fast-forwarded" | "ahead" | "skipped"; reason?: string }> {
+export async function alignLocalBase(repo: Pick<SkillSyncRepo, "repoPath" | "baseBranch">, logger: Logger): Promise<{ status: "level" | "fast-forwarded" | "ahead" | "skipped"; reason?: string; behind: number | null }> {
   const cwd = repo.repoPath;
   const fb = repo.baseBranch;
+  let behind: number | null = null;
   try {
-    if (await git(["status", "--porcelain", "--untracked-files=no"], cwd)) return { status: "skipped", reason: "the checkout has uncommitted changes" };
     await git(["fetch", "--quiet", "origin", fb], cwd);
-    if (await git(["rev-parse", "--abbrev-ref", "HEAD"], cwd) !== fb) await git(["checkout", "--quiet", fb], cwd);
+    if (await git(["rev-parse", "--abbrev-ref", "HEAD"], cwd) !== fb) {
+      if (await git(["status", "--porcelain", "--untracked-files=no"], cwd)) return { status: "skipped", reason: "the checkout has uncommitted changes", behind };
+      await git(["checkout", "--quiet", fb], cwd);
+    }
     const ahead = Number(await git(["rev-list", "--count", `origin/${fb}..HEAD`], cwd));
-    const behind = Number(await git(["rev-list", "--count", `HEAD..origin/${fb}`], cwd));
+    behind = Number(await git(["rev-list", "--count", `HEAD..origin/${fb}`], cwd));
     if (ahead > 0) {
       logger.warn(`Local ${fb} has ${ahead} commit(s) origin/${fb} does not — left as is`);
-      return { status: "ahead", reason: `local ${fb} has ${ahead} commit(s) origin/${fb} does not` };
+      return { status: "ahead", reason: `local ${fb} has ${ahead} commit(s) origin/${fb} does not`, behind };
     }
-    if (behind > 0) { await git(["merge", "--quiet", "--ff-only", `origin/${fb}`], cwd); return { status: "fast-forwarded" }; }
-    return { status: "level" };
+    if (behind > 0) { await git(["merge", "--quiet", "--ff-only", `origin/${fb}`], cwd); return { status: "fast-forwarded", behind: 0 }; }
+    return { status: "level", behind };
   } catch (err) {
-    return { status: "skipped", reason: firstLine(err) };
+    return { status: "skipped", reason: firstLine(err), behind };
   }
 }
 
@@ -371,6 +377,9 @@ export async function alignSeatRuntime(seat: string, path: string, logger: Logge
       const r = await alignLocalBase({ repoPath: path, baseBranch: branch }, logger);
       if (r.status === "ahead" || r.status === "skipped") logger.warn(`Seat runtime ${seat} at ${path} not aligned with origin/${branch}: ${r.reason}; the seat runs from this checkout as is`);
       else if (r.status === "fast-forwarded") logger.info(`Seat runtime ${seat} at ${path} fast-forwarded to origin/${branch}`);
+      // Null means this pass could not tell: what was announced stands.
+      if (r.behind === 0) clearCondition("checkout-behind", seat, logger);
+      else if (r.behind !== null) raiseCondition("checkout-behind", seat, `${r.behind} commit(s) behind origin/${branch}${r.reason ? `: ${r.reason}` : ""}`, logger);
     } catch (err) {
       logger.warn(`Seat runtime ${seat} at ${path} not aligned: ${firstLine(err)}; the seat runs from this checkout as is`);
     }

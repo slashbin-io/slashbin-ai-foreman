@@ -422,7 +422,7 @@ test("seat runtime: a checkout behind its upstream is fast-forwarded (branch rea
   assert.ok(l.lines.some((x) => x.includes("fast-forwarded")));
 });
 
-test("seat runtime: ahead or dirty is warned with path and reason, never thrown; ask within the window is shared", async () => {
+test("seat runtime: ahead or stuck on another branch is warned with path and reason, never thrown; ask within the window is shared", async () => {
   ss.resetSeatAlignThrottle();
   const ahead = makeRepo(tmp, CURRENT);
   put(ahead, "local.txt", "x\n"); git(ahead, "add", "-A"); git(ahead, "commit", "--quiet", "-m", "local");
@@ -431,6 +431,7 @@ test("seat runtime: ahead or dirty is warned with path and reason, never thrown;
   assert.ok(l.lines.some((x) => x.startsWith("warn:") && x.includes(ahead) && x.includes("commit(s) origin/develop does not")));
   ss.resetSeatAlignThrottle();
   const dirty = makeRepo(mkTmp("seat-dirty-"), CURRENT);
+  git(dirty, "checkout", "--quiet", "-b", "elsewhere");
   put(dirty, "README.md", "edited\n");
   const l2 = logger();
   await ss.alignSeatRuntime("qa", dirty, l2);
@@ -438,6 +439,15 @@ test("seat runtime: ahead or dirty is warned with path and reason, never thrown;
   const l3 = logger();
   await ss.alignSeatRuntime("qa", dirty, l3);
   assert.equal(l3.lines.length, 0, "throttled: no second run inside the window");
+});
+
+test("seat runtime: a level checkout with an edited file is no warning", async () => {
+  ss.resetSeatAlignThrottle();
+  const edited = makeRepo(mkTmp("seat-edited-"), CURRENT);
+  put(edited, "README.md", "edited\n");
+  const l = logger();
+  await ss.alignSeatRuntime("qa", edited, l);
+  assert.deepEqual(l.lines, []);
 });
 
 test("the orchestrator aligns seat runtimes before dispatching a stage", () => {

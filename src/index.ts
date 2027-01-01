@@ -7,6 +7,7 @@ export {
 } from "./stages.js";
 export { createLogger, type Logger, type LogLevel } from "./logger.js";
 export { hasPendingRevisions, verifyPRExists, GitHubIssueConnector } from "./plugins/index.js";
+export { CONDITIONS, type Condition } from "./conditions.js";
 export type { WorkItem, WorkSourceAdapter, WorkObserver, WorkEvent, SnapshotItem, SnapshotCard, SnapshotHold } from "./adapters.js";
 export { DEFAULT_BACKOFF, backoffDelay, type BackoffConfig, type BackoffWindow } from "./backoff.js";
 export { STAGES, MOVES, transition, type Stage, type Move, type Transition } from "./lifecycle.js";

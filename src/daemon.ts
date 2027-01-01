@@ -10,6 +10,7 @@ import { buildCommit } from "./build-info.js";
 import { changeSignal, codeHost } from "./plugins/registry.js";
 import { ChangeGate } from "./change-gate.js";
 import { addObserver } from "./work-source.js";
+import { activeSubjects, clearCondition, raiseCondition, type Condition } from "./conditions.js";
 import { stateDir } from "./state-dir.js";
 import { configureBackoff } from "./backoff.js";
 import { configureRunner } from "./refusal.js";
@@ -316,6 +317,7 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
             runLanePass(rt, repoConfig, activeConfig, lane, logger, lanes[0].name === laneName ? "always" : "if-work"),
           );
           didWork = result.processed > 0;
+          clearCondition("pass-failed", `${repoConfig.githubRepo} ${laneName}`, repoLogger);
           for (const event of result.events) logger[event.level](event.message);
         } catch (err) {
           // A pass cut short by the GitHub back-off is expected, and the back-off
@@ -326,9 +328,12 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
           }
           // Never let one failure end the loop — that would take the lane off
           // the fleet for this service with no signal beyond silence.
-          repoLogger.error("Lane pass failed", {
-            error: err instanceof Error ? err.message : String(err),
-          });
+          const error = err instanceof Error ? err.message : String(err);
+          repoLogger.error("Lane pass failed", { error });
+          // Not a problem of its own while GitHub is backing off; not one at all for a lane the config has dropped.
+          if (!loopStopping && !isUpstreamBlocked("github")) {
+            raiseCondition("pass-failed", `${repoConfig.githubRepo} ${laneName}`, error, repoLogger);
+          }
         }
 
         // Stop BEFORE the fast re-loop: a pass that did work used to go straight
@@ -353,6 +358,20 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
     void run();
   };
 
+  /** A repo, lane or agent path that has left the config can no longer report its problem over, so it ends here. */
+  const retireConditions = (): void => {
+    const repos = activeConfig.repos.map((r) => r.githubRepo);
+    const seats = [["sre", activeConfig.srePath], ["tech-lead", activeConfig.techLeadPath], ["qa", activeConfig.qaPath]] as const;
+    const kept: ReadonlyArray<readonly [Condition, readonly string[]]> = [
+      ["repo-unreadable", ["*", ...repos]],
+      ["pass-failed", repos.flatMap((r) => lanesFor(activeConfig.stages).map((l) => `${r} ${l.name}`))],
+      ["checkout-behind", seats.filter(([, path]) => path).map(([seat]) => seat)],
+    ];
+    for (const [condition, subjects] of kept) {
+      for (const subject of activeSubjects(condition)) if (!subjects.includes(subject)) clearCondition(condition, subject, logger);
+    }
+  };
+
   // Supervisor: hot-reload config and reconcile the set of running loops.
   const supervisor = async (): Promise<void> => {
     while (!stopping) {
@@ -372,6 +391,7 @@ export function startDaemon(rt: ForemanRuntime, config: AgentConfig, logger: Log
       for (const [key, handle] of laneLoops) {
         if (!wanted.has(key)) handle.stop();
       }
+      retireConditions();
 
       await new Promise<void>((resolve) => {
         sleepResolve = resolve;
