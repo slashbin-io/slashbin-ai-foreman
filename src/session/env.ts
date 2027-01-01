@@ -136,6 +136,23 @@ export function secretValues(sessionEnv: readonly string[]): Array<{ name: strin
 }
 
 /**
+ * The session secrets plus the Paperclip key, so a refused response that echoes
+ * the key is logged redacted. The key is kept out of `sessionEnv`, which would
+ * hand it to agent sessions. Same 8-character floor and longest-first order as
+ * secretValues.
+ */
+export function mirrorSecrets(sessionEnv: readonly string[], apiKey: string | undefined, registryApiKey?: string): Array<{ name: string; value: string }> {
+  const out = secretValues(sessionEnv);
+  if (apiKey && apiKey.length >= 8 && !out.some((s) => s.value === apiKey)) {
+    out.push({ name: "AI_AGENT_PAPERCLIP_API_KEY", value: apiKey });
+  }
+  if (registryApiKey && registryApiKey.length >= 8 && !out.some((s) => s.value === registryApiKey)) {
+    out.push({ name: "AI_AGENT_PAPERCLIP_REGISTRY_API_KEY", value: registryApiKey });
+  }
+  return out.sort((a, b) => b.value.length - a.value.length);
+}
+
+/**
  * Redact a stream written in chunks. A value split across two chunks would
  * escape a per-chunk redactor, so `push` holds back the last L − 1 characters
  * (L = longest value) — the most of a value that can still be incomplete — and

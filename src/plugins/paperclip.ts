@@ -1,5 +1,5 @@
 import type { AgentConfig, RepoConfig } from "../config.js";
-import { secretValues } from "../session/env.js";
+import { mirrorSecrets } from "../session/env.js";
 import { PaperclipClient } from "../paperclip/client.js";
 import { PaperclipMirror } from "../paperclip/mirror.js";
 import { runDoctor } from "../paperclip/doctor.js";
@@ -8,23 +8,6 @@ import { createRepoIdentity } from "../paperclip/repo-identity.js";
 import type { IssueRecordStore } from "../issue-records.js";
 import type { LegacyImport } from "../legacy-records.js";
 import type { ForemanPlugin, PluginContext, PluginCatalogEntry } from "./contract.js";
-
-/**
- * The session secrets plus the Paperclip key, so a refused response that echoes
- * the key is logged redacted. The key is kept out of `sessionEnv`, which would
- * hand it to agent sessions. Same 8-character floor and longest-first order as
- * secretValues.
- */
-export function mirrorSecrets(sessionEnv: readonly string[], apiKey: string | undefined, registryApiKey?: string): Array<{ name: string; value: string }> {
-  const out = secretValues(sessionEnv);
-  if (apiKey && apiKey.length >= 8 && !out.some((s) => s.value === apiKey)) {
-    out.push({ name: "AI_AGENT_PAPERCLIP_API_KEY", value: apiKey });
-  }
-  if (registryApiKey && registryApiKey.length >= 8 && !out.some((s) => s.value === registryApiKey)) {
-    out.push({ name: "AI_AGENT_PAPERCLIP_REGISTRY_API_KEY", value: registryApiKey });
-  }
-  return out.sort((a, b) => b.value.length - a.value.length);
-}
 
 /**
  * Paperclip (EM#417): an observer of the Foreman's steps, never a work source.
