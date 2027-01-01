@@ -6,13 +6,13 @@ import { readSettings, type Settings } from "./settings-file.js";
 import { stagesSchema, hasStage, type StageEntry } from "./stages.js";
 import { enabledFor } from "./plugins/registry.js";
 import {
-  paperclipConfigSchema, mergePaperclip, leniencyForDisabled, resolvePaperclipConfig, type PaperclipConfig,
+  paperclipConfigSchema, mergePaperclip, leniencyForDisabled, paperclipProblems, resolvePaperclipConfig, unknownPaperclipRepos, type PaperclipConfig,
 } from "./config-schema/paperclip.js";
 import { WORK_REQUEST_NEEDS, type WorkRequestNeed } from "./handoff.js";
 import { githubConventionsSchema, freezeGithubConventions, type GithubConventions } from "./config-schema/github.js";
 import { backoffConfigSchema, mergeBackoff, type BackoffConfig } from "./backoff.js";
 import { runnerConfigSchema, type RunnerConfig } from "./refusal.js";
-import { skillSyncConfigSchema, mergeSkillSync, resolveSkillSync, type SkillSyncConfig } from "./skill-sync.js";
+import { skillSyncConfigSchema, mergeSkillSync, resolveSkillSync, skillSyncProblems, type SkillSyncConfig } from "./skill-sync.js";
 
 // --- Schemas ---
 
@@ -911,6 +911,7 @@ export function settingsText(configPath?: string): string | null {
 /** The settings with the AI_AGENT_* overrides in `env` applied: what the schema parses. */
 function withEnv(fileConfig: Settings, env: NodeJS.ProcessEnv): Settings {
   const merged = {
+    settingsFile: fileConfig.settingsFile,
     repoPath: env.AI_AGENT_REPO_PATH ?? fileConfig.repoPath,
     githubRepo: env.AI_AGENT_GITHUB_REPO ?? fileConfig.githubRepo,
     triggerLabel: env.AI_AGENT_TRIGGER_LABEL ?? fileConfig.triggerLabel,
@@ -1002,102 +1003,116 @@ function withEnv(fileConfig: Settings, env: NodeJS.ProcessEnv): Settings {
 // own .ai-agent.json. Fail loud rather than silently dropping the values a profile supplied.
 const PROFILE_REMOVED = "Config key \"profile\" was removed: set its keys (unstickEscalationOwner, qaRepos, reviewAllowedTools, ...) directly in .ai-agent.json. See docs/upgrading.md.";
 
-/**
- * The rules the schema cannot state: one message for each that `parsed` breaks. `listedStages` is
- * `stages` as written, since a release stage is an error only when listed there, not by default.
- */
-function brokenRules(parsed: z.infer<typeof configSchema>, listedStages: unknown): string[] {
-  const broken: string[] = [];
-  const entries = parsed.repos?.length ? parsed.repos : undefined;
-  const repos = (entries ?? [{ ...parsed, name: parsed.githubRepo?.split("/").pop() ?? parsed.repoPath }]).map((r) => ({
+type Parsed = z.infer<typeof configSchema>;
+/** One rule: the settings it reads, and a message for each way they break it. `listedStages` is `stages` as written. */
+interface Rule { readonly reads: ReadonlyArray<keyof Parsed>; readonly broken: (s: Parsed, listedStages: unknown) => string[] }
+/** The rule sees only the settings it says it reads, so `reads` cannot fall behind the code. */
+const rule = <K extends keyof Parsed>(reads: readonly K[], broken: (s: Pick<Parsed, K>, listedStages: unknown) => string[]): Rule => ({ reads, broken });
+
+/** The settings that say which repos there are; one repo's own are at the top level when `repos` is unset. */
+const REPOS = ["repos", "repoPath", "githubRepo"] as const;
+const PER_REPO = [...REPOS, "triggerLabel", "reviewEnabled"] as const;
+const perRepo = (s: Pick<Parsed, (typeof PER_REPO)[number]>) =>
+  (s.repos?.length ? s.repos : [{ ...s, name: s.githubRepo?.split("/").pop() ?? s.repoPath }]).map((r) => ({
     name: r.name,
-    triggerLabel: r.triggerLabel ?? parsed.triggerLabel,
-    reviewEnabled: r.reviewEnabled ?? parsed.reviewEnabled,
+    triggerLabel: r.triggerLabel ?? s.triggerLabel,
+    reviewEnabled: r.reviewEnabled ?? s.reviewEnabled,
   }));
 
+/** The rules the schema cannot state, in the order `loadConfig` reports them. */
+const RULES: readonly Rule[] = [
   // A session gets exactly one GitHub token, as GH_TOKEN, chosen by phase. A
   // token name in sessionEnv would hand it a second one (or, for the names `gh`
   // reads, outrank the one assigned), which is the leak this list exists to stop.
-  for (const name of parsed.sessionEnv) {
-    if (SESSION_ENV_FORBIDDEN.includes(name)) broken.push(`sessionEnv must not name a GitHub token: "${name}"`);
-  }
+  rule(["sessionEnv"], ({ sessionEnv }) => sessionEnv.filter((name) => SESSION_ENV_FORBIDDEN.includes(name))
+    .map((name) => `sessionEnv must not name a GitHub token: "${name}"`)),
+
   // A fenced session's home is its scratch home and its Claude config lives there; a name that hands it the
   // host's home, config dir or SSH agent reopens what the fence closes.
-  for (const name of parsed.confineSessions ? parsed.sessionEnv : []) {
-    if (SESSION_ENV_CONFINED.includes(name)) broken.push(`sessionEnv must not name "${name}" while confineSessions is on: it reaches past the session's fence`);
-  }
+  rule(["confineSessions", "sessionEnv"], ({ confineSessions, sessionEnv }) => (confineSessions ? sessionEnv : [])
+    .filter((name) => SESSION_ENV_CONFINED.includes(name))
+    .map((name) => `sessionEnv must not name "${name}" while confineSessions is on: it reaches past the session's fence`)),
 
   // Review enabled with no reviewer to run it. Review runs only through the Tech
   // Lead (techLeadPath); without one every review would wait forever. Only when the
   // review stage is configured at all — without it `reviewEnabled` selects nothing.
-  const unreviewed = hasStage(parsed.stages, "review") && !parsed.techLeadPath ? repos.filter((r) => r.reviewEnabled) : [];
-  if (unreviewed.length > 0) {
-    broken.push(
+  rule(["stages", "techLeadPath", ...PER_REPO], (s) => {
+    const unreviewed = hasStage(s.stages, "review") && !s.techLeadPath ? perRepo(s).filter((r) => r.reviewEnabled) : [];
+    return unreviewed.length === 0 ? [] : [
       `reviewEnabled is true for repo(s) ${unreviewed.map((r) => `"${r.name}"`).join(", ")} but techLeadPath is not set. ` +
       "Review runs through the Tech Lead: set techLeadPath, or turn reviewEnabled off.",
-    );
-  }
+    ];
+  }),
 
   // The same for the release stage (EM#578): it is one Tech Lead approval and
   // one SRE deploy, so it needs both. Listed explicitly in `stages` without
   // them is a refusal; the default list just skips it (releaseStageWarning).
-  const listsRelease = Array.isArray(listedStages)
-    && (listedStages as unknown[]).some((s) => (s as { type?: unknown } | null)?.type === "release");
-  if (listsRelease && (!parsed.srePath || !parsed.techLeadPath)) {
-    broken.push(
-      `stages lists "release" but ${[!parsed.techLeadPath && "techLeadPath", !parsed.srePath && "srePath"].filter(Boolean).join(" and ")} ` +
+  rule(["stages", "techLeadPath", "srePath"], ({ techLeadPath, srePath }, listedStages) => {
+    const listsRelease = Array.isArray(listedStages)
+      && (listedStages as unknown[]).some((s) => (s as { type?: unknown } | null)?.type === "release");
+    return !listsRelease || (srePath && techLeadPath) ? [] : [
+      `stages lists "release" but ${[!techLeadPath && "techLeadPath", !srePath && "srePath"].filter(Boolean).join(" and ")} ` +
       "is not set. The release stage has the Tech Lead approve the release PR and the SRE deploy it: set both, or drop \"release\" from stages.",
-    );
-  }
+    ];
+  }),
 
   // A label that means two things. The phases tell work apart by label alone, so
   // two lifecycle states sharing a name are one state, and a trigger label that is
   // also a lifecycle label excludes every issue it selects.
-  const names: string[] = Object.values(parsed.lifecycleLabels);
-  const { blockedLabel } = parsed.github;
-  if (new Set(names).size !== names.length) {
-    broken.push(`lifecycleLabels must be distinct names; got ${JSON.stringify(parsed.lifecycleLabels)}`);
-  }
-  if (names.includes(blockedLabel)) {
-    broken.push(`github.blockedLabel "${blockedLabel}" is also a lifecycle label — every issue at that stage would read as blocked.`);
-  }
-  for (const r of repos) {
-    if (r.triggerLabel === blockedLabel) {
-      broken.push(`triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also github.blockedLabel — every issue it selects would be held back.`);
-    }
-    if (names.includes(r.triggerLabel)) {
-      broken.push(
-        `triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also a lifecycle label — ` +
-        "an issue carrying it would be selected and excluded at once, so nothing would ever build.",
-      );
-    }
-  }
+  rule(["lifecycleLabels"], ({ lifecycleLabels }) => {
+    const names = Object.values(lifecycleLabels);
+    return new Set(names).size === names.length ? [] : [`lifecycleLabels must be distinct names; got ${JSON.stringify(lifecycleLabels)}`];
+  }),
+  rule(["lifecycleLabels", "github"], ({ lifecycleLabels, github: { blockedLabel } }) =>
+    Object.values<string>(lifecycleLabels).includes(blockedLabel)
+      ? [`github.blockedLabel "${blockedLabel}" is also a lifecycle label — every issue at that stage would read as blocked.`] : []),
+  rule(["github", ...PER_REPO], (s) => perRepo(s).filter((r) => r.triggerLabel === s.github.blockedLabel)
+    .map((r) => `triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also github.blockedLabel — every issue it selects would be held back.`)),
+  rule(["lifecycleLabels", ...PER_REPO], (s) => perRepo(s).filter((r) => Object.values<string>(s.lifecycleLabels).includes(r.triggerLabel))
+    .map((r) => `triggerLabel "${r.triggerLabel}" for repo "${r.name}" is also a lifecycle label — ` +
+      "an issue carrying it would be selected and excluded at once, so nothing would ever build.")),
 
-  // The two blocks that check themselves. A repo that leaves `githubRepo` to its clone's remote
-  // has no name here, so `paperclip.repos` is then compared only by loadConfig, which reads it.
-  const named = (entries ?? [parsed]).map((r) => r.githubRepo).filter((r) => r !== undefined);
-  const known = named.length === (entries ?? [parsed]).length ? named : undefined;
-  for (const check of [() => resolvePaperclipConfig(parsed.paperclip, known), () => resolveSkillSync(parsed.skillSync)]) {
-    try { check(); } catch (err) { broken.push((err as Error).message); }
-  }
-  return broken;
+  rule(["paperclip"], ({ paperclip }) => paperclipProblems(paperclip)),
+  // A repo that leaves `githubRepo` to its clone's remote has no name here, so the
+  // comparison is then left to loadConfig, which reads the clone.
+  rule(["paperclip", ...REPOS], (s) => {
+    const named = (s.repos?.length ? s.repos : [s]).map((r) => r.githubRepo);
+    return named.every((r) => r !== undefined) ? unknownPaperclipRepos(s.paperclip, named) : [];
+  }),
+  rule(["skillSync"], ({ skillSync }) => skillSyncProblems(skillSync)),
+];
+
+/** A message for each rule broken, skipping a rule that reads a setting in `refused`: its answer would be a guess. */
+function brokenRules(parsed: Parsed, listedStages: unknown, refused: ReadonlySet<PropertyKey> = new Set()): string[] {
+  return RULES.filter((r) => !r.reads.some((key) => refused.has(key))).flatMap((r) => r.broken(parsed, listedStages));
 }
 
 /**
  * Every reason the Foreman would refuse these settings; empty when it would take them. These are the
  * rules `loadConfig` applies, and checking reads no file and starts nothing, so any program may ask
- * before it saves or installs a change. `env` is the environment whose AI_AGENT_* overrides count: none
+ * before it saves or installs a change. A setting the schema refuses hides no other problem, except a
+ * rule that reads that same setting. `env` is the environment whose AI_AGENT_* overrides count: none
  * unless given; pass `process.env` on the machine the Foreman runs on. It takes whole settings: for one
- * file's share, `joinSettings` it with the other's, or with stand-ins for what the other supplies. One
- * refusal is left to `loadConfig`, which reads the disk: a repo whose `githubRepo` cannot be inferred.
+ * file's share, `joinSettings` it with the other's, or with stand-ins for what the other supplies. What
+ * needs the disk is left to `loadConfig`: the file `settingsFile` names, and a repo whose `githubRepo`
+ * must be read from its clone.
  */
 export function checkSettings(settings: unknown, env: NodeJS.ProcessEnv = {}): string[] {
   if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return ["the settings must be a JSON object"];
   const given = settings as Settings;
   const removed = given.profile !== undefined ? [PROFILE_REMOVED] : [];
-  const parsed = configSchema.safeParse(withEnv(given, env));
-  if (!parsed.success) return [...removed, ...parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`)];
-  return [...removed, ...brokenRules(parsed.data, given.stages)];
+  const merged = withEnv(given, env);
+  const whole = configSchema.safeParse(merged);
+  if (whole.success) return [...removed, ...brokenRules(whole.data, given.stages)];
+
+  // Judge the rest without the refused settings. No top-level key is required, so the rest parses.
+  const refused = new Set<PropertyKey>(whole.error.issues.map((i) => i.path[0]));
+  const rest = configSchema.parse(Object.fromEntries(Object.entries(merged).filter(([key]) => !refused.has(key))));
+  return [
+    ...removed,
+    ...whole.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`),
+    ...brokenRules(rest, given.stages, refused),
+  ];
 }
 
 export function loadConfig(configPath?: string): AgentConfig {

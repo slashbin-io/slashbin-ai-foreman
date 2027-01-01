@@ -293,36 +293,43 @@ export function leniencyForDisabled(raw: unknown): unknown {
  * `repos` entry that is none of `knownRepos` (the configured owner/name list).
  */
 export function resolvePaperclipConfig(pc: z.infer<typeof paperclipConfigSchema>, knownRepos?: ReadonlyArray<string>): PaperclipConfig {
-  // A block that is off is not checked: nothing reads it, and a stale one must not stop startup.
-  if (pc.enabled) checkEnabled(pc, knownRepos);
+  const [problem] = [...paperclipProblems(pc), ...unknownPaperclipRepos(pc, knownRepos ?? pc.repos ?? [])];
+  if (problem !== undefined) throw new Error(problem);
   return freezeBlock(pc);
 }
 
-function checkEnabled(pc: z.infer<typeof paperclipConfigSchema>, knownRepos?: ReadonlyArray<string>): void {
+/**
+ * Every reason the block alone cannot run. A block that is off has none: nothing reads it, and a stale
+ * one must not stop startup.
+ */
+export function paperclipProblems(pc: z.infer<typeof paperclipConfigSchema>): string[] {
+  if (!pc.enabled) return [];
+  const problems: string[] = [];
   // Fail fast on a mirror with nowhere to write: every Paperclip route the
   // Foreman uses is scoped to one company.
-  if (!pc.companyId) {
-    throw new Error("paperclip.enabled is true but no paperclip.companyId is set.");
-  }
+  if (!pc.companyId) problems.push("paperclip.enabled is true but no paperclip.companyId is set.");
   // Every stage must name a role that exists and a label that exists, or a card
   // would be handed to nobody, silently.
   const roleKeys = new Set([PAPERCLIP_FOREMAN_ROLE, ...Object.keys(pc.roles)]);
   for (const [name, st] of Object.entries(pc.board)) {
-    if (!roleKeys.has(st.owner)) throw new Error(`paperclip.board.${name}.owner "${st.owner}" is not "${PAPERCLIP_FOREMAN_ROLE}" or a key of paperclip.roles.`);
-    if (st.label !== null && !(st.label in pc.stageLabels)) throw new Error(`paperclip.board.${name}.label "${st.label}" is not a key of paperclip.stageLabels.`);
+    if (!roleKeys.has(st.owner)) problems.push(`paperclip.board.${name}.owner "${st.owner}" is not "${PAPERCLIP_FOREMAN_ROLE}" or a key of paperclip.roles.`);
+    if (st.label !== null && !(st.label in pc.stageLabels)) problems.push(`paperclip.board.${name}.label "${st.label}" is not a key of paperclip.stageLabels.`);
   }
   for (const [key, role] of [...Object.entries(pc.roles), ["agentReportsTo", { reportsTo: pc.agentReportsTo }] as const]) {
-    if (role.reportsTo !== undefined && !roleKeys.has(role.reportsTo)) throw new Error(`paperclip ${key}: reportsTo "${role.reportsTo}" is not "${PAPERCLIP_FOREMAN_ROLE}" or a key of paperclip.roles.`);
+    if (role.reportsTo !== undefined && !roleKeys.has(role.reportsTo)) problems.push(`paperclip ${key}: reportsTo "${role.reportsTo}" is not "${PAPERCLIP_FOREMAN_ROLE}" or a key of paperclip.roles.`);
   }
-  // A misspelled repo would mirror nothing for it, silently.
-  if (pc.repos && knownRepos) {
-    // With a registry (`registryUrl`), either owner spelling of a configured repo is accepted: the
-    // mirror compares them on identity keys at run time, and this check cannot ask the registry.
-    // Matching on the repo name keeps a misspelled or unrelated repo rejected.
-    const known = (r: string) => knownRepos.includes(r) || (!!pc.registryUrl && knownRepos.some((k) => sameRepoName(k, r)));
-    const unknown = pc.repos.filter((r) => !known(r));
-    if (unknown.length) throw new Error(`paperclip.repos ${unknown.map((r) => `"${r}"`).join(", ")} is not a configured githubRepo.`);
-  }
+  return problems;
+}
+
+/** A misspelled entry in an enabled block's `repos` would mirror nothing for it, silently: one message naming each. */
+export function unknownPaperclipRepos(pc: z.infer<typeof paperclipConfigSchema>, knownRepos: ReadonlyArray<string>): string[] {
+  if (!pc.enabled || !pc.repos) return [];
+  // With a registry (`registryUrl`), either owner spelling of a configured repo is accepted: the
+  // mirror compares them on identity keys at run time, and this check cannot ask the registry.
+  // Matching on the repo name keeps a misspelled or unrelated repo rejected.
+  const known = (r: string) => knownRepos.includes(r) || (!!pc.registryUrl && knownRepos.some((k) => sameRepoName(k, r)));
+  const unknown = pc.repos.filter((r) => !known(r));
+  return unknown.length ? [`paperclip.repos ${unknown.map((r) => `"${r}"`).join(", ")} is not a configured githubRepo.`] : [];
 }
 
 function freezeBlock(pc: z.infer<typeof paperclipConfigSchema>): PaperclipConfig {

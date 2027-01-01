@@ -152,6 +152,63 @@ test("the check names the key of a wrong type, and lists every problem", () => {
   assert.equal(checkSettings({ repos, stages, sessionEnv: ["GH_TOKEN"], lifecycleLabels: { prMerged: "x", prApproved: "x" } }).length, 2);
 });
 
+test("the check judges settingsFile as the loader does, and reads nothing", () => {
+  for (const settingsFile of [undefined, "/no/such/file.json", "~/no-such.json", "shared/no-such.json"]) {
+    assert.deepEqual(checkSettings({ repos, stages, settingsFile }), [], String(settingsFile));
+  }
+  for (const settingsFile of ["", null, true, false, 0, 3, [], ["a.json"], {}, { path: "a.json" }]) {
+    const what = JSON.stringify(settingsFile);
+    const problems = checkSettings({ repos, stages, settingsFile });
+    assert.ok(problems.length > 0, `${what}: the check took it`);
+    assert.ok(problems.every((p) => p.startsWith("settingsFile: ")), `${what}: ${problems.join(" | ")}`);
+    assert.throws(() => loadConfig(files({ repos, stages, settingsFile }, {}).path), /settingsFile in .* must be the path/, what);
+  }
+});
+
+test("a setting of the wrong type hides no other problem", () => {
+  const wrong = { pollIntervalMs: "soon" };
+  const cases = {
+    "a token in sessionEnv": [{ sessionEnv: ["GH_TOKEN"] }, /^sessionEnv must not name a GitHub token/],
+    "a fenced session's home": [{ confineSessions: true, sessionEnv: ["HOME"] }, /while confineSessions is on/],
+    "review with no reviewer": [{ stages: undefined, reviewEnabled: true }, /^reviewEnabled is true for repo/],
+    "a listed release stage with no SRE": [{ stages: [{ type: "release" }] }, /^stages lists "release"/],
+    "two states with one label": [{ lifecycleLabels: { prMerged: "x", prApproved: "x" } }, /^lifecycleLabels must be distinct/],
+    "a blocked label that is a lifecycle label": [{ lifecycleLabels: { prMerged: "x" }, github: { blockedLabel: "x" } }, /^github\.blockedLabel/],
+    "a trigger that is the blocked label": [{ triggerLabel: "x", github: { blockedLabel: "x" } }, /is also github\.blockedLabel/],
+    "a trigger that is a lifecycle label": [{ triggerLabel: "x", lifecycleLabels: { prMerged: "x" } }, /is also a lifecycle label/],
+    "a mirror with no company": [{ paperclip: { enabled: true } }, /no paperclip\.companyId/],
+    "a mirror limited to an unknown repo": [{ paperclip: { enabled: true, companyId: "c", repos: ["acme/other"] } }, /is not a configured githubRepo/],
+    "a git skill source with no folder": [{ skillSync: { enabled: true, source: "git", dirs: ["s"] } }, /skillSync\.repoPath is not set/],
+  };
+  for (const [what, [extra, message]] of Object.entries(cases)) {
+    const problems = checkSettings({ repos, stages, ...wrong, ...extra });
+    assert.equal(problems.length, 2, `${what}: ${problems.join(" | ")}`);
+    assert.match(problems[0], /^pollIntervalMs: /, what);
+    assert.match(problems[1], message, what);
+  }
+});
+
+test("a rule is not guessed at when a setting it reads is itself refused", () => {
+  const problems = checkSettings({ repos, reviewEnabled: true, techLeadPath: 3, sessionEnv: ["GH_TOKEN"] });
+  assert.equal(problems.length, 2, problems.join(" | "));
+  assert.match(problems[0], /^techLeadPath: /);
+  assert.match(problems[1], /^sessionEnv must not name/);
+});
+
+test("one block's problems are all listed, and a block that is off has none", () => {
+  for (const extra of [{}, { repoPath: "", dirs: [] }]) {
+    const git = { enabled: true, source: "git", ...extra };
+    const problems = checkSettings({ repos, stages, skillSync: git });
+    assert.equal(problems.length, 2, problems.join(" | "));
+    assert.match(problems[0], /skillSync\.repoPath is not set/);
+    assert.match(problems[1], /skillSync\.dirs is empty/);
+    assert.deepEqual(checkSettings({ repos, stages, skillSync: { ...git, enabled: false } }), []);
+  }
+  const paperclip = { enabled: true, repos: ["acme/other"], agentReportsTo: "nobody" };
+  assert.equal(checkSettings({ repos, stages, paperclip }).length, 3);
+  assert.deepEqual(checkSettings({ repos, stages, paperclip: { ...paperclip, enabled: false } }), []);
+});
+
 test("the check answers for a value that is not settings", () => {
   for (const v of [null, undefined, [], "x", 3]) assert.deepEqual(checkSettings(v), ["the settings must be a JSON object"]);
 });
