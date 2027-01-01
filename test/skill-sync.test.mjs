@@ -431,7 +431,7 @@ test("seat runtime: ahead or stuck on another branch is warned with path and rea
   assert.ok(l.lines.some((x) => x.startsWith("warn:") && x.includes(ahead) && x.includes("commit(s) origin/develop does not")));
   ss.resetSeatAlignThrottle();
   const dirty = makeRepo(mkTmp("seat-dirty-"), CURRENT);
-  git(dirty, "checkout", "--quiet", "-b", "elsewhere");
+  git(dirty, "checkout", "--quiet", "-b", "elsewhere", "--track", "origin/develop");
   put(dirty, "README.md", "edited\n");
   const l2 = logger();
   await ss.alignSeatRuntime("qa", dirty, l2);
