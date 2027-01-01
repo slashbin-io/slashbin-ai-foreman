@@ -49,6 +49,16 @@ fi
 if ! npx --no-install tsc --noEmit -p . >/dev/null 2>&1; then
   echo "refused: the source does not type-check against node_modules (npx tsc --noEmit); run npm ci && npm run build"; exit 1
 fi
+# Ask the EM's checkout, when there is one, whether this commit may go live. Settings can be stored
+# somewhere that checks them against a pinned copy of this package (2027-01-01: that copy was behind
+# the running one, so it refused settings the daemon already used). A missing script asks nothing.
+em=$(node -e 'const fs=require("fs");const f=[".ai-agent.json","ai-agent.config.json"].find((p)=>fs.existsSync(p));process.stdout.write((f&&JSON.parse(fs.readFileSync(f,"utf8")).emRepoPath)||"")' 2>/dev/null) || {
+  echo "refused: the settings file is not valid JSON"; exit 1; }
+if [ -n "$em" ] && [ -f "$em/scripts/foreman/pre-restart.mjs" ]; then
+  if ! said=$(node "$em/scripts/foreman/pre-restart.mjs" --commit "$head" 2>&1); then
+    echo "refused: $said"; exit 1
+  fi
+fi
 # A headless caller (the EM seat, a cron) has no login session, so neither variable is
 # set and `set -u` killed the script here before the restart (2026-11-28 2:50 pm).
 # Both have one standard value for this user; default to it.
