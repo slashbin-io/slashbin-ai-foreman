@@ -7,7 +7,7 @@
  *   node scripts/foreman/foreman-service-log-acceptance.mjs
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,6 +65,8 @@ const WARN = (what) => `activity: could not write the local queue (${what}); the
 
 quietly(() => plugin.start(config(false), ctx));
 await check("off: no line of the log is queued", async () => {
+  // The sender makes the queue's directory as it starts.
+  await until("the sender to start", () => existsSync(queue));
   quietly(() => logger.warn(WARN("ENOSPC"), { repo: "app" }));
   await sleep(200);
   assert.ok(!queued().includes('"kind":"log"'));
