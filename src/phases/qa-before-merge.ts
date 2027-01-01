@@ -4,6 +4,7 @@
 // and dev verification follows as ever. A FAIL goes back to the builder; the SRE never sees it.
 // A run that gave no verdict holds the PR unmerged.
 
+import { withActivity } from "../activity/session.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { SessionEvent } from "../adapters.js";
@@ -95,7 +96,7 @@ export async function tryQaBeforeMerge(
     await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp() } }, null, qlog);
     await emit(rt, { kind: "session", session: { ...qaSession, status: "started", at: stamp() } }, null, qlog);
     const qaDeps = deps ?? realQaLocalDeps(repoConfig, config, qlog);
-    const decision: QaPreMergeDecision = await runQaBeforeMerge(repoConfig.githubRepo, prNumber, headSha, { ...qaDeps, shutdownRequested: qaDeps.shutdownRequested ?? isShutdownRequested }, qlog);
+    const decision: QaPreMergeDecision = await withActivity(qaSession, () => runQaBeforeMerge(repoConfig.githubRepo, prNumber, headSha, { ...qaDeps, shutdownRequested: qaDeps.shutdownRequested ?? isShutdownRequested }, qlog));
     // A verdict read back off the PR launched no agent: no fresh run, so nothing to bill.
     const reused = decision.kind !== "hold" && decision.reused;
     await emit(rt, { kind: "session", session: { ...qaSession, status: decision.kind === "pass" ? "finished" : "failed", outcome: decision.kind === "hold" ? "failed" : reused ? "noWork" : "completed", workedItems: reused ? [] : items, at: stamp(), detail: decision.kind } }, null, qlog);
@@ -148,7 +149,7 @@ export async function tryQaBeforeMerge(
     const transcriptPath = resolve(process.cwd(), "logs", "review", `${repoName}-cycle${cycleNumber}-${new Date().toISOString().replace(/[:.]/g, "-")}-merge.log`);
     const reviewer = roleFor("reviewer", config);
     const result = await (reviewer
-      ? reviewer.reviewPr(repoConfig, config, prNumber, qlog, runAbort.signal, transcriptPath, undefined, false, headSha)
+      ? withActivity(session, () => reviewer.reviewPr(repoConfig, config, prNumber, qlog, runAbort.signal, transcriptPath, undefined, false, headSha))
       : Promise.resolve({ fallback: true as const, reason: "no reviewer is enabled" }))
       .catch((e: unknown): { fallback: true; reason: string } => ({ fallback: true, reason: `Tech Lead launch threw: ${String(e)}` }));
     if ("fallback" in result) {

@@ -1,6 +1,7 @@
 // The implement phase: select approved work, gate on an open feature PR, run
 // the implement session, and report what it opened or why it stopped.
 
+import { withActivity } from "../activity/session.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import { roleFor } from "../plugins/registry.js";
 import type { Logger } from "../logger.js";
@@ -877,7 +878,7 @@ async function buildPass(
     for (const n of actionableIssues) branches[n] = foremanBranchName(repoConfig, n, titles.get(n) ?? "");
     // The session's start ref: this session's own skill-sync commit if it made one, else origin/<base> as a SHA.
     const startRef = await resolveStartRef(repoConfig, skillSync);
-    const result = await implementApprovedIssues(rt.trust, repoConfig, repoLogger, runAbort.signal, priorFailure, actionableIssues, actionableIssues, branches, startRef)
+    const result = await withActivity(session, () => implementApprovedIssues(rt.trust, repoConfig, repoLogger, runAbort.signal, priorFailure, actionableIssues, actionableIssues, branches, startRef))
       .catch(reportLaunchThrew);
     reportRefusal(runnerName(), result.upstreamLimit);
     ended = result.success

@@ -489,7 +489,7 @@ The metrics observer plugin (docs/metrics.md): a log of each work item's lifecyc
 
 ### `otel`
 
-Type: object · Default: `{"enabled":false,"serviceName":"foreman"}`
+Type: object · Default: `{"enabled":false,"serviceName":"foreman","activity":false}`
 
 The otel observer plugin (docs/otel.md): one trace per agent session over OTLP/HTTP. Global. Off unless `enabled`. The destination and credentials are the standard OTEL_EXPORTER_OTLP_* environment variables, never this file.
 

@@ -118,7 +118,8 @@ The built-in plugins:
   work item's events to a local SQLite file, and adds `metrics:report`
   ([metrics.md](metrics.md)).
 - **OpenTelemetry** (`otel.ts`) is an observer, off unless `otel.enabled`. It exports one trace
-  per agent session over OTLP/HTTP and never decides anything ([otel.md](otel.md)).
+  per agent session over OTLP/HTTP and never decides anything ([otel.md](otel.md)). With `otel.activity`
+  the sessions also queue one line per step, which a separate process sends ([activity.md](activity.md)).
 - **Work board** (`work-board.ts`) is an observer, off unless `workBoard.enabled`. It sends every open
   card, its history and the lifecycle's columns to a board you host ([work-board.md](work-board.md)).
 - **Work requests** (`work-requests.ts`) is an observer, off unless `workRequests.enabled`. It asks the agent
@@ -249,6 +250,7 @@ src/
 ├── metrics/           # Metrics plugin code: the SQLite recorder and the report
 ├── session/           # The Claude session: runner.ts (spawn), env.ts (allowlist, redaction),
 │                      #   secret-gate.ts, protocol.ts (parses what a session printed; no I/O)
+├── activity/          # Session activity: the line format, the stream reader, the local queue, the sender process
 ├── stages.ts          # Stage schema, default order, dispatch loop
 ├── lanes.ts           # Stages grouped into lanes; checkout, lane and session locks
 ├── orchestrator.ts    # Lane pass per (repo, lane), failure cooldowns, shutdown drain

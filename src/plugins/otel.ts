@@ -4,6 +4,12 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import type { WorkEvent, WorkObserver, SessionEvent } from "../adapters.js";
 import type { AgentConfig } from "../config.js";
+import { resolve } from "node:path";
+import { endpointProblem, logsEndpoint } from "../activity/otlp.js";
+import { SenderProcess, type SenderOptions } from "../activity/process.js";
+import { ActivityQueue, setActivityQueue } from "../activity/queue.js";
+import { INSTANCE } from "../activity/session.js";
+import { stateDir } from "../state-dir.js";
 import { prNumberFromUrl } from "../pr-url.js";
 import type { Logger } from "../logger.js";
 import type { ForemanPlugin, PluginContext, PluginCatalogEntry } from "./contract.js";
@@ -126,7 +132,8 @@ export class OtelObserver implements WorkObserver {
 }
 
 /**
- * OpenTelemetry: an observer that exports one trace per agent session over OTLP/HTTP (docs/otel.md).
+ * OpenTelemetry: an observer that exports one trace per agent session over OTLP/HTTP (docs/otel.md) and, with
+ * `otel.activity`, one log line per step through a local queue and a separate sender process (docs/activity.md).
  * Destination and credentials come only from the standard `OTEL_EXPORTER_OTLP_*` variables.
  */
 export class OtelPlugin implements ForemanPlugin {
@@ -134,14 +141,19 @@ export class OtelPlugin implements ForemanPlugin {
   readonly roles = ["observer"] as const;
   readonly catalog: PluginCatalogEntry = {
     name: "OpenTelemetry",
-    purpose: "Exports one trace per agent session to an OpenTelemetry-compatible tool you choose.",
+    purpose: "Exports one trace per agent session, and optionally one line per step, to an OpenTelemetry-compatible tool you choose.",
     onWhen: "`otel.enabled`",
-    requires: { config: ["otel.enabled", "otel.serviceName"], env: ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS"] },
+    requires: { config: ["otel.enabled", "otel.serviceName", "otel.activity"], env: ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"] },
     whenOff: "Nothing is exported and no OTEL_* variable is read; the lifecycle is unchanged.",
   };
   private provider: BasicTracerProvider | null = null;
   private obs: OtelObserver | null = null;
   private name: string | null = null;
+  private activity = false;
+  private sender: SenderProcess | null = null;
+
+  /** `senderLimits` shortens the sender's waits in tests. */
+  constructor(private readonly senderLimits?: SenderOptions["limits"]) {}
 
   get observer(): WorkObserver | undefined { return this.obs ?? undefined; }
 
@@ -149,7 +161,11 @@ export class OtelPlugin implements ForemanPlugin {
 
   start(config: AgentConfig, ctx: PluginContext): void {
     this.name = config.otel.serviceName;
+    this.activity = config.otel.activity === true;
+    if (this.activity) this.startActivity(this.name, ctx);
     if (!otelEndpointSet()) {
+      // Sending only the step lines is a whole setup of its own, not a missing address.
+      if (this.sender) return;
       ctx.logger.warn("otel: enabled but no OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT is set; nothing is exported");
       return;
     }
@@ -167,14 +183,29 @@ export class OtelPlugin implements ForemanPlugin {
     }
   }
 
+  /** Queue the sessions' step lines and start the process that sends them. With no usable address, neither. */
+  private startActivity(serviceName: string, ctx: PluginContext): void {
+    const url = logsEndpoint();
+    const problem = url ? endpointProblem(url) : "no OTEL_EXPORTER_OTLP_LOGS_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT is set";
+    if (problem) { ctx.logger.warn(`otel: activity is on but the logs address cannot be used: ${problem}; no step is recorded`); return; }
+    const dir = resolve(stateDir(), "activity");
+    setActivityQueue(new ActivityQueue(dir, INSTANCE, ctx.logger));
+    this.sender = new SenderProcess({ dir, serviceName, instance: INSTANCE, ...(this.senderLimits ? { limits: this.senderLimits } : {}) }, ctx.logger);
+    this.sender.start();
+    ctx.logger.info(`Session activity on: one line per step, as ${serviceName}`);
+  }
+
   reconfigure(config: AgentConfig, ctx: PluginContext): void {
-    if (config.otel.serviceName !== this.name || !this.provider) {
+    // Nothing running is tried again only when there is an address to try: without one, a reload just repeats the warning.
+    const retry = !this.provider && !this.sender && (otelEndpointSet() || Boolean(logsEndpoint()));
+    if (config.otel.serviceName !== this.name || (config.otel.activity === true) !== this.activity || retry) {
       this.stop();
       this.start(config, ctx);
     }
   }
 
   stop(): void {
+    if (this.sender) { setActivityQueue(null); this.sender.stop(); this.sender = null; }
     const p = this.provider;
     this.provider = null; this.obs = null; this.name = null;
     if (p) void Promise.race([p.shutdown(), new Promise((r) => setTimeout(r, FLUSH_MS).unref())]).catch(() => undefined);

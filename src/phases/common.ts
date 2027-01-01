@@ -16,6 +16,7 @@ import { codeHost } from "../plugins/registry.js";
 import type { ReviewOutcome } from "../code-host.js";
 import type { ForemanRuntime } from "../runtime.js";
 import { runnerName } from "../refusal.js";
+import { withActivity, type ActivityContext } from "../activity/session.js";
 
 /**
  * A policy block holds only the card that hit it: the `blocked` label, so no stage picks it up again until a person
@@ -213,12 +214,14 @@ export const activeRuns = new Map<AbortController, string>();
 /**
  * Run `fn` as one of `repoName`'s in-flight runs: registered in `activeRuns` while it runs, so a shutdown whose drain
  * window elapsed aborts it through the signal; unregistered on success or failure. Its result or rejection is `fn`'s.
+ * `about` is the activity session it runs as (docs/activity.md), or "recorded" when `fn` goes through `recordRun`, which
+ * starts its own. It is not optional, so no run can start unseen.
  */
-export async function asActiveRun<T>(repoName: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function asActiveRun<T>(repoName: string, about: ActivityContext | "recorded", fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const ac = new AbortController();
   activeRuns.set(ac, repoName);
   try {
-    return await fn(ac.signal);
+    return await (about === "recorded" ? fn(ac.signal) : withActivity(about, () => fn(ac.signal)));
   } finally {
     activeRuns.delete(ac);
   }

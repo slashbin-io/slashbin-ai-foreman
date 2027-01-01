@@ -37,6 +37,7 @@ import { registerPlugin, startPlugins, activeWorkSource, setCodeHost } from "../
 import { githubCodeHost } from "../dist/plugins/github.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 import { withFreshMemory } from "./fresh-memory.mjs";
+import { agentSteps, assertLive, recordActivity, sessionOf } from "./activity-agent.mjs";
 let rt = new ForemanRuntime();
 
 await startAgentPlugins();
@@ -51,6 +52,7 @@ const GH_LOG = join(tmp, "gh.log");
 const CTL = join(tmp, "ctl.json");
 const AGENT_LOG = join(tmp, "agents.log");
 const SNAP = join(tmp, "deploy-labels.log");
+const ACTIVITY = join(tmp, "activity");
 const REPO = "example/rel";
 
 // A fake gh over GH_STATE: issues, PRs, comments, tag refs and tag objects.
@@ -168,6 +170,7 @@ const kind = args[0] === "verify" ? args[args.indexOf("--mode") + 1] : args[0] =
 const q = ctl[kind];
 const r = (Array.isArray(q) ? q.shift() : q) || { exit: 2, out: "no response configured for " + kind };
 fs.writeFileSync(${JSON.stringify(CTL)}, JSON.stringify(ctl));
+${agentSteps(ACTIVITY)}
 const pr = args[args.indexOf("--pr") + 1];
 if (kind === "deploy") {
   const g = JSON.parse(fs.readFileSync(${JSON.stringify(GH_STATE)}, "utf8"));
@@ -3149,4 +3152,41 @@ test("a release held by a `blocked` card says so at info, once per change of the
   const rest = cap.at("info").filter((m) => /not deploying while #5 carries `blocked`/.test(m));
   assert.equal(rest.length, 1, "the remaining blocker is named once when the set changes");
   assert.equal(agentCalls().length, 1, "the SRE never runs");
+});
+
+// --- Session activity (docs/activity.md): the release's agents are seen while they run ------------------------------
+
+test("activity: the release approval and the deploy each show a start, live steps and an end, and the release ships as before", async () => {
+  world(pending(), { approve: { exit: 0, out: "approved" }, deploy: DEPLOYED("pass", " evidence=https://example.test/pv") });
+  const q = await recordActivity(ACTIVITY, "steps", async () => assert.equal(await run(), true));
+  for (const phase of ["releaseApproval", "deploy"]) assertLive(q, phase, { repo: REPO, cards: [5, 6], pr: 100 });
+  assertClosedVerified(5, { evidence: "https://example.test/pv" });
+  assertClosedVerified(6);
+});
+
+test("activity: a deploy that hangs without a step is visible as a started, uncovered session, and ends uncovered", async () => {
+  world(pending(), { approve: { exit: 0, out: "approved" }, deploy: { exit: 3, out: "could not run" } });
+  const q = await recordActivity(ACTIVITY, "hang", async (seen, go) => {
+    const done = run();
+    for (const [phase, call] of [["releaseApproval", "approve-promotion"], ["deploy", "deploy"]]) {
+      for (let i = 0; i < 400 && !agentCalls().some((c) => c[1] === call); i++) await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(sessionOf(seen, phase).map((r) => r.kind), ["start"], `${phase} is visible while it hangs`);
+      go();
+    }
+    await done;
+  });
+  const end = sessionOf(q, "deploy").at(-1);
+  assert.deepEqual([end.kind, end.covered, end.steps, end.exit], ["end", false, 0, 3]);
+});
+
+test("activity: a production verification is one session, not two", async () => {
+  world(pending(), { approve: { exit: 0, out: "approved" }, deploy: DEPLOYED("hold", " hold=healthcheck-red evidence=https://example.test/pv1"), prod: VERIFY(100) });
+  const q = await recordActivity(ACTIVITY, "steps", async () => {
+    await run();
+    await editRel(100, (r) => { r.retryAt = new Date(Date.now() - 1000).toISOString(); });
+    await run(2);
+  });
+  assert.ok(agentCalls().some((a) => a[1] === "verify"), "the verification ran");
+  assertLive(q, "prodVerify", { repo: REPO, cards: [5, 6], pr: 100 });
+  assert.equal(new Set(q.map((r) => r.session)).size, 3, "approval, deploy and verification");
 });

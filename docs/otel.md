@@ -18,8 +18,10 @@ The destination and credentials come only from the standard environment variable
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Base URL; `/v1/traces` is appended. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | `key=value,...` request headers (for example an API key). |
 
-Enabled with no endpoint set, the Foreman logs one warning and exports nothing. Disabled, no `OTEL_*`
+Enabled with no endpoint set, the Foreman logs a warning and exports nothing. Disabled, no `OTEL_*`
 variable is read and nothing touches the network. To undo, set `enabled` to `false`.
+
+Set `activity` to also send one line per step while a session runs: [activity.md](activity.md).
 
 ## What is exported
 

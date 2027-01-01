@@ -16,6 +16,7 @@ import { githubCodeHost } from "../dist/plugins/github.js";
 import { ForemanRuntime } from "../dist/runtime.js";
 import { startAgentPlugins } from "./agent-plugins.mjs";
 import { memoryRecords } from "./issue-records.mjs";
+import { agentSteps, assertLive, recordActivity } from "./activity-agent.mjs";
 
 const tmp = mkdtempSync(join(tmpdir(), "foreman-prereq-preview-"));
 
@@ -82,6 +83,7 @@ const agentScript = (name) => `import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(AGENT_LOG)}, JSON.stringify([${JSON.stringify(name)}, ...args]) + "\\n");
 const arg = (n) => args[args.indexOf(n) + 1];
+${agentSteps(join(tmp, "activity"))}
 if (${JSON.stringify(name)} === "sre" && args[0] === "deploy" && args.includes("--preview")) {
   const ctl = JSON.parse(fs.readFileSync(${JSON.stringify(join(tmp, "ctl.json"))}, "utf8"));
   if (process.env.SRE_PREREQ_PREVIEW !== "1") { process.stdout.write("preview disabled. Nothing ran.\\n"); process.exit(1); }
@@ -199,4 +201,12 @@ test("no path runs a deploy or a verify, or asks the Tech Lead", async () => {
   world({ flagOn: true });
   await run(); setHead(HEAD_B); await run();
   assert.ok(agentCalls().every((c) => c[0] === "sre" && c[1] === "deploy" && c.includes("--preview")));
+});
+
+test("activity: the preview shows a start, its live step and an end, and its comment is posted as before", async () => {
+  world({ flagOn: true });
+  const q = await recordActivity(join(tmp, "activity"), "steps", run);
+  assertLive(q, "prerequisitePreview", { repo: REPO, cards: [5, 7], pr: 100 });
+  assert.equal(previews().length, 1);
+  assert.ok(neverMergedOrVerified());
 });

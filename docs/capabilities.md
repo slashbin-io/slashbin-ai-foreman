@@ -50,12 +50,12 @@ Records how long each stage takes and how each item ends, for `npm run metrics:r
 
 ## OpenTelemetry (`otel`)
 
-Exports one trace per agent session to an OpenTelemetry-compatible tool you choose.
+Exports one trace per agent session, and optionally one line per step, to an OpenTelemetry-compatible tool you choose.
 
 - **Roles:** `observer`
 - **On when:** `otel.enabled`
-- **Config:** `otel.enabled`, `otel.serviceName`
-- **Env:** `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`
+- **Config:** `otel.enabled`, `otel.serviceName`, `otel.activity`
+- **Env:** `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS`
 - **When off:** Nothing is exported and no OTEL_* variable is read; the lifecycle is unchanged.
 
 ## Work board (`work-board`)

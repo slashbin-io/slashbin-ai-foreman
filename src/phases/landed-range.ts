@@ -76,7 +76,7 @@ export async function reviewLandedRange(
     if (from === baseHead) return "unchanged";
     const to = baseHead;
 
-    const review = await asActiveRun(repoConfig.name, (signal) => reviewer.reviewLanded(repoConfig, config, from, to, logger, signal));
+    const review = await asActiveRun(repoConfig.name, { phase: "landedReview", repo: repoConfig.githubRepo, items: [] }, (signal) => reviewer.reviewLanded(repoConfig, config, from, to, logger, signal));
     if (review.kind === "retry") {
       logger.warn(`${repoConfig.githubRepo}: landed review of ${from.slice(0, 10)}..${to.slice(0, 10)} gave no verdict (${review.reason}); retried next pass`);
       return "retry";
