@@ -9,6 +9,7 @@ export interface SenderReport {
   readonly behindBytes: number;
   readonly sentTodayBytes: number;
   readonly limitReached: boolean;
+  readonly textLimitReached: boolean;
   readonly dropped: Readonly<Record<string, number>>;
 }
 
@@ -26,6 +27,7 @@ const NAMES: Readonly<Record<string, string>> = {
   lines: "foreman.lost.lines", reason: "foreman.lost.reason",
   behindSeconds: "foreman.sender.behind_seconds", behindBytes: "foreman.sender.behind_bytes",
   sentTodayBytes: "foreman.sender.sent_today_bytes", limitReached: "foreman.sender.limit_reached",
+  textLimitReached: "foreman.sender.text_limit_reached", withheld: "foreman.text.withheld", cut: "foreman.text.cut",
 };
 
 const BODY = { start: "session started", end: "session ended", lost: "activity lines lost", report: "activity sender report" } as const;
@@ -33,13 +35,14 @@ const BODY = { start: "session started", end: "session ended", lost: "activity l
 function logRecord(r: ActivityRecord | SenderReport): object {
   const attributes = Object.entries(r).flatMap(([k, v]) => (NAMES[k] ? [{ key: NAMES[k], value: value(v) }] : []));
   if (r.kind === "report") for (const [k, n] of Object.entries(r.dropped)) attributes.push({ key: `foreman.sender.dropped.${k}`, value: value(n) });
-  // Said on every line of a session, since one that hangs has no end line: its text is not sent, and whether a step was seen yet.
-  if ("session" in r) attributes.push({ key: "foreman.text", value: value("withheld") });
+  const text = "text" in r ? r.text : undefined;
+  // Said on every line of a session, since one that hangs has no end line: whether its text is here, and whether a step was seen yet.
+  if ("session" in r) attributes.push({ key: "foreman.text", value: value(text === undefined ? "withheld" : "sent") });
   if (r.kind === "start" || r.kind === "step") attributes.push({ key: NAMES.covered!, value: value(r.kind === "step") });
   return {
     timeUnixNano: `${Date.parse(r.time)}000000`,
     severityNumber: 9, severityText: "INFO",
-    body: { stringValue: r.kind === "step" ? `step ${r.state}` : BODY[r.kind] },
+    body: { stringValue: text !== undefined ? text : r.kind === "step" ? `step ${r.state}` : BODY[r.kind] },
     attributes,
   };
 }

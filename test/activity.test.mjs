@@ -9,9 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { ActivityLineFilter, knownTool, parseActivityLine, readRecord } from "../dist/activity/line.js";
+import { ActivityLineFilter, MAX_TEXT, knownTool, parseActivityLine, readRecord } from "../dist/activity/line.js";
 import { ActivityQueue, segments, setActivityQueue } from "../dist/activity/queue.js";
 import { ActivitySession, INSTANCE, currentActivity, withActivity } from "../dist/activity/session.js";
+import { SecretRemover } from "../dist/activity/secrets.js";
 import { StreamOutput } from "../dist/activity/stream.js";
 import { ActivitySender, SENDER_LIMITS, takeLock } from "../dist/activity/sender.js";
 import { endpointProblem, logsEndpoint, logsHeaders } from "../dist/activity/otlp.js";
@@ -31,7 +32,10 @@ test("an agent's line is read field by field; anything it adds is gone", () => {
 });
 
 test("a queue line is rebuilt from the known fields, and a malformed one is not read", () => {
-  assert.deepEqual(readRecord(JSON.stringify({ ...rec(1), note: "secret", tool: "secret" })), { ...rec(1), tool: "other" });
+  assert.deepEqual(readRecord(JSON.stringify({ ...rec(1), note: "secret", tool: "secret" })), { ...rec(1), tool: "other", withheld: "off" });
+  for (const [said, kept] of [[{ text: "hi", cut: 3, withheld: "off" }, { text: "hi", cut: 3 }], [{ text: "x".repeat(MAX_TEXT + 1), cut: 3 }, { withheld: "off" }], [{ text: 7 }, { withheld: "off" }], [{ withheld: "a secret" }, { withheld: "off" }], [{ withheld: "too-large" }, { withheld: "too-large" }]])
+    assert.deepEqual(readRecord(JSON.stringify({ ...rec(1), ...said })), { ...rec(1), ...kept });
+  assert.equal("text" in parseActivityLine('AGENT_ACTIVITY {"v":1,"step":1,"state":"finished","text":"hi"}'), false, "an agent cannot hand in text");
   for (const bad of [{ session: "secret" }, { repo: "a secret" }, { phase: "two words" }, { cards: ["secret"] }, { time: "then" }, { kind: "secret" }, { seq: 0 }]) assert.equal(readRecord(JSON.stringify({ ...rec(1), ...bad })), undefined, JSON.stringify(bad));
 });
 
@@ -216,9 +220,9 @@ async function store(t, answer = () => [200, "{}"]) {
   await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
   t.after(() => { srv.closeAllConnections(); srv.close(); });
   const at = (l, k) => { const v = l.attributes.find((a) => a.key === `foreman.${k}`)?.value; return v && (v.stringValue ?? v.boolValue ?? Number(v.intValue)); };
-  return { got, url: `http://127.0.0.1:${srv.address().port}/v1/logs`, seqs: () => got.flat().map((l) => at(l, "seq")).filter(Boolean), reports: () => got.flat().filter((l) => at(l, "activity") === "report").map((l) => (k) => at(l, k === "instance" ? k : `sender.${k}`)), coverage: () => got.flat().filter((l) => at(l, "session")).map((l) => [at(l, "activity"), at(l, "text"), at(l, "covered")]) };
+  return { got, url: `http://127.0.0.1:${srv.address().port}/v1/logs`, seqs: () => got.flat().map((l) => at(l, "seq")).filter(Boolean), reports: () => got.flat().filter((l) => at(l, "activity") === "report").map((l) => (k) => at(l, k === "instance" ? k : `sender.${k}`)), texts: () => got.flat().filter((l) => at(l, "session")).map((l) => [l.body.stringValue, at(l, "text"), at(l, "text.withheld")]), coverage: () => got.flat().filter((l) => at(l, "session")).map((l) => [at(l, "activity"), at(l, "text"), at(l, "covered")]) };
 }
-const sender = (dir, url, said, limits = {}) => new ActivitySender({ dir, url, headers: {}, serviceName: "foreman", instance: INSTANCE }, (m) => said.push(m), { ...SENDER_LIMITS, reportMs: 1e9, ...limits });
+const sender = (dir, url, said, limits = {}, text = false) => new ActivitySender({ dir, url, headers: {}, serviceName: "foreman", instance: INSTANCE, text }, (m) => said.push(m), { ...SENDER_LIMITS, reportMs: 1e9, ...limits });
 const drain = async (s) => { for (let i = 0; i < 50 && !(await s.turn()); i++); };
 
 test("the sender carries on from where it stopped, removes finished files, and skips a torn line with a count", async (t) => {
@@ -290,6 +294,37 @@ test("a logs address alone sends steps and no traces; a reload starts, keeps and
   assert.equal(activityQueue() ?? null, null, "turned off by a reload");
 });
 
+test("queued text goes out only while text is on and under its own daily limit; the step always goes", async (t) => {
+  const st = await store(t), said = [], send = async (limits, text) => { const dir = scratch(t); new ActivityQueue(dir, INSTANCE, logger()).write(rec(1, { text: "3 passed" })); await drain(sender(dir, st.url, said, limits, text)); };
+  await send({}, true); await send({}, false); await send({ textDailyBytes: 10 }, true);
+  assert.deepEqual(st.texts(), [["3 passed", "sent", undefined], ["step finished", "withheld", "off"], ["step finished", "withheld", "daily-limit"]]);
+  assert.equal(said.filter((m) => m.includes("limit for text")).length, 1);
+});
+
+test("the secret check removes what it knows, withholds what looks like a secret, and lets ordinary output through", () => {
+  const known = ["Zq7wKnown", "Value91xKcd44"].join(""), check = (s) => new SecretRemover([known]).check(s);
+  assert.deepEqual(check(`a ${known} b`), { text: "a [***] b" });
+  assert.deepEqual(check(`x${known.slice(3, 16)} `), { withheld: "secret-shape" }, "part of one");
+  for (const ordinary of ["# tests 12\n# pass 12\n", "src/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.", "commit 866dda3f0c1b2a39485766778899aabbccddeeff", "https://github.com/o/r/pull/12", "session 11111111-2222-4333-8444-555555555555"])
+    assert.deepEqual(check(ordinary), { text: ordinary });
+  for (const shape of [["ghp_", "a1B2".repeat(9)].join(""), ["-----BEGIN ", "PRIVATE KEY-----"].join(""), ["pass", "word=hunter2hunter2"].join(""), "0123abcd".repeat(4), "Qe4t" + "NobodyKnows37dCvi"])
+    assert.deepEqual(check(`x ${shape} y`), { withheld: "secret-shape" }, shape);
+  assert.deepEqual(check("x ".repeat(40_000)), { withheld: "too-large" });
+  const long = check(`first ${"line\n".repeat(6_000)}last`);
+  assert.equal(long.text.length, MAX_TEXT);
+  assert.equal(long.cut, 30_010 - MAX_TEXT);
+  assert.ok(long.text.endsWith("last"), "the end is kept");
+});
+
+test("no output can make the secret check slow", () => {
+  const r = new SecretRemover(Array.from({ length: 200 }, (_, i) => `Value${i}x${"aB3".repeat(12)}${i}`));
+  for (const unit of ["a", "a ", "-", "\x1b[", "\x1b]", "0a 0b ", "a=", "://a:", "eyJ.", "\u200b", "00000000 aa aa aa aa aa ", "aB3\n"]) {
+    const s = unit.repeat(Math.floor(65_536 / unit.length)), t0 = performance.now();
+    r.check(s);
+    assert.ok(performance.now() - t0 < 1_000, JSON.stringify(unit));
+  }
+});
+
 test("at the day's limit only the report goes out, and the lines wait", async (t) => {
   const dir = scratch(t), st = await store(t), said = [], q = new ActivityQueue(dir, INSTANCE, logger());
   for (let i = 1; i <= 20; i++) q.write(rec(i));
@@ -327,8 +362,11 @@ test("the address and headers come from the standard variables; an unusable addr
   for (const bad of ["nope secret", "file:///secret", "https://user:secret@h"]) assert.ok(endpointProblem(bad) && !endpointProblem(bad).includes("secret"));
 });
 
-test("end to end: build, failure, stall, outage, restart and hung store, on a local stand-in store", async () => {
-  const script = fileURLToPath(new URL("../scripts/foreman/foreman-activity-log-acceptance.mjs", import.meta.url));
+for (const [name, file] of [
+  ["build, failure, stall, outage, restart and hung store, on a local stand-in store", "foreman-activity-log-acceptance.mjs"],
+  ["what a session prints, with planted secrets plain and encoded, on a local stand-in store", "foreman-activity-text-acceptance.mjs"],
+]) test(`end to end: ${name}`, async () => {
+  const script = fileURLToPath(new URL(`../scripts/foreman/${file}`, import.meta.url));
   const { stdout } = await promisify(execFile)(process.execPath, [script], { timeout: 180_000 }).catch((e) => assert.fail(e.stdout || String(e)));
   assert.match(stdout, /ALL PASS/);
 });

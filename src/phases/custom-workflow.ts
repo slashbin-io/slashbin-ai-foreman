@@ -66,6 +66,7 @@ export async function runCustomStage(
       allowedTools: config.allowedTools,
       mcpConfig: config.builderMcpConfig,
       confine: config.confineSessions,
+      activityText: config.activityText,
       maxTurns: config.maxTurns,
       maxDurationMs: config.maxDurationMs,
       transcriptPath,

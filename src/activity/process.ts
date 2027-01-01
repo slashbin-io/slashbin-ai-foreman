@@ -13,7 +13,7 @@ const SENDER_ENV = [
 /** The wait before a sender that died is started again. */
 const RESPAWN: BackoffWindow = Object.freeze({ baseMs: 5_000, capMs: 300_000, factor: 2 });
 
-export interface SenderOptions { readonly dir: string; readonly serviceName: string; readonly instance: string; readonly limits?: Partial<SenderLimits> }
+export interface SenderOptions { readonly dir: string; readonly serviceName: string; readonly instance: string; readonly text?: boolean; readonly limits?: Partial<SenderLimits> }
 
 /** Keeps one sender process running, off the Foreman's own event loop, until stopped. */
 export class SenderProcess {

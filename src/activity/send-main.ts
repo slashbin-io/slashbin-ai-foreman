@@ -9,7 +9,7 @@ import { logsEndpoint, logsHeaders } from "./otlp.js";
 import { ActivitySender, SENDER_LIMITS, takeLock, type SenderLimits } from "./sender.js";
 
 const FLUSH_MS = 5_000;
-const { dir, serviceName, instance, limits: overrides } = JSON.parse(process.argv[2] ?? "{}") as { dir: string; serviceName: string; instance: string; limits?: Partial<SenderLimits> };
+const { dir, serviceName, instance, text, limits: overrides } = JSON.parse(process.argv[2] ?? "{}") as { dir: string; serviceName: string; instance: string; text?: boolean; limits?: Partial<SenderLimits> };
 const limits: SenderLimits = { ...SENDER_LIMITS, ...overrides };
 const url = logsEndpoint();
 if (!url) process.exit(0);
@@ -28,7 +28,7 @@ while (!lock && !stopping.signal.aborted) { await pause(); lock = takeLock(dir);
 if (lock) {
   const held = lock;
   setInterval(() => held.refresh(), Math.min(10_000, limits.lockStaleMs / 3)).unref();
-  const sender = new ActivitySender({ dir, url, headers: logsHeaders(), serviceName, instance }, (m) => process.stdout.write(`${m}\n`), limits);
+  const sender = new ActivitySender({ dir, url, headers: logsHeaders(), serviceName, instance, text: text === true }, (m) => process.stdout.write(`${m}\n`), limits);
   for (;;) {
     const idle = await sender.turn();
     if (idle && stopping.signal.aborted) break;
