@@ -214,6 +214,8 @@ export interface SnapshotCard {
   readonly hold?: SnapshotHold;
   /** An open item's labels in the source's own terms, for a mirror that assigns by them (a human hold). */
   readonly labels?: readonly string[];
+  /** An open item's assignees, as the source's own logins. */
+  readonly assignees?: readonly string[];
   /** Set on a card at `awaitingSignoff`: what holds it. */
   readonly signoff?: SignoffHold;
   /** The open feature PR that implements it. Absent: none, or the PR list was not read. */

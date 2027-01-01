@@ -3,7 +3,7 @@
 // module directly with an injected `run` and clock; no gh, no network.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { GitHubState } from "../dist/github-state.js";
@@ -113,6 +113,30 @@ test("a failed refresh is re-thrown, not re-run, for every repo during the coold
   h.tick(16_000);
   assert.deepEqual(await s.openIssues("a/y"), []);
   assert.equal(h.queries.length, 2);
+});
+
+test("assignees come with the same query, follow a delta, and a view saved without them is read whole", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ghstate-"));
+  try {
+    const persistPath = join(dir, ".github-state.json");
+    const held = (login, at) => ({ ...issue(1, [], "OPEN", at), assignees: { nodes: login ? [{ login }] : [] } });
+    const answer = (i) => ({ r0: { issues: conn([i]), pullRequests: conn([]) } });
+    const h = harness([answer(held("al")), answer(held("bo", iso(T0 + 30_000))), answer(held("cy"))]);
+    const on = () => s.configure({ repos: ["a/x"], refreshMs: 30_000, persistPath, runAsync: h.run, logger, now: h.now });
+    const who = async () => (await s.openIssues("a/x"))[0].assignees.map((a) => a.login);
+    on();
+    assert.deepEqual(await who(), ["al"]);
+    h.tick(31_000);
+    assert.deepEqual(await who(), ["bo"]);
+    assert.equal(h.queries.length, 2, "no read beyond the list's own");
+    assert.match(h.queries[1], /filterBy: \{ since:/);
+    const saved = JSON.parse(readFileSync(persistPath, "utf8"));
+    for (const i of saved.repos["a/x"].issues) delete i.assignees;
+    writeFileSync(persistPath, JSON.stringify(saved));
+    s = new GitHubState(); on();
+    assert.deepEqual(await who(), ["cy"]);
+    assert.match(h.queries[2], /states: OPEN/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("state persists and a restart resumes with a delta", async () => {

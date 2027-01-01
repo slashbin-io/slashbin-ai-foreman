@@ -37,6 +37,7 @@ export interface StateIssue {
   number: number;
   title: string;
   labels: { name: string }[];
+  assignees: { login: string }[];
   updatedAt: string;
 }
 
@@ -165,7 +166,8 @@ export class GitHubState {
         if (saved.version === 1) {
           for (const repo of o.repos) {
             const v = saved.repos?.[repo];
-            if (v && Array.isArray(v.issues) && Array.isArray(v.prs)) this.views.set(repo, v);
+            // A view saved before assignees were read would show none until the next full refresh, so it is read whole.
+            if (v && Array.isArray(v.issues) && Array.isArray(v.prs) && v.issues.every((i) => Array.isArray(i.assignees))) this.views.set(repo, v);
           }
           this.activity = saved.activity ?? {};
           o.logger.info("github-state: resumed from disk", { repos: this.views.size, savedAt: saved.savedAt });
@@ -581,7 +583,7 @@ function sinceFor(v: RepoView): string {
   return new Date(Date.parse(v.syncedAt!) - DELTA_OVERLAP_MS).toISOString();
 }
 
-const ISSUE_FIELDS = "number title state updatedAt labels(first: 50) { nodes { name } }";
+const ISSUE_FIELDS = "number title state updatedAt labels(first: 50) { nodes { name } } assignees(first: 10) { nodes { login } }";
 const PR_FIELDS = "number url title body state headRefName baseRefName headRefOid updatedAt";
 
 function repoBlock(alias: string, repo: string, kind: "full" | "delta", since?: string, issuesAfter?: string): string {
@@ -601,12 +603,12 @@ function repoBlock(alias: string, repo: string, kind: "full" | "delta", since?: 
 }
 
 interface Conn<T> { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: T[] }
-interface IssueNode { number: number; title: string; state: string; updatedAt: string; labels?: { nodes?: { name: string }[] } }
+interface IssueNode { number: number; title: string; state: string; updatedAt: string; labels?: { nodes?: { name: string }[] }; assignees?: { nodes?: { login: string }[] } }
 interface PrNode { number: number; url: string; title: string; body?: string | null; state: string; headRefName: string; baseRefName: string; headRefOid: string; updatedAt: string }
 interface RepoNode { issues?: Conn<IssueNode>; pullRequests?: Conn<PrNode> }
 
 function toIssue(n: IssueNode): StateIssue {
-  return { number: n.number, title: n.title, labels: (n.labels?.nodes ?? []).map((l) => ({ name: l.name })), updatedAt: n.updatedAt };
+  return { number: n.number, title: n.title, labels: (n.labels?.nodes ?? []).map((l) => ({ name: l.name })), assignees: (n.assignees?.nodes ?? []).map((a) => ({ login: a.login })), updatedAt: n.updatedAt };
 }
 
 function toPr(n: PrNode): StatePr {

@@ -75,6 +75,12 @@ test("a failing sign-off status holds the card: the PR and the listed unsigned i
   assert.deepEqual(snap.signoff.unsigned, [802, 809]);
 });
 
+test("a card carries its issue's assignee logins, [] when there are none", async () => {
+  put({ issues: [{ ...issue(1, ["approved"]), assignees: [{ login: "al" }] }, { ...issue(2, ["approved"]), assignees: [{ login: "bo" }] }, issue(3, ["approved"])] });
+  const cards = await new GitHubIssueConnector().cards(config, logger);
+  assert.deepEqual([1, 2, 3].map((n) => cards.find((c) => c.item.issueNumber === n).assignees), [["al"], ["bo"], []]);
+});
+
 test("a restarted connector reads the same hold from GitHub: nothing is remembered", async () => {
   put({ issues: board, prs: [releasePr], rollup: failing });
   const a = (await new GitHubIssueConnector().cards(config, logger)).find((c) => c.item.issueNumber === 830);

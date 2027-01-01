@@ -15,6 +15,8 @@ export const SEAT: Record<SessionEvent["phase"], string> = {
 export interface Agent { seat: string; phase: string; startedAt: string }
 export interface Card {
   number: number; title: string; url: string; stage: string; labels: string[];
+  /** The logins it is assigned to, in a fixed order; empty when none. */
+  assignees: string[];
   hold: { action: string; commentUrl: string | null } | null;
   waitReason: string | null;
   signoff: { pr: number; url: string; unsigned: number[] } | null;
@@ -149,6 +151,7 @@ export abstract class CardFollower {
       const signoff = c.signoff ?? item?.signoff;
       next.set(number, {
         number, title: this.text(c.title) ?? `#${number}`, url: c.url, stage, labels: (c.labels ?? []).filter(Boolean),
+        assignees: [...(c.assignees ?? [])].sort(),
         hold: c.hold ? { action: this.text(c.hold.action) ?? "Held", commentUrl: c.hold.commentUrl || null } : null,
         waitReason: item?.waitReason ?? null,
         signoff: signoff ? { pr: signoff.pr, url: signoff.url, unsigned: [...signoff.unsigned] } : null,

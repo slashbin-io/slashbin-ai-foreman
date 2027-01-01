@@ -31,8 +31,8 @@ function assertValid(m) {
   if (m.kind === "snapshot") {
     ok(repo(m.repo) && m.cards.length <= 1000 && new Set(m.cards.map((c) => c.number)).size === m.cards.length, "snapshot");
     for (const c of m.cards) {
-      assert.deepEqual(Object.keys(c).sort(), ["agent", "hold", "labels", "number", "pr", "signoff", "stage", "title", "url", "waitReason"]);
-      ok(num(c.number) && text(c.title) && text(c.url) && text(c.stage) && c.labels.every(text), "card");
+      assert.deepEqual(Object.keys(c).sort(), ["agent", "assignees", "hold", "labels", "number", "pr", "signoff", "stage", "title", "url", "waitReason"]);
+      ok(num(c.number) && text(c.title) && text(c.url) && text(c.stage) && c.labels.every(text) && c.assignees.every(text), "card");
       ok(textOrNull(c.waitReason) && (c.pr === null || num(c.pr)), "card optional fields");
       ok(c.hold === null || (text(c.hold.action) && textOrNull(c.hold.commentUrl)), "hold");
       ok(c.signoff === null || (num(c.signoff.pr) && text(c.signoff.url) && c.signoff.unsigned.every(num)), "signoff");
@@ -139,6 +139,19 @@ test("a snapshot carries every key, only open staged cards, and is not sent agai
   await send(snap(cards.slice(0, 1)));
   assert.deepEqual(of("snapshot").at(-1).cards.map((c) => c.number), [3]);
   assert.ok(of("snapshot").at(-1).at > sent[0].at);
+});
+
+test("each card carries its own assignees, [] when none; only a changed assignee sends a new snapshot", async () => {
+  start();
+  const cards = (one) => [card(1, "approved", { assignees: one }), card(2, "approved", { assignees: ["bo"] }), card(3, "approved", { assignees: [] }), card(4, "approved")];
+  await send(snap(cards(["al", "cy"])));
+  assertValid(of("snapshot")[0]);
+  assert.deepEqual([1, 2, 3, 4].map((n) => latest(n).assignees), [["al", "cy"], ["bo"], [], []]);
+  await send(snap(cards(["cy", "al"])));
+  assert.equal(of("snapshot").length, 1, "the same people in another order is not a change");
+  await send(snap(cards(["bo"])));
+  assert.equal(of("snapshot").length, 2);
+  assert.deepEqual(latest(1).assignees, ["bo"]);
 });
 
 test("a running session places its cards and names the agent; a card it may not place stays put", async () => {

@@ -253,7 +253,7 @@ export async function getOpenIssues(repo: string, cwd: string, logger: Logger): 
     "issue", "list",
     "--repo", repo,
     "--state", "open",
-    "--json", "number,title,labels",
+    "--json", "number,title,labels,assignees",
     "--limit", String(reads.snapshotLimit),
   ], cwd);
   const issues: IssueSnapshot[] = JSON.parse(json || "[]");

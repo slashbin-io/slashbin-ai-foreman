@@ -4,7 +4,7 @@
  * messages to a LOCAL sink (never a real receiver). Run after `npm run build`:
  *   node scripts/foreman/foreman-work-board-acceptance.mjs
  * Matrix: a blocked card says why; a running session names its card and seat; the columns are the lifecycle's own;
- * a card waiting on a grant says so; an unchanged board is sent once; an outage and a restart lose no history and
+ * a card waiting on a grant says so; a card names its assignees; an unchanged board is sent once; an outage and a restart lose no history and
  * keep its order; an approved card that is not being built says why (readiness, blocked-by, queued, unreadable),
  * says where a named card stands, clears when picked, and is written to history once, across a restart; switched off,
  * or without the signing key, nothing is sent. What the picker itself answers is in test/readiness.test.mjs.
@@ -23,7 +23,7 @@ import { setStateDir } from "../../dist/state-dir.js";
 
 const R = "o/r";
 const item = (n) => ({ issueNumber: n, repo: R });
-const card = (n, stage) => ({ item: item(n), title: `Card ${n}`, url: `https://github.com/${R}/issues/${n}`, state: "open", stage, labels: [] });
+const card = (n, stage) => ({ item: item(n), title: `Card ${n}`, url: `https://github.com/${R}/issues/${n}`, state: "open", stage, labels: [], assignees: { 1: ["al"], 2: ["bo"] }[n] ?? [] });
 const snapshot = () => {
   const cards = [card(1, "approved"), card(2, "approved"), card(3, "pendingVerification")];
   return { kind: "snapshot", repo: R, cards, items: cards.map((c) => ({ item: c.item, stage: c.stage, detail: "", ...(c.stage === "pendingVerification" ? { waitReason: "grant" } : {}) })) };
@@ -63,6 +63,7 @@ await send(
 check("a blocked card says why", () => { assert.equal(latest(1).stage, "blocked"); assert.equal(latest(1).hold.action, "waits on a decision"); });
 check("a running session names its card and seat", () => { assert.equal(latest(2).stage, "implementing"); assert.equal(latest(2).agent.seat, "Foreman"); });
 check("a card waiting on a grant says so", () => assert.equal(latest(3).waitReason, "grant"));
+check("two people's cards each name their own, and an unassigned one names nobody", () => assert.deepEqual([1, 2, 3].map((n) => latest(n).assignees), [["al"], ["bo"], []]));
 check("the columns are the lifecycle's own, in order", () => assert.deepEqual(of("heartbeat")[0].stages.map((s) => s.id), [...STAGES]));
 
 const sent = of("snapshot").length;
