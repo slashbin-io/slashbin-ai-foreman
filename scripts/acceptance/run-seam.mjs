@@ -8,7 +8,7 @@
 // PATH for the sessions the Foreman spawns itself. Nothing here calls the two methods: only the Foreman does.
 // Each case is its own process, four at a time. No network, no GitHub. Exit 0 when every case holds, 2 with no build.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,18 +25,24 @@ if (!existsSync(join(root, "dist", "phases", "review.js"))) {
   process.exit(2);
 }
 
-/** One Foreman, its work source and everything outside it. `methods` is what the work source adds to the required ones. */
-async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
+/** One Foreman, its work source and everything outside it. `methods` is what the work source adds to the required ones.
+ *  `isReal` uses the Foreman's own Tech Lead runner (over a stand-in Tech Lead checkout) and its own batch ranking. */
+async function world(methods = {}, { isQaOn = false, batch = 1, isReal = false } = {}) {
   const dist = (p) => import(join(root, "dist", p));
   const tmp = mkdtempSync(join(tmpdir(), "run-seam-"));
   process.setMaxListeners(0);
   process.on("exit", () => rmSync(tmp, { recursive: true, force: true }));
   for (const d of ["bin", "repo", "state", "em"]) mkdirSync(join(tmp, d));
-  const file = { go: join(tmp, "go"), out: join(tmp, "out"), runs: join(tmp, "runs"), sha: join(tmp, "sha") };
+  const file = { go: join(tmp, "go"), out: join(tmp, "out"), runs: join(tmp, "runs"), sha: join(tmp, "sha"), techLead: join(tmp, "tech-lead-runs") };
   writeFileSync(file.sha, SHA);
   writeFileSync(file.out, "FOREMAN_REVISION no-commit reason=nothing to change\n");
   // The session the Foreman spawns: it says it runs, waits to be let go, then answers. An abort kills it.
   writeFileSync(join(tmp, "bin", "claude"), `#!/bin/sh\necho run >> "${file.runs}"\nwhile [ ! -f "${file.go}" ]; do sleep 0.05; done\ncat "${file.out}"\n`);
+  // The Tech Lead's command line, as the Foreman's own runner starts it: it says it runs, then waits to be let go.
+  writeFileSync(join(tmp, "bin", "tech-lead.mjs"), `import { appendFileSync, existsSync } from "node:fs";
+appendFileSync(${JSON.stringify(file.techLead)}, process.pid + " " + process.argv[2] + "\\n");
+setInterval(() => { if (existsSync(${JSON.stringify(file.go)})) process.exit(0); }, 20);
+`);
   // Any read that bypassed the stand-in code host fails.
   writeFileSync(join(tmp, "bin", "gh"), "#!/bin/sh\nexit 1\n");
   for (const f of ["claude", "gh"]) chmodSync(join(tmp, "bin", f), 0o755);
@@ -48,6 +54,8 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
 
   const { loadConfig } = await dist("config.js");
   const registry = await dist("plugins/registry.js");
+  const { approvePromotionViaTechLead, reviewViaTechLead } = await dist("plugins/tech-lead.js");
+  const { discoveryBatch } = await dist("github/discovery.js");
   const { addObserver, drainObservers } = await dist("work-source.js");
   const { ForemanRuntime } = await dist("runtime.js");
   (await dist("state-dir.js")).setStateDir(join(tmp, "state"));
@@ -85,7 +93,7 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
     prChangedFiles: async () => ["a.ts"],
     hasCommentContaining: async () => false,
     readRulingState: async () => ({ rulingAt: null, latestReviewAt: null }),
-    discoveryBatch: async (_r, offered, _l, size) => { w.offered.push([...offered]); return offered.slice(0, size); },
+    discoveryBatch: async (_r, offered, _l, size, labelsOf) => { w.offered.push([...offered]); return isReal ? discoveryBatch(_r, offered, _l, size, labelsOf) : offered.slice(0, size); },
     relationsOf: async () => new Map(),
     darkIssues: async () => new Map(),
     canonicalRepoOf: async () => "example/t",
@@ -133,7 +141,7 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
       },
       ...methods(w),
     } },
-    { id: "stand-in-reviewer", roles: ["reviewer"], reviewer: {
+    { id: "stand-in-reviewer", roles: ["reviewer"], reviewer: isReal ? { reviewPr: reviewViaTechLead, approvePromotion: approvePromotionViaTechLead } : {
       reviewPr: (_r, _c, n, _l, signal, _t, _p, _m, headSha) => (headSha ? merge(signal, n) : review(signal, n)),
       approvePromotion: (_r, _c, n, _h, _l, signal) => approve(signal, n),
     } },
@@ -167,6 +175,8 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
     rt, repo, config, tmp, file, answers, events: notes,
     async run(name) { const r = await stages[name](); await drainObservers(); return r; },
     claudes: () => (existsSync(file.runs) ? readFileSync(file.runs, "utf8").trim().split("\n").length : 0),
+    /** The Tech Lead processes the Foreman's own runner started, each `{ pid, command }`. */
+    techLeads: () => (existsSync(file.techLead) ? readFileSync(file.techLead, "utf8").trim().split("\n").map((l) => ({ pid: Number(l.split(" ")[0]), command: l.split(" ")[1] })) : []),
     finish() { w.letGo = true; writeFileSync(file.go, ""); },
     async until(what, holds, ms = 15_000) {
       for (const end = Date.now() + ms; !holds();) {
@@ -188,6 +198,13 @@ const seam = (w) => ({
     return (worked) => { told.blockedAtEnd = w.blocked.length; told.ended.push(worked === undefined ? "all" : [...worked]); };
   },
 });
+/** A work source that stops each run while it is being told of it, for as long as `w.isStopping`. */
+const stopsAtOnce = (w) => {
+  w.isStopping = true;
+  const { runHold, runStarted } = seam(w);
+  return { runHold, runStarted: (run, repo, stop) => { const end = runStarted(run, repo, stop); if (w.isStopping) stop(STOPPED); return end; } };
+};
+const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 /** The first run the work source was told of. */
 const first = (w) => w.told[0] ?? assert.fail("the work source was not told of the run");
 const asked = (w, phase) => w.said.filter((r) => r.phase === phase).map(({ items, pr }) => ({ items: [...items], ...(pr === undefined ? {} : { pr }) }));
@@ -304,6 +321,39 @@ const CASES = {
     await w.run("implement");
     assert.deepEqual(w.offered.at(-1), [3, 4, 8], "the free items were not offered in their order");
     assert.deepEqual(w.told.map((t) => [...t.items]), [[3, 4]]);
+  },
+  "a long queue in no order is ranked and refilled in one walk each": async () => {
+    const cost = [];
+    for (const many of [400, 800, 1600]) {
+      const w = await world(seam, { isReal: true });
+      w.approved = Array.from({ length: many }, (_, i) => ((i * 7919) % many) + 1);
+      w.hold = (run) => (run.items.includes(1) ? HELD : null);
+      w.finish();
+      // Every read of an item's tier and every comparison of a sort, over the whole pass.
+      let work = 0;
+      const tiers = w.repo.github.priorityLabels;
+      w.repo.github = { ...w.repo.github, priorityLabels: new Proxy(tiers, { get: (t, k) => { if (k === "findIndex") work++; return Reflect.get(t, k); } }) };
+      const { sort } = Array.prototype;
+      Array.prototype.sort = function (by) { return sort.call(this, by && ((x, y) => { work++; return by(x, y); })); };
+      try { await w.run("implement"); } finally { Array.prototype.sort = sort; }
+      assert.deepEqual(w.told.map((t) => [...t.items]), [[2]], "the oldest free item was not the one built");
+      assert.equal(new Set(w.said.map((r) => r.items[0])).size, w.said.length, "an item was asked about twice");
+      cost.push(work + w.said.length);
+    }
+    assert.ok(cost[0] <= 5 * 400 && cost[1] <= 2.1 * cost[0] && cost[2] <= 2.1 * cost[1], `400, 800 and 1600 items cost ${cost.join(", ")}`);
+  },
+  "a refill keeps the priority, the age and the batch limit": async () => {
+    for (const [batch, isGreenfield, built] of [[1, false, [9]], [3, false, [9, 2, 4]], [3, true, [9]], [20, false, [9, 2, 4, 6, 8]]]) {
+      const w = await world(seam, { isReal: true, batch });
+      if (isGreenfield) execFileSync("git", ["init", "-q", w.repo.repoPath]);
+      w.approved = [8, 7, 4, 9, 2, 6];
+      w.repo.github = { ...w.repo.github, priorityLabels: [["first"]] };
+      w.labels = { 7: ["first"], 9: ["first"] };
+      w.hold = (run) => (run.items.includes(7) ? HELD : null);
+      w.finish();
+      await w.run("implement");
+      assert.deepEqual(w.told.map((t) => [...t.items]), [built], `a batch of ${batch}${isGreenfield ? " on a new repository" : ""}`);
+    }
   },
   "a held pull request leaves the next one to be verified": async () => {
     const w = await world(seam);
@@ -426,6 +476,50 @@ const CASES = {
       w.finish();
       await w.run("release");
       assert.deepEqual(w.ran, ["approve 90", "approve 90", "deploy 90"], "it does not run again once it may");
+    }
+  },
+  "a release stopped as it is told starts no approval": async () => {
+    for (const isReal of [false, true]) {
+      const w = await world(stopsAtOnce, { isReal });
+      release(w);
+      w.finish();
+      await w.run("release");
+      assert.deepEqual(w.ran, [], "an approval or a deploy started");
+      assert.deepEqual(w.techLeads(), [], "the Tech Lead was started");
+      assert.deepEqual(w.told.map((t) => t.ended), [["all"]], "the end was not told once");
+      assert.deepEqual([w.blocked, w.moves], [[], []]);
+      assert.ok(!w.logs.some((l) => l.includes("retry in")), "a stopped release was charged");
+      w.isStopping = false;
+      await w.run("release");
+      assert.ok(w.ran.includes("deploy 90"), "it does not run again once it may");
+    }
+  },
+  "a stop ends the approval the Tech Lead's runner started": async () => {
+    const w = await world(seam, { isReal: true });
+    release(w);
+    const going = w.run("release");
+    await w.until("the Tech Lead starts", () => w.techLeads().length > 0);
+    const [{ pid, command }] = w.techLeads();
+    assert.equal(command, "approve-promotion");
+    first(w).stop(STOPPED);
+    await going;
+    assert.equal(isAlive(pid), false, "the Tech Lead still runs");
+    assert.deepEqual(w.ran, [], "a stopped release was deployed");
+    assert.deepEqual(w.told.map((t) => t.ended), [["all"]]);
+    assert.deepEqual([w.blocked, w.moves], [[], []]);
+    assert.ok(!w.logs.some((l) => l.includes("retry in")), "a stopped approval was charged");
+  },
+  "a run stopped as it is told spawns no session": async () => {
+    for (const stage of ["review", "revise", "implement", "custom"]) {
+      const w = await world(stopsAtOnce, { isReal: true });
+      if (stage === "custom") customStage(w);
+      w.finish();
+      await w.run(stage);
+      assert.equal(w.told.length, 1, `${stage}: the work source was not told`);
+      assert.deepEqual([w.claudes(), w.techLeads()], [0, []], `${stage}: a session was spawned`);
+      assert.equal(first(w).ended.length, 1, `${stage}: the end was not told once`);
+      assert.deepEqual(w.blocked, [], `${stage}: a stopped run blocked its card`);
+      assert.deepEqual(charged(w), { build: 0, review: 0, revise: 0 }, `${stage}: a stopped run was charged`);
     }
   },
   "a refused approval ends its run": async () => {

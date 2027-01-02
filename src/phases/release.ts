@@ -1888,6 +1888,8 @@ async function approveAndDeploy(rt: ForemanRuntime, repoConfig: RepoConfig, conf
   if ((await runHold(carried, repoConfig, logger)) !== null) return false;
   const stopper = new AbortController();
   const run = started(runStarted(carried, repoConfig, stopper, logger));
+  // Stopped as it was told: no approval starts.
+  if (run.stopped !== null) return true;
   const approvePath = transcript(repoConfig, `approve-pr${pr.number}`, cycleNumber);
   const approval = await asRun(repoConfig, releaseRun(repoConfig, "releaseApproval", pr.number, pending), (signal) =>
     roleFor("reviewer", config)?.approvePromotion(repoConfig, config, pr.number, pr.headSha, logger, AbortSignal.any([signal, stopper.signal]), approvePath) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));

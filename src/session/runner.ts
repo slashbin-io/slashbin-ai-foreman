@@ -285,6 +285,13 @@ export async function spawnClaudeWithOptions(
       resolve({ ...r, stdout: redactAll(r.stdout, secrets), stderr: redactAll(r.stderr, secrets) });
     };
 
+    // Aborted before it began: nothing is spawned (an abort listener added now would never fire).
+    if (abortSignal?.aborted) {
+      logger.warn("Claude CLI not started: aborted before it began");
+      finish({ stdout, stderr: "aborted before it started", exitCode: null, timedOut: false });
+      return;
+    }
+
     const timeout = setTimeout(() => {
       timedOut = true;
       logger.warn(

@@ -138,11 +138,6 @@ export async function discoveryBatch(
   labelsOf: (n: number) => readonly string[] = () => [],
 ): Promise<number[]> {
   if (offered.length === 0) return [];
-  // Highest priority tier first (the order the skill picks by), then oldest:
-  // lower numbers are usually the dependencies.
-  const uncovered = [...offered].sort((a, b) =>
-    priorityTier(labelsOf(a), config.github.priorityLabels) - priorityTier(labelsOf(b), config.github.priorityLabels) || a - b);
-
   // Greenfield detection: if repo has very few tracked files, limit to 1 issue
   // The skill implements one-at-a-time anyway, but a focused prompt is more reliable
   let effectiveBatchSize = size;
@@ -156,12 +151,35 @@ export async function discoveryBatch(
     } catch { /* ignore — use default batch size */ }
   }
 
-  const batch = uncovered.slice(0, effectiveBatchSize);
-  const rest = uncovered.length - batch.length;
+  // Highest priority tier first (the order the skill picks by), then oldest:
+  // lower numbers are usually the dependencies.
+  const batch = firstInOrder(offered, effectiveBatchSize, (n) => priorityTier(labelsOf(n), config.github.priorityLabels));
+  const rest = offered.length - batch.length;
   logger.info(rest > 0
-    ? `Found ${uncovered.length} actionable issue(s); this build takes ${batch.map(n => `#${n}`).join(", ")}, ${rest} stay queued`
-    : `Found ${uncovered.length} actionable issue(s) with no linked PR: ${batch.map(n => `#${n}`).join(", ")}`);
+    ? `Found ${offered.length} actionable issue(s); this build takes ${batch.map(n => `#${n}`).join(", ")}, ${rest} stay queued`
+    : `Found ${offered.length} actionable issue(s) with no linked PR: ${batch.map(n => `#${n}`).join(", ")}`);
   return batch;
+}
+
+/**
+ * The first `size` of `offered` by tier, then number, in one walk: each item's tier is read once and only the `size` best
+ * so far are kept in order, so a long queue costs its length and is never sorted whole.
+ */
+function firstInOrder(offered: readonly number[], size: number, tierOf: (n: number) => number): number[] {
+  const best: Array<{ n: number; tier: number }> = [];
+  for (const n of offered) {
+    const tier = tierOf(n);
+    const isBefore = (other: { n: number; tier: number }): boolean => tier < other.tier || (tier === other.tier && n < other.n);
+    if (best.length >= size && !(best.length > 0 && isBefore(best[best.length - 1]))) continue;
+    let low = 0, high = best.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (isBefore(best[mid])) high = mid; else low = mid + 1;
+    }
+    best.splice(low, 0, { n, tier });
+    if (best.length > size) best.pop();
+  }
+  return best.map(({ n }) => n);
 }
 
 /** The first priority tier whose labels `labels` all carries; past the last tier when none. */
