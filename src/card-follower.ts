@@ -19,7 +19,7 @@ export interface Card {
   assignees: string[];
   hold: { action: string; commentUrl: string | null } | null;
   waitReason: string | null;
-  signoff: { pr: number; url: string; unsigned: number[] } | null;
+  signoff: { pr: number; url: string; unsigned: readonly number[] } | null;
   pr: number | null;
   agent: Agent | null;
 }
@@ -154,7 +154,7 @@ export abstract class CardFollower {
         assignees: [...(c.assignees ?? [])].sort(),
         hold: c.hold ? { action: this.text(c.hold.action) ?? "Held", commentUrl: c.hold.commentUrl || null } : null,
         waitReason: item?.waitReason ?? null,
-        signoff: signoff ? { pr: signoff.pr, url: signoff.url, unsigned: [...signoff.unsigned] } : null,
+        signoff: signoff ? { pr: signoff.pr, url: signoff.url, unsigned: signoff.unsigned } : null,
         pr: null, agent: null,
         ...(item?.verifyHeld && stage === "merged" ? { heldReason: this.text(item.heldReason) ?? "Dev verification is held" } : {}),
       });

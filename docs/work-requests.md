@@ -16,7 +16,7 @@ stages whose agent the Foreman does not already start itself.
 | Key | The agent is asked to |
 |---|---|
 | `pendingVerification` | run the release gate, or hold a shipped-dark issue on its enablement |
-| `awaitingRelease` | get a release PR the Foreman does not own merged or closed |
+| `awaitingRelease` | get a release PR the Foreman does not own merged or closed; an issue the `awaitingSignoff` request already names is not asked about |
 | `awaitingSignoff` | sign off the issues that hold a release (one request per release) |
 | `prodVerifyHeld` | sort a held production verification |
 | `needsRuling` | rule on scope |
