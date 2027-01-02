@@ -103,6 +103,19 @@ test("a release that waits on a sign-off is asked for once, however many of its 
   assert.deepEqual(states(), ["requested"], "one issue leaving does not end it");
 });
 
+test("an issue its release's sign-off already names gets no request of its own; one in a release opened by hand does", async () => {
+  start();
+  const signoff = { pr: 50, url: `https://github.com/${R}/pull/50`, unsigned: [1, 2] };
+  await send(snap(card(1, "awaitingRelease"), card(4, "awaitingRelease")));
+  assert.equal(svc.all().length, 2, "no sign-off is held, so each card asks");
+  await send(snap(card(1, "awaitingRelease"), card(2, "awaitingRelease"), card(3, "awaitingSignoff", { signoff }), card(4, "awaitingRelease")));
+  assert.deepEqual(states(), ["cancelled", "requested", "requested"]);
+  assert.match(svc.all()[1].work, /^o\/r#4: /);
+  assert.match(svc.all()[2].work, /o\/r#1, o\/r#2/);
+  await send(snap(card(1, "awaitingRelease"), card(2, "awaitingRelease"), card(4, "awaitingRelease")));
+  assert.equal(svc.all().length, 5, "the hold is gone and the cards are not: each asks again");
+});
+
 test("a returned request is accepted when the card moves on", async () => {
   start();
   await send(snap(card(1, "pendingVerification")));

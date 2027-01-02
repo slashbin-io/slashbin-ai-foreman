@@ -108,9 +108,13 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     const needs = new Map<string, Need>();
     const busy = new Set<string>();
     const stages = new Map<string, StageOrDone>();
-    for (const card of this.source.get(repo)?.values() ?? []) {
+    const cards = [...(this.source.get(repo)?.values() ?? [])];
+    // A release the Foreman opened also lists issues it has not labelled, which read as `awaitingRelease`. The sign-off names them.
+    const inSignoff = new Map(cards.flatMap((c) => (c.signoff?.unsigned ?? []).map((n): [string, number] => [`${repo}#${n}`, c.signoff!.pr])));
+    for (const card of cards) {
       const { stage, agent } = this.standing(repo, card);
       const subject = `${repo}#${card.number}`;
+      if (!agent && stage === "awaitingRelease" && inSignoff.has(subject)) continue;
       stages.set(subject, stage as Stage);
       if (agent) busy.add(subject); // a session is on it: where the card goes is known when that ends
       else {
@@ -130,7 +134,8 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
         if (again || gist(need.reason) !== gist(e.reason)) { e.next = need; delete e.retryAt; this.unsaved.add(e); }
       } else if (need || !busy.has(e.subject)) {
         const stage = stages.get(e.subject);
-        this.end(e, stage ? `${e.subject} moved on: ${STAGE_MEANING[stage]}` : `${e.subject} is closed, or no longer waits on this.`);
+        const pr = inSignoff.get(e.subject);
+        this.end(e, stage ? `${e.subject} moved on: ${STAGE_MEANING[stage]}` : pr ? `The sign-off of release PR #${pr} covers ${e.subject}.` : `${e.subject} is closed, or no longer waits on this.`);
       }
     }
     for (const need of needs.values()) this.add({ repo, file: this.newFile(), ...need });
