@@ -9,6 +9,7 @@ plugin cut idle GitHub polling.
 
 - [Loading an external plugin](#loading-an-external-plugin)
 - [What a plugin is handed](#what-a-plugin-is-handed)
+- [Holding and stopping runs](#holding-and-stopping-runs)
 - [The change signal](#the-change-signal)
 - [Per-lane poll intervals](#per-lane-poll-intervals)
 - [Deploy step for a config](#deploy-step-for-a-config)
@@ -52,6 +53,33 @@ elsewhere removes those first.
 
 `redact(text)` replaces the secrets the Foreman knows (its tokens, the `sessionEnv` values, both Paperclip
 keys) and anything shaped like a secret.
+
+## Holding and stopping runs
+
+A plugin that fills the `workSource` role may add two methods (`WorkSourceAdapter`, `src/adapters.ts`). Without
+them every stage runs as it does for the GitHub plugin.
+
+```ts
+runHold?(run, repoConfig, logger): Promise<string | null>;
+runStarted?(run, repoConfig, stop: (reason: string) => void, logger): (worked?: readonly number[]) => void;
+// run: { phase: string; items: readonly number[]; pr?: number }
+```
+
+`runHold` is asked before a run starts; a reason holds it, `null` lets it start. Nothing is charged, launched or
+blocked for a held run, and it is asked about again on the next pass. An error holds the run too.
+
+| `phase` | Asked about | While held |
+| --- | --- | --- |
+| `implement` | each issue alone | the issue leaves the batch and the next one takes its place |
+| `review`, `qa`, `revise`, a custom stage's id | the PR's issues | the PR waits |
+| `verify` | each merged PR's issues | another PR is verified |
+| `release` | every issue the release carries, before the approval and again before the deploy | neither happens |
+
+`runStarted` is told of each run that starts, and returns what to call when it ends, with the issues a build
+worked when that is known. `stop(reason)` ends that run alone: its session is aborted, no failure is charged and
+no card is blocked. QA before the merge is not cut short: a stop keeps it from merging, and a FAIL it gives stands.
+A release is one run, from the approval to the end of the deploy: a stop during the approval deploys nothing, and
+a deploy that has begun is never stopped.
 
 ## The change signal
 

@@ -37,7 +37,7 @@
 import { resolve } from "node:path";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
-import { emit, advance, writeProgress } from "../work-source.js";
+import { runHold, runStarted, type StartedRun, emit, advance, writeProgress } from "../work-source.js";
 import type { Move } from "../lifecycle.js";
 import { roleFor } from "../plugins/registry.js";
 import type { DeployTrailer, IssueAcceptance, VerifyResult, Unsticker } from "../plugins/contract.js";
@@ -1752,6 +1752,17 @@ async function previewPrerequisites(rt: ForemanRuntime, repoConfig: RepoConfig, 
 }
 
 async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, logger: Logger, cycleNumber: number): Promise<boolean> {
+  let run: StartedRun | null = null;
+  try {
+    return await approveAndDeploy(rt, repoConfig, config, logger, cycleNumber, (started) => (run = started));
+  } finally {
+    // After what it did is recorded, so the work source never reads a release that went out as one with no result.
+    (run as StartedRun | null)?.end();
+  }
+}
+
+/** `started` is given the run the work source was told of: the approval and the deploy are one. */
+async function approveAndDeploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentConfig, logger: Logger, cycleNumber: number, started: (run: StartedRun) => StartedRun): Promise<boolean> {
   const open = await codeHost().findOpenPromotionPR(repoConfig.githubRepo, repoConfig.productionBranch, repoConfig.baseBranch, repoConfig.repoPath, logger);
   if (!open) return false;
   const key = `${repoConfig.githubRepo}#${open.number}`;
@@ -1872,9 +1883,18 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
 
   // A shutdown under way starts no new session; the release stays as it is for the next daemon (#462).
   if (isShutdownRequested()) return false;
+  // Nothing is approved or deployed while the work source holds an item the release carries.
+  const carried = { phase: "release", items: pending, pr: pr.number };
+  if ((await runHold(carried, repoConfig, logger)) !== null) return false;
+  const stopper = new AbortController();
+  const run = started(runStarted(carried, repoConfig, stopper, logger));
+  // Stopped as it was told: no approval starts.
+  if (run.stopped !== null) return true;
   const approvePath = transcript(repoConfig, `approve-pr${pr.number}`, cycleNumber);
   const approval = await asRun(repoConfig, releaseRun(repoConfig, "releaseApproval", pr.number, pending), (signal) =>
-    roleFor("reviewer", config)?.approvePromotion(repoConfig, config, pr.number, pr.headSha, logger, signal, approvePath) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));
+    roleFor("reviewer", config)?.approvePromotion(repoConfig, config, pr.number, pr.headSha, logger, AbortSignal.any([signal, stopper.signal]), approvePath) ?? Promise.resolve({ kind: "retry" as const, reason: "no reviewer is enabled" }));
+  // Stopped by the work source: whatever the approval answered, nothing is deployed, blocked or charged.
+  if (run.stopped !== null) return true;
   if (approval.kind === "refused") {
     await stopRelease(rt, repoConfig, pr.number, pending, `the Tech Lead refused to approve it at \`${short(pr.headSha)}\`: ${approval.reason}`, undefined, logger);
     return true;
@@ -1891,6 +1911,10 @@ async function deploy(rt: ForemanRuntime, repoConfig: RepoConfig, config: AgentC
     logger.info(`Release PR #${pr.number}: Tech Lead approved; shutdown requested, the SRE deploy is left for the next daemon`);
     return true;
   }
+  // Asked again: the approval takes minutes, and a hold placed meanwhile counts.
+  if ((await runHold(carried, repoConfig, logger)) !== null || run.stopped !== null) return true;
+  // A deploy is never cut short.
+  run.keep();
   const t = iso(now());
   const rel: ProdRelease = { pr: pr.number, url: pr.url, headSha: pr.headSha, issues: pending, phase: "deploying", attempts: 0, since: t,
     ...(dark.size > 0 ? { dark: Object.fromEntries(dark) } : {}) };

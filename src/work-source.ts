@@ -1,4 +1,4 @@
-import type { SnapshotItem, WaitingItem, WorkEvent, WorkItem, WorkObserver, WorkSourceAdapter } from "./adapters.js";
+import type { StageRun, SnapshotItem, WaitingItem, WorkEvent, WorkItem, WorkObserver, WorkSourceAdapter } from "./adapters.js";
 import type { AgentConfig, RepoConfig } from "./config.js";
 import { transition, type Move } from "./lifecycle.js";
 import type { Logger } from "./logger.js";
@@ -293,4 +293,63 @@ export async function publishSnapshot(rt: ForemanRuntime, repoConfig: RepoConfig
     ...(closed ? { closed } : {}),
     ...(read ? { states: (ns: readonly number[]) => read(repoConfig, ns, logger) } : {}),
   }, null, logger);
+}
+
+/** The last hold said for a run, so a standing one is logged once. */
+const heldRuns = new Map<string, string>();
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Why the work source lets no such run start now, or null. Never throws: a source that cannot say holds the run. */
+export async function runHold(run: StageRun, repoConfig: RepoConfig, logger: Logger): Promise<string | null> {
+  const source = activeWorkSource();
+  if (!source?.runHold) return null;
+  const key = `${repoConfig.githubRepo}:${run.phase}:${run.pr ?? run.items.join(",")}`;
+  let reason: string | null;
+  try {
+    reason = await source.runHold(run, repoConfig, logger);
+  } catch (err) {
+    reason = `the work source could not say: ${errorText(err)}`;
+  }
+  if (reason === null) heldRuns.delete(key);
+  else if (heldRuns.get(key) !== reason) {
+    heldRuns.set(key, reason);
+    logger.info(`${key} waits: ${reason}`);
+  }
+  return reason;
+}
+
+/** A run the work source was told of. */
+export interface StartedRun {
+  /** Why the work source stopped it, or null. A shutdown's abort is not one. */
+  readonly stopped: string | null;
+  /** From here on the run is never cut short: a later stop does nothing. */
+  keep(): void;
+  /** To be called when the run ends, with the items it worked when that is known. */
+  end(worked?: readonly number[]): void;
+}
+
+/** Tell the work source a run started, and let it stop that run alone. */
+export function runStarted(run: StageRun, repoConfig: RepoConfig, abort: AbortController, logger: Logger): StartedRun {
+  let stopped: string | null = null;
+  let isOver = false;
+  let isKept = false;
+  const stop = (reason: string): void => {
+    if (isOver || isKept || abort.signal.aborted) return;
+    stopped = reason;
+    logger.warn(`${repoConfig.githubRepo}: ${run.phase} stopped: ${reason}`);
+    abort.abort(new Error(reason));
+  };
+  const told = <T>(call: () => T): T | undefined => {
+    try { return call(); } catch (err) { logger.warn(`${repoConfig.githubRepo}: the work source was not told of a ${run.phase} run: ${errorText(err)}`); return undefined; }
+  };
+  const ended = told(() => activeWorkSource()?.runStarted?.(run, repoConfig, stop, logger));
+  return {
+    get stopped() { return stopped; },
+    keep() { isKept = true; },
+    end(worked) {
+      if (isOver) return;
+      isOver = true;
+      told(() => ended?.(worked));
+    },
+  };
 }

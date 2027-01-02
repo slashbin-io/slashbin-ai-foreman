@@ -5,7 +5,7 @@ import { preflightBeforeReview } from "./preflight-gate.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { SessionEvent, SessionReport } from "../adapters.js";
-import { emit, advance, wantsSessionReports } from "../work-source.js";
+import { runStarted, emit, advance, wantsSessionReports } from "../work-source.js";
 import { revisePRFeedback } from "./revise-workflow.js";
 import { latestQaFailLines, qaBeforeMergeApplies, qaRerunVoidsHead, trustedQaComments } from "../qa-report.js";
 import { isUpstreamBlocked, tryAcquire, reportRefusal } from "../upstream-backoff.js";
@@ -231,6 +231,7 @@ export async function tryRevision(
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoName);
   rt.builds.started(repoName);
+  const run = runStarted({ phase: "revise", items: pending.issueNumbers, pr: prNumber }, repoConfig, runAbort, revLogger);
   revLogger.info(`Triggering PR revision for ${repoName} — PR #${pending.pr.number}, issues: ${pending.issueNumbers.map(n => `#${n}`).join(", ")}`);
   const session: Omit<SessionEvent, "status" | "at"> = {
     phase: "revise", repo: repoConfig.githubRepo, pr: pending.pr.number,
@@ -317,6 +318,11 @@ export async function tryRevision(
       revLogger.info("PR revision succeeded");
       return pending;
     } else {
+      // Stopped by the work source: no retry is charged and no card is blocked.
+      if (run.stopped !== null) {
+        ended = { status: "finished", outcome: "noWork", detail: `stopped: ${run.stopped}` };
+        return null;
+      }
       // A present but invalid v1 result: held for a person, the field named. Retrying would print the same line,
       // so no retry is charged; the PR resumes when someone pushes to it (the exhausted-revision release).
       if (result.contractInvalid) {
@@ -379,6 +385,7 @@ export async function tryRevision(
   } finally {
     activeRuns.delete(runAbort);
     rt.builds.ended(repoName);
+    run.end();
     await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems: session.items, ...(report ? { report } : {}) } }, null, revLogger);
   }
 }

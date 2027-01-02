@@ -55,6 +55,12 @@ export async function runAgentCli(
   const outLines = new ActivityLineFilter((l) => steps?.line(l));
   const errLines = new ActivityLineFilter((l) => steps?.line(l));
   const flags = opts.appendTranscript === false ? "w" : "a";
+  // Aborted before it began: nothing is spawned (an abort listener added now would never fire).
+  if (abortSignal?.aborted) {
+    activity?.exited(null, false);
+    opts.onClose?.();
+    return { code: null, stdout: "", stderr: "aborted before it started", timedOut: false };
+  }
   return new Promise<CliRun>((resolveRun) => {
     const child = spawn("node", [join(dir, script), ...args], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
