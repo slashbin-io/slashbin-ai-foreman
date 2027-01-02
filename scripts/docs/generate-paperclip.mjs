@@ -529,10 +529,22 @@ ends; a session that ends with none returns the task to the stage it came from (
 \`inReview\` or \`changesRequested\`). Each review note names the reviewer.
 
 While any session runs, the Foreman's agent carries a lease in its metadata
-(\`foremanLive\`: the tasks held and when, renewed every few minutes). Past
-\`liveLeaseMinutes\` without renewal the lease is void. A Foreman that starts with a lease left
-by a process that died mid-session returns those tasks to their stages, and any other tool
-that writes the same tasks can read the lease to leave live ones alone.
+(\`foremanLive\`: \`leaseAt\` and one row per held task, each with the \`computer\` (host name)
+of the Foreman holding it and \`at\`, when that Foreman last renewed it; renewed every few
+minutes). A row is void \`liveLeaseMinutes\` after its \`at\`. Foremen on several computers share
+the one lease, and each writes its own rows and keeps the others' as they are. A task the
+build claims gets its row before it is moved, so the row covers it until its session starts:
+
+- A Foreman that starts returns the tasks its own computer's rows name to their stages (a
+  process that died mid-session left them). A row with no \`computer\` counts as its own.
+- Another computer's row is left alone while it is renewed. Once it has lapsed, its task is
+  returned, at a start or at a running Foreman's housekeeping pass, and the row dropped.
+- Before a running Foreman moves a task it does not hold to a status other than in progress,
+  done or cancelled, it reads the lease. With another computer's live row for the task, or no
+  answer, it writes nothing. A closed issue still closes its task.
+
+Paperclip has no lock: two writes of the lease at once can lose a row until its next renewal.
+Any other tool that writes the same tasks can read the lease to leave live ones alone.
 
 ### The published config
 

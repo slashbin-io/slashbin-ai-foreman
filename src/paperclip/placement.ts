@@ -6,19 +6,17 @@
 // stage labels. It owns those blocks and the label ids. The card index's state
 // and the session holds reach it by constructor injection, never by import.
 
-import { customerLabelsOf, ensureCustomerLabels, ensureIssueLabel, ensureStageLabels, findLabelByName, FOREMAN_BLOCKED_PREFIX, NO_CUSTOMER_LABEL, SESSION_STAGE, stageTarget, withCustomerLabels, withIssueLabel, withStage, type PaperclipBucket } from "./board.js";
+import { customerLabelsOf, ensureCustomerLabels, ensureIssueLabel, ensureStageLabels, FOREMAN_BLOCKED_PREFIX, NO_CUSTOMER_LABEL, SESSION_STAGE, stageTarget, withCustomerLabels, withIssueLabel, withStage, type PaperclipBucket } from "./board.js";
 import type { PaperclipStage } from "./config.js";
 import type { PaperclipEnv } from "./env.js";
-import type { IndexPort } from "./ports.js";
+import { OperatorHoldLabel } from "./operator-hold.js";
+import type { IndexPort, LeasePort } from "./ports.js";
 import {
   CARD_WRITES_PER_SNAPSHOT, ESCALATION_ACTION_PREFIX, LABEL_BLOCK_ACTION, PAPERCLIP_STEPS, RECEIVER_HOLD_ENTRY,
   type CardBlock, type CardBlockStore, type Holds, type PaperclipStepMove, type RowContent,
 } from "./steps.js";
 
 type Bucket = PaperclipBucket;
-
-/** How long an absent or unread operator-hold label is trusted before it is looked up again. */
-export const HOLD_LABEL_RETRY_MS = 5 * 60_000;
 
 export class Placement {
   /** Task id → the last lifecycle stage the mirror placed it in, so a resumed card goes back there. */
@@ -63,12 +61,7 @@ export class Placement {
   private customerWarned: unknown;
   /** The company's `issue` label id, once ensured (undefined until a label write needed it). */
   private issueLabelId: string | undefined;
-  /**
-   * The operator-hold label's id (`operatorHoldLabel`): a string, null (unset, or the company has none), "unread"
-   * (the lookup failed: every descriptor-less Blocked card is held, fail closed) or undefined (not looked up yet).
-   */
-  private holdLabel: string | null | "unread" | undefined;
-  private holdLabelAt = 0;
+  private readonly operatorHoldLabel: OperatorHoldLabel;
   /** Cards confirmed to carry the issue label, so a sync reads and writes each once. */
   private readonly issueLabelled = new Set<string>();
 
@@ -77,41 +70,28 @@ export class Placement {
     private readonly blockStore: CardBlockStore | undefined,
     private readonly index: IndexPort,
     private readonly holds: Holds,
-    /** Whether a run of the card's assignee is in flight (the session lease reads the board). */
-    private readonly runInFlight: (id: string, target: Bucket | "done") => Promise<boolean>,
-  ) {}
+    /** What the session lease reads off the board: a run in flight, and another computer's hold. */
+    private readonly lease: Pick<LeasePort, "runInFlight" | "refusesStatus">,
+  ) {
+    this.operatorHoldLabel = new OperatorHoldLabel(env, index);
+  }
 
   /** A reloaded config may rename the labels: look them up again. */
   resetLabels(): void {
     this.stageLabelIds = null;
     this.customerLabelIds = null;
     this.issueLabelId = undefined;
-    this.holdLabel = undefined;
+    this.operatorHoldLabel.reset();
   }
 
-  /**
-   * Look up the operator-hold label before holds are weighed. A found id is kept; an absent label or a failed
-   * read is asked again after HOLD_LABEL_RETRY_MS, so a label made later (the escalation refuses an ask without
-   * it) is seen without a restart.
-   */
-  async loadOperatorHoldLabel(now = Date.now()): Promise<void> {
-    if (typeof this.holdLabel === "string" && this.holdLabel !== "unread") return;
-    if (this.holdLabel !== undefined && now - this.holdLabelAt < HOLD_LABEL_RETRY_MS) return;
-    const name = this.env.cfg.operatorHoldLabel;
-    if (!name) { this.holdLabel = null; this.holdLabelAt = now; return; }
-    const r = await this.env.safeCall("read labels", () => findLabelByName(this.env.client, name));
-    this.holdLabel = r.ok ? r.value : "unread";
-    this.holdLabelAt = now;
+  /** Look up the operator-hold label before holds are weighed (operator-hold.ts). */
+  loadOperatorHoldLabel(now?: number): Promise<void> {
+    return this.operatorHoldLabel.load(now);
   }
 
-  /**
-   * True when a Blocked card waits on an operator's answer: it carries the operator-hold label, which the escalation
-   * leaves with no unblock descriptor. With the label unread, a descriptor-less Blocked card is held (fail closed).
-   */
+  /** True when a Blocked card waits on an operator's answer (operator-hold.ts). */
   operatorHold(id: string): boolean {
-    if (this.holdLabel === "unread") return !this.index.blockAction.has(id);
-    if (typeof this.holdLabel !== "string") return false;
-    return this.index.rowContent.get(id)?.labelIds?.includes(this.holdLabel) === true;
+    return this.operatorHoldLabel.holds(id);
   }
 
   /**
@@ -351,7 +331,7 @@ export class Placement {
     }
     const t = to === "done" ? null : stageTarget(this.env.cfg, to, (to === "blocked" || to === "releaseParked") ? this.blockedOwner.get(id) : undefined);
     const bucket: Bucket = t?.bucket ?? "done";
-    if (await this.runInFlight(id, bucket)) {
+    if (await this.lease.runInFlight(id, bucket)) {
       this.deferredMoves.set(id, to);
       return false;
     }
@@ -571,6 +551,8 @@ export class Placement {
   async patch(id: string, body: Record<string, unknown>, commentAuthor?: string | null): Promise<boolean> {
     const sent = await this.index.ownPart(id, body);
     if (typeof sent === "boolean") return sent;
+    // Another computer's session still holds the card: nothing of this write is sent.
+    if (await this.lease.refusesStatus(id, sent.status)) return false;
     const r = await this.index.write(id, () => this.env.safeCall("update task", () => this.env.client.updateIssue(id, sent, { commentAuthor }), id));
     if (r?.ok && this.issueLabelId && Array.isArray(sent.labelIds) && sent.labelIds.includes(this.issueLabelId)) this.issueLabelled.add(id);
     return r?.ok ?? false;

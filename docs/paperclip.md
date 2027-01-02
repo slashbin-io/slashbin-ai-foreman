@@ -72,7 +72,7 @@ that one field. A reload applies the block: enabling it starts the mirror, disab
 | `agentReportsTo` | string | none | — | The role key the Foreman's own agent reports to, applied by `npm run paperclip:register`. Unset = left as it is. |
 | `board` | object | none | `{"approved":{"owner":"foreman","status":"todo","label":null},"implementing":{"owner":"foreman","status":"in_progress","label":null},"inReview":{"owner":"foreman","status":"in_review","label":"inReview"},"reviewing":{"owner":"foreman","status":"in_progress","label":"inReview"},"changesRequested":{"owner":"foreman","status":"todo","label":"changesRequested"},"revising":{"owner":"foreman","status":"in_progress","label":"changesRequested"},"merged":{"owner":"foreman","status":"in_review","label":"merged"},"verifying":{"owner":"foreman","status":"in_progress","label":"merged"},"qaReviewing":{"owner":"foreman","status":"in_progress","label":"qaReviewing"},"pendingVerification":{"owner":"foreman","status":"in_review","label":"pendingVerification"},"releaseAuthorized":{"owner":"foreman","status":"in_review","label":"releaseAuthorized"},"awaitingRelease":{"owner":"foreman","status":"in_review","label":"awaitingRelease"},"releasing":{"owner":"foreman","status":"in_progress","label":"releasing"},"awaitingSignoff":{"owner":"foreman","status":"blocked","label":"awaitingSignoff"},"releaseParked":{"owner":"foreman","status":"blocked","label":"releaseParked"},"prodVerifyHeld":{"owner":"foreman","status":"in_review","label":"prodVerifyHeld"},"needsRuling":{"owner":"foreman","status":"blocked","label":"needsRuling"},"blocked":{"owner":"foreman","status":"blocked","label":"blocked"}}` | Per lifecycle stage: the role that holds the card ("foreman" or a key of roles), its status bucket, and its stage label (a key of stageLabels, or null for none). |
 | `stageLabels` | object | none | `{"inReview":{"name":"In code review","color":"#2563eb"},"changesRequested":{"name":"Changes requested","color":"#d97706"},"merged":{"name":"Dev verification","color":"#0891b2"},"qaReviewing":{"name":"QA review","color":"#db2777"},"pendingVerification":{"name":"Awaiting EM verification","color":"#7c3aed"},"releaseAuthorized":{"name":"Release authorized","color":"#4f46e5"},"awaitingRelease":{"name":"Awaiting release","color":"#059669"},"releasing":{"name":"Releasing","color":"#16a34a"},"awaitingSignoff":{"name":"Awaiting EM sign-off","color":"#ea580c"},"releaseParked":{"name":"Release parked","color":"#78716c"},"prodVerifyHeld":{"name":"Prod verification held","color":"#b45309"},"needsRuling":{"name":"Needs EM ruling","color":"#be185d"},"blocked":{"name":"Blocked","color":"#dc2626"}}` | The stage labels, by key: { name, color }. Created in the company on first use; a card carries at most one, and a stage change swaps it. Other labels on a card are never touched, except the customer label (registryUrl). |
-| `liveLeaseMinutes` | integer | none | `15` | Minutes a live-session lease (the Foreman agent's metadata.foremanLive) stays valid without renewal. Past it, a card left in progress belongs to a session that died with the Foreman; the Foreman restores such cards when it next starts, and any external sync can read the lease the same way. |
+| `liveLeaseMinutes` | integer | none | `15` | Minutes a live-session lease row (the Foreman agent's metadata.foremanLive) stays valid without renewal, judged by the row's `at`. A starting Foreman returns its own computer's cards at once; another computer's card is returned, at start or while running, only once its row is older than this. Any external sync can read the lease the same way. |
 | `publishConfig` | boolean | none | `true` | Publish the config file the Foreman loaded, verbatim, on its agent's metadata (foremanConfig: { sha256, publishedAt, text }) at start and on every reload that changes it, so a tool that places the same cards reads the mapping the Foreman runs instead of keeping its own copy. A file holding a secret-shaped key or a known secret value is never published. |
 | `comments` | object | none | `{"enabled":true,"events":{"implementStart":true,"implementEnd":true,"reviewStart":true,"reviewEnd":true,"reviseStart":true,"reviseEnd":true,"progress":true,"release":true,"blocked":true},"maxLength":3000,"includeDiffStat":true}` | What a card's thread says: { enabled, events, maxLength, includeDiffStat }. enabled false = the one-line note per step. events turns each comment off by kind (implementStart, implementEnd, reviewStart, reviewEnd, reviseStart, reviseEnd, progress, release, blocked). maxLength caps every comment, includeDiffStat adds the PR's files and +/- lines to the implement summary. Every comment is redacted (known secrets and token-shaped strings) and never repeats the task's latest comment. |
 
@@ -448,10 +448,22 @@ ends; a session that ends with none returns the task to the stage it came from (
 `inReview` or `changesRequested`). Each review note names the reviewer.
 
 While any session runs, the Foreman's agent carries a lease in its metadata
-(`foremanLive`: the tasks held and when, renewed every few minutes). Past
-`liveLeaseMinutes` without renewal the lease is void. A Foreman that starts with a lease left
-by a process that died mid-session returns those tasks to their stages, and any other tool
-that writes the same tasks can read the lease to leave live ones alone.
+(`foremanLive`: `leaseAt` and one row per held task, each with the `computer` (host name)
+of the Foreman holding it and `at`, when that Foreman last renewed it; renewed every few
+minutes). A row is void `liveLeaseMinutes` after its `at`. Foremen on several computers share
+the one lease, and each writes its own rows and keeps the others' as they are. A task the
+build claims gets its row before it is moved, so the row covers it until its session starts:
+
+- A Foreman that starts returns the tasks its own computer's rows name to their stages (a
+  process that died mid-session left them). A row with no `computer` counts as its own.
+- Another computer's row is left alone while it is renewed. Once it has lapsed, its task is
+  returned, at a start or at a running Foreman's housekeeping pass, and the row dropped.
+- Before a running Foreman moves a task it does not hold to a status other than in progress,
+  done or cancelled, it reads the lease. With another computer's live row for the task, or no
+  answer, it writes nothing. A closed issue still closes its task.
+
+Paperclip has no lock: two writes of the lease at once can lose a row until its next renewal.
+Any other tool that writes the same tasks can read the lease to leave live ones alone.
 
 ### The published config
 

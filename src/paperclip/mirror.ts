@@ -156,7 +156,7 @@ export class PaperclipMirror implements WorkObserver {
     this.env = new PaperclipEnv(client, cfg, secrets, logger, { ...DEFAULT_HANDOFF_LABELS, ...labels }, identity);
     this.cardIndex = new CardIndex(this.env, (stage) => this.placement.creationLabels(stage));
     this.lease = new SessionLease(this.env, (id, to) => this.placement.move(id, to));
-    this.placement = new Placement(this.env, blockStore, this.cardIndex, this.lease.holds, (id, target) => this.lease.runInFlight(id, target));
+    this.placement = new Placement(this.env, blockStore, this.cardIndex, this.lease.holds, this.lease);
     this.notes = new ThreadNotes(this.env, this.cardIndex, this.placement, this.lease, this.lease.holds, this.retrying);
     this.snapshot = new SnapshotSync(this.env, this.cardIndex, this.placement, this.notes, this.lease.holds);
     void this.ensureBlocks();
@@ -264,6 +264,9 @@ export class PaperclipMirror implements WorkObserver {
     const step = PAPERCLIP_STEPS.claim;
     const id = await this.resolve(item, step.stage);
     if (!id) return;
+    // On the lease before it is in progress, so another computer never takes it (Foreman #586).
+    await this.lease.recovery;
+    await this.lease.claim(id);
     await this.move(id, step.stage);
     // A second claim before any state change is the same work, retried after a
     // failed attempt: say so once, rather than "picked up" twice.
@@ -476,6 +479,7 @@ export class PaperclipMirror implements WorkObserver {
     if (this.housekeeping) return;
     this.housekeeping = true;
     try {
+      await this.lease.housekeep();
       // Each served repo is read on its own; one that fails waits for the next pass.
       for (const repo of new Set([...this.cardIndex.servedRepos, ...(this.cfg.repos ?? [])])) await this.ensureRepo(repo, true);
       if (this.cfg.ownsCards === true) {

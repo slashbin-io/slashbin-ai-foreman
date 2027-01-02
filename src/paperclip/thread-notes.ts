@@ -67,7 +67,7 @@ export class ThreadNotes {
     private readonly env: PaperclipEnv,
     private readonly index: Pick<IndexPort, "resolve" | "rowState" | "write">,
     private readonly placement: Pick<PlacementPort, "move" | "clearBlock" | "rowStage">,
-    private readonly lease: Pick<LeasePort, "recovery" | "trackSession" | "writeLease" | "syncAgentStatus">,
+    private readonly lease: Pick<LeasePort, "recovery" | "trackSession" | "writeLease" | "unclaim" | "syncAgentStatus">,
     private readonly holds: Holds,
     /** Identity keys whose current claim repeats one that did not finish (the mirror's claims). */
     private readonly retrying: ReadonlySet<string>,
@@ -94,6 +94,8 @@ export class ThreadNotes {
       if (event.cardHeld?.includes(item.issueNumber)) continue;
       const id = await this.index.resolve(item, false);
       if (!id) continue;
+      // The session takes over from the claim; one that never started ends the claim.
+      if (this.lease.unclaim(id)) leaseChanged = true;
       if (phase === "qa") {
         // The QA gate runs inside the verify session that holds the card: its start re-places that hold at
         // `qaReviewing` (the seat the board gives QA); its end changes nothing, the verify session's end
@@ -133,12 +135,16 @@ export class ThreadNotes {
         const h = this.holds.get(id);
         if (h) h.count++;
         else {
-          // The card takes the session's stage first (the claim may already
-          // have put it there), then is held there.
+          // The card is held, and on the lease, before it takes the session's
+          // stage (the claim may already have put it there): another
+          // computer never sees it in progress with no row (Foreman #586).
           const stage = SESSION_STAGE[phase];
+          const hold = { count: 1, phase, restore: null, placed: false };
+          this.holds.set(id, hold);
+          await this.lease.writeLease();
           const placed = (this.placement.rowStage.get(id) === stage && this.index.rowState.get(id) === `status:${this.env.statusName(stageTarget(this.env.cfg, stage).bucket)}`)
-            || await this.placement.move(id, stage);
-          this.holds.set(id, { count: 1, phase, restore: null, placed });
+            || await this.placement.move(id, stage, true);
+          hold.placed = placed;
           // The Foreman working the card again (the revision after a ruling) is its block over, persisted one too.
           if (placed) this.placement.clearBlock(id);
         }

@@ -80,8 +80,13 @@ export function foremanOwnsCard(
   return pcfg.ownsCards === true && has(servedRepos) && (!pcfg.repos || has(pcfg.repos));
 }
 
-/** The lease: the cards a running session holds in progress, renewed while any runs. */
-export type LiveLease = { leaseAt: string; rows: Array<{ id: string; phase: keyof typeof SESSION_STAGE; fallback?: Stage }> };
+/**
+ * The lease: the cards a running session holds in progress, renewed while any runs.
+ * A row's `computer` is the host name of the Foreman holding it and `at` is when
+ * that Foreman last renewed it; a row written before these fields has neither.
+ * `leaseAt` is the newest row's `at`, or the time of the write with no rows.
+ */
+export type LiveLease = { leaseAt: string; rows: Array<{ id: string; phase: keyof typeof SESSION_STAGE; fallback?: Stage; computer?: string; at?: string }> };
 
 /** The board settings a mapping needs; missing ones take the defaults. */
 type BoardConfig = Pick<PaperclipConfig, "agentId"> & Partial<Pick<PaperclipConfig, "board" | "roles" | "stageLabels" | "statusMap" | "humanUserId" | "personHoldLabels">>;
@@ -164,12 +169,14 @@ export function assigneeFor(cfg: BoardConfig, item: { labels: readonly string[];
   return undefined;
 }
 
-/** The card ids a live lease still holds at `now`; empty once it has lapsed. */
+/** The card ids a live lease still holds at `now`: each row is judged by its own `at`, else by `leaseAt`. */
 export function liveRows(metadata: unknown, now: number, leaseMinutes = 15): Set<string> {
   const lease = (metadata as Record<string, unknown> | null | undefined)?.[LIVE_LEASE_KEY] as Partial<LiveLease> | undefined;
-  const at = Date.parse(String(lease?.leaseAt ?? ""));
-  if (!Number.isFinite(at) || now - at > leaseMinutes * 60_000) return new Set();
-  return new Set((Array.isArray(lease?.rows) ? lease.rows : []).map((r) => (typeof r === "string" ? r : r?.id)).filter((x): x is string => !!x));
+  // An absent or unreadable time parses to NaN, which is never fresh.
+  const fresh = (at: unknown) => now - Date.parse(String(at ?? "")) <= leaseMinutes * 60_000;
+  const rows = Array.isArray(lease?.rows) ? lease.rows : [];
+  const live = rows.filter((r) => fresh((typeof r === "string" ? undefined : r?.at) ?? lease?.leaseAt));
+  return new Set(live.map((r) => (typeof r === "string" ? r : r?.id)).filter((x): x is string => !!x));
 }
 
 /**

@@ -6,6 +6,7 @@
 // the holds, thread notes the comment memory.
 
 import type { WorkEvent, WorkItem } from "../adapters.js";
+import type { PaperclipBucket } from "./board.js";
 import type { PaperclipStage } from "./config.js";
 import type { Duplicate, NoteOpts, PaperclipStepMove, RowContent, CardContent } from "./steps.js";
 import type { SessionEvent, SignoffHold } from "../adapters.js";
@@ -83,7 +84,13 @@ export interface LeasePort {
   readonly recovery: Promise<void>;
   trackSession(event: SessionEvent): void;
   writeLease(): Promise<boolean>;
+  /** Drop a claim once its session starts or ends; true when there was one. */
+  unclaim(id: string): boolean;
   syncAgentStatus(): Promise<void>;
+  /** True when a run of the card's assignee is in flight and this move would cut across it. */
+  runInFlight(id: string, target: PaperclipBucket | "done"): Promise<boolean>;
+  /** True when writing `status` would take the card from another computer's session, or that cannot be read. */
+  refusesStatus(id: string, status: unknown): Promise<boolean>;
 }
 
 /** Thread notes: what the card's comment thread says. */
