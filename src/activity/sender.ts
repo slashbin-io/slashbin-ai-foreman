@@ -1,18 +1,18 @@
 import { closeSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { backoffDelay } from "../backoff.js";
-import { readRecord, type ActivityRecord } from "./line.js";
+import { readRecord, withoutText, type ActivityRecord, type Withheld } from "./line.js";
 import { logsRequest, type SenderReport } from "./otlp.js";
 import { SEGMENT_MAX_AGE_MS, SENT_FILE, segments } from "./queue.js";
 
 /** The sender's limits and waits. Tests shorten them. */
 export const SENDER_LIMITS = Object.freeze({
-  batchBytes: 256 * 1024, dailyBytes: 1_500_000_000, requestMs: 10_000, idleMs: 1_000, reportMs: 60_000,
+  batchBytes: 256 * 1024, dailyBytes: 1_500_000_000, textDailyBytes: 1_000_000_000, requestMs: 10_000, idleMs: 1_000, reportMs: 60_000,
   retry: Object.freeze({ baseMs: 2_000, capMs: 60_000, factor: 2 }), lockStaleMs: 60_000,
 });
 export type SenderLimits = { readonly [K in keyof typeof SENDER_LIMITS]: (typeof SENDER_LIMITS)[K] extends number ? number : (typeof SENDER_LIMITS)[K] };
 
-export interface SenderTarget { readonly dir: string; readonly url: string; readonly headers: Record<string, string>; readonly serviceName: string; readonly instance: string }
+export interface SenderTarget { readonly dir: string; readonly url: string; readonly headers: Record<string, string>; readonly serviceName: string; readonly instance: string; /** Whether text may go out. Off, what is queued goes without it. */ readonly text: boolean }
 
 /** What is already sent, saved after each batch so a restart carries on from it. */
 interface Sent { day: string; bytes: number; offsets: Record<string, number>; dropped: Record<string, number> }
@@ -35,6 +35,7 @@ export class ActivitySender {
   private retryAt = 0;
   private reportAt = 0;
   private limitSaid = false;
+  private textLimitSaid = false;
 
   constructor(private readonly target: SenderTarget, private readonly say: (message: string) => void, private readonly limits: SenderLimits = SENDER_LIMITS) {
     this.sent = this.load();
@@ -53,7 +54,7 @@ export class ActivitySender {
     this.today();
     const next = this.nextBatch();
     if (!next) return false;
-    const body = next.records.length ? logsRequest(this.target.serviceName, next.records) : undefined;
+    const body = next.records.length ? this.bodyOf(next.records) : undefined;
     if (body) {
       if (this.limitReached(Buffer.byteLength(body))) return false;
       const r = await this.post(body);
@@ -72,6 +73,17 @@ export class ActivitySender {
     this.sent.offsets[next.name] = next.end;
     this.save();
     return true;
+  }
+
+  /** The request for these lines: without their text when that is off, or when it would pass the day's share for text. */
+  private bodyOf(records: readonly ActivityRecord[]): string {
+    const request = (why?: Withheld) => logsRequest(this.target.serviceName, why ? records.map((r) => withoutText(r, why)) : records);
+    if (!this.target.text) return request("off");
+    const body = request();
+    if (this.sent.bytes + Buffer.byteLength(body) <= this.limits.textDailyBytes) return body;
+    if (!this.textLimitSaid) this.say("activity: the day's limit for text is reached; steps go on without it until tomorrow (UTC)");
+    this.textLimitSaid = true;
+    return request("daily-limit");
   }
 
   /** The next whole lines not yet sent. Removes each segment that is sent and that nobody writes to any more. */
@@ -111,12 +123,12 @@ export class ActivitySender {
         const start = this.sent.offsets[s.name] ?? 0, path = join(this.target.dir, s.name), left = statSync(path).size - start;
         if (left <= 0) continue;
         behindBytes += left;
-        oldest ??= Date.parse(readRecord(read(path, start, 4096).toString().split("\n")[0]!)?.time ?? "") || undefined;
+        oldest ??= Date.parse(readRecord(read(path, start, this.limits.batchBytes).toString().split("\n")[0]!)?.time ?? "") || undefined;
       } catch { /* dropped meanwhile */ }
     }
     const r: SenderReport = {
       kind: "report", instance: this.target.instance, time: new Date().toISOString(), behindBytes, behindSeconds: oldest ? Math.max(0, Math.round((Date.now() - oldest) / 1000)) : 0,
-      sentTodayBytes: this.sent.bytes, limitReached: this.limitSaid, dropped: this.sent.dropped,
+      sentTodayBytes: this.sent.bytes, limitReached: this.limitSaid, textLimitReached: this.textLimitSaid, dropped: this.sent.dropped,
     };
     await this.post(logsRequest(this.target.serviceName, [r]));
     this.save();
@@ -149,7 +161,7 @@ export class ActivitySender {
   private today(): void {
     const day = new Date().toISOString().slice(0, 10);
     if (this.sent.day === day) return;
-    this.sent.day = day; this.sent.bytes = 0; this.limitSaid = false;
+    this.sent.day = day; this.sent.bytes = 0; this.limitSaid = false; this.textLimitSaid = false;
   }
 
   private drop(reason: string, lines: number): void { this.sent.dropped[reason] = (this.sent.dropped[reason] ?? 0) + lines; }

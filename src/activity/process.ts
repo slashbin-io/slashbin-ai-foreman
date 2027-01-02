@@ -13,7 +13,7 @@ const SENDER_ENV = [
 /** The wait before a sender that died is started again. */
 const RESPAWN: BackoffWindow = Object.freeze({ baseMs: 5_000, capMs: 300_000, factor: 2 });
 
-export interface SenderOptions { readonly dir: string; readonly serviceName: string; readonly instance: string; readonly limits?: Partial<SenderLimits> }
+export interface SenderOptions { readonly dir: string; readonly serviceName: string; readonly instance: string; readonly text?: boolean; readonly limits?: Partial<SenderLimits> }
 
 /** Keeps one sender process running, off the Foreman's own event loop, until stopped. */
 export class SenderProcess {
@@ -52,10 +52,15 @@ export class SenderProcess {
     for (const s of [child.stdin, child.stdout] as unknown as { unref?(): void }[]) s.unref?.();
   }
 
-  /** Close its stdin: it sends what it can for a few seconds and exits on its own. */
+  /**
+   * Close its stdin: it sends what it can for a few seconds and exits on its own. One that may send text is ended at
+   * once instead, since stopping may be how text is turned off: what it had not sent waits for the next, which follows
+   * the setting of then.
+   */
   stop(): void {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    this.child?.stdin?.end();
+    if (this.opts.text) this.child?.kill("SIGKILL");
+    else this.child?.stdin?.end();
   }
 }

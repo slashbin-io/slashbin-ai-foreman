@@ -40,6 +40,8 @@ export interface SpawnOptions {
   extraEnv?: Record<string, string>;
   /** Start the session inside the bubblewrap fence (config `confineSessions`, src/session/confine.ts). */
   confine?: boolean;
+  /** This repo's output may be sent with the step lines (repo `activityText`, src/activity/text.ts). */
+  activityText?: boolean;
 }
 
 /**

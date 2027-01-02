@@ -12,6 +12,7 @@ import { buildSessionEnv, createStreamRedactor, secretValues, type SpawnOptions 
 import { currentActivity } from "../activity/session.js";
 import { StreamOutput } from "../activity/stream.js";
 import { raiseCondition, clearCondition } from "../conditions.js";
+import { sessionText } from "../activity/text.js";
 import { confineBwrap, confineCommand, createSessionHome, removeSessionHome, writeSessionGitConfig } from "./confine.js";
 
 const FOREMAN_OVERRIDES = resolve(
@@ -150,8 +151,7 @@ export async function spawnClaudeWithOptions(
   // With activity on (docs/activity.md) the session prints its tool calls as it makes them. StreamOutput turns them into
   // steps and hands back the text a plain run prints, so the transcript and every reader of stdout are unchanged.
   const activity = currentActivity();
-  const stream = activity && new StreamOutput(activity.source(), opts.maxTurns);
-  if (stream) {
+  if (activity) {
     args.push("--output-format", "stream-json", "--verbose");
   }
 
@@ -197,6 +197,9 @@ export async function spawnClaudeWithOptions(
       return { stdout: "", stderr: message, exitCode: -1, timedOut: false };
     }
   }
+
+  const text = activity && sessionText(opts, sessionHome !== null);
+  const stream = activity && text && new StreamOutput(activity.source(), opts.maxTurns, text);
 
   let transcript: WriteStream | null = null;
   if (opts.transcriptPath) {
@@ -260,7 +263,9 @@ export async function spawnClaudeWithOptions(
     const finish = (r: SpawnResult) => {
       if (finished) return;
       finished = true;
-      activity?.exited(r.exitCode, r.timedOut);
+      const failed = r.timedOut || r.exitCode !== 0;
+      // The whole output: a part cut out of it first could hold half a secret.
+      activity?.exited(r.exitCode, r.timedOut, text?.(failed ? [r.stdout, r.stderr].filter(Boolean).join("\n") : undefined));
       if (sessionHome) {
         const home = sessionHome;
         sessionHome = null;
@@ -402,6 +407,7 @@ export function spawnClaude(
       maxDurationMs: config.maxDurationMs,
       transcriptPath,
       confine: config.confineSessions,
+      activityText: config.activityText,
     },
     logger,
     abortSignal
