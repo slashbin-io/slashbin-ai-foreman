@@ -1,6 +1,7 @@
 // What a `.env`-style file gives a program is known whole, or the file is refused. Every value here is made up.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { parseEnv } from "node:util";
 import { envFileValues } from "../dist/activity/env-file.js";
 import { SecretRemover } from "../dist/activity/secrets.js";
@@ -24,7 +25,7 @@ test("a plain line's value is known, whichever program reads the file", () => {
     "after others": (v) => `A=1\nB="two"\nKEY=${v}\nC=3\n`, "after a byte order mark": (v) => `\ufeffKEY=${v}\n`, "turned off": (v) => `A=1\n# KEY=${v}\n`, "turned off, quoted": (v) => `#export KEY="${v}" # old\n`,
   };
   const SOME = { single: (v) => `KEY='${v}'`, backticks: (v) => `KEY=\`${v}\``, "quoted, before a comment": (v) => `KEY="${v}" # the key\n`, "ended by a mark": (v) => `KEY=${v}#more\nB=${v};more\n`, "in a query": (v) => `KEY=https://example.test/?a=1&key=${v}&b=2\n` };
-  const NOT_PLAIN = { ".envrc": ["backticks", "ended by a mark", "in a query"], ".npmrc": ["single", "backticks", "quoted, before a comment"] };
+  const NOT_PLAIN = { ".envrc": ["spaced", "backticks", "ended by a mark", "in a query"], ".npmrc": ["single", "backticks", "quoted, before a comment"] };
   const out = [];
   for (const file of FILES) for (const v of ["Zq7X", "Zq7XkV9w", "Zq7XkV9wPj3RtM5y"]) for (const [form, line] of Object.entries({ ...LINES, ...SOME })) {
     if (NOT_PLAIN[file]?.includes(form)) { refused(file, line(v)); continue; }
@@ -70,4 +71,29 @@ test("whatever Node itself reads from a file is known, or the file is refused", 
   }
   assert.ok(known > 600, `${known} read`);
   assert.deepEqual(out, []);
+});
+
+test("a command in a shell file refuses the file, and an assignment does not", () => {
+  const WORDS = ["zqkdwmxhrvtj", "'zqkdwmxhrvtj'", '"zqkdwmxhrvtj"', "$zqkdwmxhrvtj", "${zqkdwmxhrvtj}", "'$zqkdwmxhrvtj'"];
+  for (const start of ["", "  ", "export ", "export\t", "\texport  "]) for (const word of WORDS) {
+    for (const space of [" ", "\t", " \t "]) for (const line of [`KEY${space}=${word}`, `KEY=${space}${word}`, `KEY${space}=${space}${word}`, `source${space}=${word}`, `.${space}=${word}`]) refused(".envrc", `A=1\n${start}${line}\n`);
+    for (const name of ["1KEY", "1", "MY.KEY", "MY-KEY", ".", "-", "-KEY"]) refused(".envrc", `${start}${name}=${word}\n`);
+    for (const end of ["", " ", "\t"]) assert.ok(envFileValues(".envrc", `${start}KEY=${word}${end}\n`).includes(word.replace(/['"]/g, "")), `${start}KEY=${word}${end}`);
+  }
+  assert.deepEqual(readable(".envrc", "KEY='$abcdefghijklmnop'\n", "$abcdefghijklmnop"), []);
+});
+
+test("bash runs no command from a shell file that is read, and every value it gets is known", () => {
+  const INSIDE = ["", "zqkdwmxhrvtj", "$zqkdwmxhrvtj", "zqkd wmxh", "zqkd#wmxh", "zqkd;wmxh", "zqkd=wmxh", "~", "{a,b}", "*"], wrong = [];
+  let known = 0;
+  for (const start of ["", " ", "export ", "export\t"]) for (const name of ["KEY", "KEY ", "1KEY", "K.EY", "source ", ". "]) for (const space of ["", " ", "\t"]) for (const q of QUOTES) for (const inside of INSIDE) for (const end of ["", " ", " # note", "#note", " B=2"]) {
+    const content = `${start}${name}=${space}${q}${inside}${q}${end}\n`;
+    let values;
+    try { values = envFileValues(".envrc", content); known++; } catch { continue; }
+    // Restricted, with no program to find: a command let through by mistake can only fail.
+    const ran = spawnSync("/bin/bash", ["--norc", "-r", "-c", `${content}[ $? = 0 ] && printf %s "$KEY"`], { encoding: "utf8", env: { PATH: "/nonexistent" } });
+    if (ran.error || ran.status !== 0 || ran.stderr || (ran.stdout && !values.includes(ran.stdout))) wrong.push([content, ran.stdout, ran.stderr]);
+  }
+  assert.ok(known > 150, `${known} read`);
+  assert.deepEqual(wrong, []);
 });

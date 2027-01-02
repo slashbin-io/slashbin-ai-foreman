@@ -9,6 +9,8 @@ const unknown = (): never => { throw new Error("a settings file holds something 
 /** Any space but a space, a tab and a line feed, any other control character, and what bytes that are no UTF-8 become. */
 const ODD = /[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]/;
 const LINE = /^[ \t]*(?:export[ \t]+)?[\w.-]+[ \t]*=(.*)$/, NPM_LINE = /^[ \t]*[^\s=#;"'`[][^="'`]*=(.*)$/;
+/** In a shell, a space on either side of the `=`, or a name no variable can have, makes the line a command. What a command does is not known. */
+const SHELL_LINE = /^[ \t]*(?:export[ \t]+)?[A-Za-z_]\w*=(?![ \t]+\S)(.*)$/;
 /** One pair of quotes around no other, with at most a comment after it. */
 const QUOTED = /^[ \t]*(["'`])([^"'`]*)\1[ \t]*(?:[ \t]#[^"'`]*)?$/;
 /** A value that is only a name. Some readers keep it as it stands. What others put in its place is no value of this line: it is another line's, or a variable the session was given. */
@@ -25,7 +27,7 @@ export function envFileValues(name: string, content: string): string[] {
       const was = (OFF.exec(line)?.[1] ?? "").trim(), word = was.split(/[ \t]/)[0]!;
       return [was, word].flatMap((v) => [v, v.replace(/^["'`]|["'`]$/g, "")]);
     }
-    const raw = (npm ? NPM_LINE : LINE).exec(line)?.[1] ?? unknown();
+    const raw = (npm ? NPM_LINE : shell ? SHELL_LINE : LINE).exec(line)?.[1] ?? unknown();
     const named = ONLY_A_NAME.exec(raw);
     if (named && !(npm && named[1] === "'")) return [raw, raw.trim(), named[2]!];
     const quoted = QUOTED.exec(raw);
