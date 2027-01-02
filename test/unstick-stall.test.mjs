@@ -615,6 +615,13 @@ test("a card whose release gate the EM answered opens no outcome-gate stall, and
   assert.deepEqual(plan.resolve, [{ issue: 2, cause: "stage-pending-verification" }]);
 });
 
+test("in an open release, answered cards and the signed card waiting only on them open no stage stall", () => {
+  const plan = (answered) => planStageStalls(new Map([[1, "awaitingRelease"], [2, "awaitingRelease"], [3, "awaitingSignoff"]]),
+    new Map([[1, undefined], [2, undefined], [3, undefined]]), new Map(), [], "o/host", false, new Set(), new Set(), new Set(answered)).report.map((r) => r.issue);
+  assert.deepEqual(plan([1, 2]), []);
+  assert.deepEqual(plan([1]), [2, 3], "one unanswered card keeps the release waiting on the EM");
+});
+
 test("a taken gate counts as answered only while the grant state holds the whole repo out of production", () => {
   const entry = (status, grant) => ({ "7:release-gate": { issue: 7, kind: "release-gate", reason: releaseGateReason(["pr approved"], grant), status, attempts: 1, since: APPROVED } });
   const held = JSON.stringify({ granted: false, missing: ["o/r#7 carries no grant"], repoHold: '2026-12-28: "not to production yet [dev only]"', ungrantedEpics: [] });

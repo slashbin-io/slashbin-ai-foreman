@@ -169,7 +169,8 @@ export function gateAnswered(issue: number, unstick: Readonly<Record<string, Uns
  * taken (a build session running, an open feature PR, or a merge awaiting dev verification), which the board cannot show: a building card keeps its
  * `approved` label until its PR is labelled.
  * `held`: approved cards the picker holds on a precondition. `waiting`: cards whose merged release waits on a time still
- * ahead (`releaseWaits`). `answered`: cards whose outcome gate the EM answered (`gateAnswered`). Pure.
+ * ahead (`releaseWaits`). `answered`: cards whose outcome gate the EM answered (`gateAnswered`); in an open
+ * release they stall neither themselves nor the signed cards that wait on them alone. Pure.
  */
 export function planStageStalls(
   stages: ReadonlyMap<number, StageOrDone>,
@@ -208,12 +209,15 @@ export function planStageStalls(
   }
   const groups = new Map<string, StageStallPlan["own"][number]>();
   const building = buildOccupied || [...stages.values()].some((s) => BUILD_STAGES.has(s));
+  // A signed card waits on its release's unsigned ones: when the EM answered every one of those, it waits on that answer too.
+  const unsigned = [...stages].filter(([, s]) => s === "awaitingRelease").map(([n]) => n);
+  const signoffAnswered = unsigned.length > 0 && unsigned.every((n) => answered.has(n));
   for (const [issue, cardStalls] of open) {
     const stage = stages.get(issue);
     const queued = stage === "approved" && (building || held.has(issue));
     const covered = release !== undefined && stage !== undefined && RELEASE_STAGES.has(stage);
     const timed = stage === "releasing" && waiting.has(issue);
-    const ruled = stage === "pendingVerification" && answered.has(issue);
+    const ruled = ((stage === "pendingVerification" || stage === "awaitingRelease") && answered.has(issue)) || (stage === "awaitingSignoff" && signoffAnswered);
     const waits = stage && !queued && !timed && !ruled ? STAGE_STALL_RULES[stage] : undefined;
     const rule = covered ? undefined : waits;
     // A waiting card another stall covers is named on it: its own other stall first, else the release stall.

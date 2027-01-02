@@ -23,6 +23,7 @@ import { memoryRecords, repoRecordOf, seed, recordOf, breakRecords, breakPrRecor
 import { registerPlugin, startPlugins, activeWorkSource, setCodeHost } from "../dist/plugins/registry.js";
 import { githubCodeHost } from "../dist/plugins/github.js";
 import { ForemanRuntime } from "../dist/runtime.js";
+import { releaseGateReason } from "../dist/unstick.js";
 import { withFreshMemory } from "./fresh-memory.mjs";
 import { agentSteps, assertLive, recordActivity } from "./activity-agent.mjs";
 let rt = new ForemanRuntime();
@@ -361,6 +362,29 @@ for (const flag of ["on", "off"]) {
     assert.equal(s.state, "open");
     assert.deepEqual(s.affected, [`${REPO}#8`]);
     assert.equal(await stallOf(8, "release-sign-off"), undefined);
+  });
+
+  test(`flag ${flag}: a sign-off the EM answered is not a stall, and the release stays held`, async () => {
+    setFlag();
+    world(unsignedWorld(), { approve: { exit: 0 }, deploy: DEPLOYED("pass") });
+    const answer = (n, grant) => rt.records.updateIssueRecord(repo, n, (d) => {
+      const reason = releaseGateReason(["pr approved"], JSON.stringify(grant));
+      d.unstick = { ...d.unstick, [`${n}:release-gate`]: { issue: n, kind: "release-gate", reason, status: "invoked", attempts: 1, since: "2026-01-01T00:00:00.000Z" } };
+    });
+    const held = { granted: false, repoHold: "not to production yet" };
+    await run();
+    assert.equal((await stallOf(7, "release-sign-off"))?.state, on ? "open" : undefined);
+    await answer(7, held);
+    await run(2);
+    if (on) assert.deepEqual((await stallOf(7, "release-sign-off")).affected, [`${REPO}#8`], "the unanswered card still stalls");
+    await answer(8, held);
+    assert.equal(await run(3), false);
+    assert.equal((await stallOf(7, "release-sign-off"))?.state, on ? "resolved" : undefined);
+    assert.equal(agentCalls().length, 0, "nothing is approved or deployed");
+    assert.equal(statuses().at(-1).state, "failure", "the sign-off status still fails");
+    await answer(8, { granted: true });
+    await run(4);
+    if (on) assert.deepEqual([(await stallOf(7, "release-sign-off"))?.state, (await stallOf(8, "release-sign-off"))?.state].includes("open"), true, "a granted card must be signed: it stalls again");
   });
 
   test(`flag ${flag}: an unsigned issue that ships dark opens no stall`, async () => {
