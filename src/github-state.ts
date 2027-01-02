@@ -130,6 +130,8 @@ export class GitHubState {
   private activity: Record<string, Record<string, ActivityEntry>> = {};
   private lastRefreshAt = 0;
   /** The last failed refresh — re-thrown, not re-run, for a short while (see ensureFresh). */
+  /** Bulk queries that read at least one repo. */
+  private goodReads = 0;
   private lastFailure: { at: number; err: unknown } | null = null;
   private readonly dirty = new Set<string>();
   /** Repos the bulk query could not resolve. Reads of these throw; no other repo is affected. */
@@ -298,6 +300,7 @@ export class GitHubState {
     if (this.lastFailure && t - this.lastFailure.at < FAILURE_COOLDOWN_MS) return Promise.reject(this.lastFailure.err);
     const run = (async () => {
       let repos = stale ? o.repos : [...this.dirty];
+      const readsBefore = this.goodReads;
       try {
         // A change signal narrows the time-driven refresh to repos that changed (or are due a forced
         // check). A failed refresh bypasses it once, so a repo the gate already spent is not left waiting.
@@ -319,7 +322,7 @@ export class GitHubState {
         this.gateBypass = true;
         // GitHub refused every configured repo at once: one problem, not one per repo. A rate limit is a
         // back-off, announced by its own module.
-        if (repos.length === o.repos.length && !(err instanceof UpstreamBackoffError) && !isUpstreamBlocked("github")) {
+        if (repos.length === o.repos.length && this.goodReads === readsBefore && !(err instanceof UpstreamBackoffError) && !isUpstreamBlocked("github")) {
           raiseCondition("repo-unreadable", "*", err instanceof Error ? err.message : String(err), o.logger);
         }
         throw err;
@@ -414,6 +417,11 @@ export class GitHubState {
     if (blocks.length === 0) return;
 
     const { data, errors } = this.parseGraphql(yield `query { ${blocks.join("\n")} }`);
+    // One repo that reads is proof GitHub has not refused them all, whatever a narrower query after it does.
+    if ([...aliases.keys()].some((alias) => data[alias])) {
+      this.goodReads++;
+      clearCondition("repo-unreadable", "*", o.logger);
+    }
     for (const [alias, { repo, kind }] of aliases) {
       if (this.wroteSince(repo, startSeq)) continue;
       const node = data[alias] as RepoNode | null | undefined;
@@ -429,7 +437,6 @@ export class GitHubState {
         continue;
       }
       this.clearUnreachable(repo);
-      clearCondition("repo-unreadable", "*", o.logger);
       if (kind === "full") {
         yield* this.applyFull(repo, node, startedAt, startSeq);
       } else if (!this.applyDelta(repo, node, startedAt)) {
