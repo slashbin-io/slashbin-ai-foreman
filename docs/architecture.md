@@ -234,6 +234,7 @@ src/
 ├── lifecycle.ts       # The state machine: stages and named moves (docs/lifecycle.md)
 ├── adapters.ts        # Data contract: WorkEvent, WorkSourceAdapter, WorkObserver, records
 ├── work-source.ts     # emit()/advance(): one event → work source + observers
+├── conditions.ts      # Repo-level problems active now: each announced once when it starts and ends
 ├── plugins/           # contract.ts, registry.ts, index.ts (composition root), one file per plugin,
 │                      #   agent-cli.ts (the runner the agent plugins share)
 ├── code-host.ts       # The CodeHost interface and the PR, issue and branch types it speaks in

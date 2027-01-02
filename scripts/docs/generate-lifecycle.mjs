@@ -67,6 +67,7 @@ const EVENTS = {
   promotionStall: "Promotion is stuck (the base branch is ahead of production and nothing is marked ready), or cleared.",
   repoNotice: "A repo-level fact observers hear once, such as a review-only repo whose rulesets do not require the review status; it belongs to no card.",
   backoff: "A daemon-wide pause on an upstream (GitHub rate limit, Claude session limit) began or ended.",
+  condition: "A repo-level problem started or ended, once each: a repo that cannot be read, a failed lane pass, an agent's checkout behind its branch, a session that could not start.",
   snapshot: "After each pass: every open item's stage as the work source sees it, so a plugin can heal drift.",
 };
 

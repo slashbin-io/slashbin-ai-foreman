@@ -11,6 +11,7 @@ import { SESSION_SECRET_GATE, sessionSettings } from "./secret-gate.js";
 import { buildSessionEnv, createStreamRedactor, secretValues, type SpawnOptions } from "./env.js";
 import { currentActivity } from "../activity/session.js";
 import { StreamOutput } from "../activity/stream.js";
+import { raiseCondition, clearCondition } from "../conditions.js";
 import { confineBwrap, confineCommand, createSessionHome, removeSessionHome, writeSessionGitConfig } from "./confine.js";
 
 const FOREMAN_OVERRIDES = resolve(
@@ -192,6 +193,7 @@ export async function spawnClaudeWithOptions(
       if (sessionHome) await removeSessionHome(sessionHome).catch(() => {});
       const message = `Confined session could not start: ${err instanceof Error ? err.message : String(err)}`;
       logger.error(message);
+      raiseCondition("session-not-started", "sessions", redactAll(message, secretValues(opts.sessionEnv ?? [])), logger);
       return { stdout: "", stderr: message, exitCode: -1, timedOut: false };
     }
   }
@@ -300,10 +302,24 @@ export async function spawnClaudeWithOptions(
       abortSignal.addEventListener("abort", onAbort, { once: true });
     }
 
-    child = spawn(launch.bin, launch.args, {
-      cwd: opts.cwd,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
+    // Whether the agent started (src/conditions.ts). Unfenced, the spawn says so. Fenced, the spawn is only the
+    // fence's: the agent started once it printed, or ended in any way but the fence's own refusal.
+    const notStarted = (why: string) => raiseCondition("session-not-started", "sessions", redactAll(why.trim(), secrets), logger);
+    const started = () => clearCondition("session-not-started", "sessions", logger);
+    let spawned = false;
+    try {
+      child = spawn(launch.bin, launch.args, {
+        cwd: opts.cwd,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err) {
+      notStarted(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+    child.on("spawn", () => {
+      spawned = true;
+      if (!opts.confine) started();
     });
 
     // The prompt goes in on stdin, never argv: one argv string over 128 KB
@@ -316,6 +332,7 @@ export async function spawnClaudeWithOptions(
 
     const onStdout = (text: string) => {
       stdout += text;
+      if (text && opts.confine) started();
       transcript?.write(outRedactor.push(text));
     };
     child.stdout?.on("data", (data: Buffer) => onStdout(stream ? stream.push(data) : data.toString()));
@@ -335,6 +352,7 @@ export async function spawnClaudeWithOptions(
     child.on("error", (err) => {
       clearTimeout(timeout);
       if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+      if (!spawned) notStarted(err.message);
       finish({ stdout, stderr: err.message, exitCode: -1, timedOut: false });
     });
 
@@ -343,6 +361,11 @@ export async function spawnClaudeWithOptions(
       if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
       child = null;
       if (stream) onStdout(stream.end());
+      if (opts.confine && spawned) {
+        const said = stderr.split("\n").filter((l) => l.trim());
+        if (code !== 0 && !stdout && said.length > 0 && said.every((l) => l.startsWith("bwrap:"))) notStarted(stderr);
+        else started();
+      }
       finish({ stdout, stderr, exitCode: code, timedOut });
     });
   });

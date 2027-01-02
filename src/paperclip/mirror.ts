@@ -250,6 +250,8 @@ export class PaperclipMirror implements WorkObserver {
       case "progress": return;
       // No card carries a repo-level notice; the daemon logs it.
       case "repoNotice": return;
+      // A problem with a repo or the Foreman itself, not with a card.
+      case "condition": return;
       default: {
         const never: never = event;
         return never;

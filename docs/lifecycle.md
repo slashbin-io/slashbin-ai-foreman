@@ -292,6 +292,7 @@ The full `WorkEvent` contract (`src/adapters.ts`). Only `transition` and `progre
 | `session` | A session (implement, revise, review, verify, qa, qaReport, prodVerify, em) started, changed hands or ended, with the items it held. |
 | `reviewProgress` | A running Tech Lead review reached a new stage (reading, depth check, final check): every milestone so far, at most once per stage. |
 | `waiting` | Items the Foreman is holding, and on what (an occupied branch, a back-off). |
+| `condition` | A repo-level problem started or ended, once each: a repo that cannot be read, a failed lane pass, an agent's checkout behind its branch, a session that could not start. |
 | `release` | A release PR opened, merged or closed, or a release waiting until a time the SRE named, with the items it carries. |
 | `promotionStall` | Promotion is stuck (the base branch is ahead of production and nothing is marked ready), or cleared. |
 | `repoNotice` | A repo-level fact observers hear once, such as a review-only repo whose rulesets do not require the review status; it belongs to no card. |

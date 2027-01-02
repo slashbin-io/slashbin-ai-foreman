@@ -3,6 +3,7 @@ import type { Logger } from "./logger.js";
 import type { Stage, StageOrDone, Transition } from "./lifecycle.js";
 import type { ReviewMilestone } from "./review-progress.js";
 import type { UnstickKind } from "./unstick.js";
+import type { Condition } from "./conditions.js";
 
 /**
  * One unit of work a source hands to the pipeline. Deliberately minimal: the
@@ -302,6 +303,8 @@ export type WorkEvent =
    * the reason it waits. An item missing from a later set has stopped waiting.
    */
   | { readonly kind: "waiting"; readonly repo: string; readonly items: ReadonlyArray<WaitingItem> }
+  /** A repo-level problem started (`active`, with its `reason`) or ended. Belongs to no card (src/conditions.ts). */
+  | { readonly kind: "condition"; readonly condition: Condition; readonly subject: string; readonly active: boolean; readonly reason?: string }
   /** A release PR (base → production) opened, merged or closed for these items. */
   | { readonly kind: "release"; readonly release: ReleaseEvent }
   /** Promotion on `repo` is stalled for `detail`, or no longer stalled (null). */
