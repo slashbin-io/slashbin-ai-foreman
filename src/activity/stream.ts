@@ -1,5 +1,6 @@
 import { StringDecoder } from "node:string_decoder";
 import type { StepSource } from "./session.js";
+import type { TextPolicy } from "./text.js";
 
 type Block = { type?: unknown; id?: unknown; name?: unknown; tool_use_id?: unknown; is_error?: unknown; content?: unknown };
 type StreamEvent = { type: string; subtype?: unknown; result?: unknown; errors?: unknown; message?: { content?: unknown } };
@@ -10,6 +11,10 @@ function outputBytes(content: unknown): number {
   if (!Array.isArray(content)) return 0;
   return content.reduce<number>((n, c: { text?: unknown }) => n + Buffer.byteLength(typeof c?.text === "string" ? c.text : JSON.stringify(c) ?? ""), 0);
 }
+
+/** The text parts of what a tool returned. */
+const textOf = (content: unknown): string =>
+  typeof content === "string" ? content : Array.isArray(content) ? content.flatMap((c: { text?: unknown }) => (typeof c?.text === "string" ? [c.text] : [])).join("\n") : "";
 
 const firstText = (content: unknown): string =>
   typeof content === "string" ? content : Array.isArray(content) && typeof content[0]?.text === "string" ? content[0].text : "";
@@ -30,7 +35,7 @@ export class StreamOutput {
   private readonly decoder = new StringDecoder("utf8");
   private partial: string[] = [];
   private result: StreamEvent | undefined;
-  constructor(private readonly steps: StepSource, private readonly maxTurns: number) {}
+  constructor(private readonly steps: StepSource, private readonly maxTurns: number, private readonly text: TextPolicy) {}
 
   /** Takes a chunk of stdout; returns the text in it that is not part of the stream. */
   push(data: Buffer): string {
@@ -68,8 +73,11 @@ export class StreamOutput {
     if (b?.type === "tool_use" && typeof b.id === "string") this.steps.started(b.id, b.name);
     else if (b?.type === "tool_result" && typeof b.tool_use_id === "string") {
       const ok = b.is_error !== true;
-      const code = this.steps.toolOf(b.tool_use_id) !== "Bash" ? undefined : ok ? 0 : /^Exit code (\d{1,3})\b/.exec(firstText(b.content))?.[1];
-      this.steps.finished(b.tool_use_id, { ok, bytes: outputBytes(b.content), ...(code !== undefined ? { exit: Number(code) } : {}) });
+      const tool = this.steps.toolOf(b.tool_use_id);
+      // What a command printed, and why a tool failed. A file's content is never sent, nor what an outside tool server answered.
+      const printed = tool === "Bash" || (!ok && tool !== undefined && tool !== "mcp" && tool !== "other");
+      const code = tool !== "Bash" ? undefined : ok ? 0 : /^Exit code (\d{1,3})\b/.exec(firstText(b.content))?.[1];
+      this.steps.finished(b.tool_use_id, { ok, bytes: outputBytes(b.content), ...(code !== undefined ? { exit: Number(code) } : {}) }, this.text(printed ? textOf(b.content) : undefined));
     }
   }
 }

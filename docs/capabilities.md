@@ -54,7 +54,7 @@ Exports one trace per agent session, and optionally one line per step, to an Ope
 
 - **Roles:** `observer`
 - **On when:** `otel.enabled`
-- **Config:** `otel.enabled`, `otel.serviceName`, `otel.activity`
+- **Config:** `otel.enabled`, `otel.serviceName`, `otel.activity`, `otel.text`
 - **Env:** `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS`
 - **When off:** Nothing is exported and no OTEL_* variable is read; the lifecycle is unchanged.
 

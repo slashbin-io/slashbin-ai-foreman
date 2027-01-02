@@ -51,6 +51,8 @@ Environment=FOREMAN_STALL_CLOCK=1
 #   TECHLEAD_GITHUB_KEY    review on, or sync PRs merged automatically
 #   SRE_GITHUB_KEY         srePath set
 #   EM_GITHUB_TOKEN        unstick stage
+#   OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS   otel.activity on (docs/activity.md). A wrapper that
+#     refuses to start without a name it was told to inject needs both set first.
 
 KillSignal=SIGTERM
 

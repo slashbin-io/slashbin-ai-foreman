@@ -58,11 +58,13 @@ export interface LineOwner {
 
 export type LostReason = "queue-full" | "write-failed";
 
+interface LineText { readonly text?: string; readonly cut?: number; readonly withheld?: Withheld }
+
 /** A line in the local queue. */
 export type ActivityRecord =
-  | ({ readonly kind: "start" } & LineOwner)
-  | ({ readonly kind: "step" } & LineOwner & StepFields)
-  | ({ readonly kind: "end" } & LineOwner & {
+  | ({ readonly kind: "start" } & LineOwner & LineText)
+  | ({ readonly kind: "step" } & LineOwner & StepFields & LineText)
+  | ({ readonly kind: "end" } & LineOwner & LineText & {
       readonly steps: number; readonly covered: boolean; readonly missed: number; readonly ms: number;
       readonly exit?: number; readonly timedOut?: boolean;
     })
@@ -99,6 +101,18 @@ function stepFields(o: Raw): StepFields | undefined {
   });
 }
 
+/** The text of a queue line. Never read from a line an agent prints: only the Foreman's own check can let text go. */
+function textFields(o: Raw): LineText {
+  if (typeof o.text === "string" && o.text.length <= MAX_TEXT) return defined({ text: o.text, cut: count(o.cut) });
+  return { withheld: WITHHELD.find((w) => w === o.withheld) ?? "off" };
+}
+
+/** The same line without its text. */
+export function withoutText<T extends ActivityRecord>(r: T, why: Withheld): T {
+  if (!("text" in r) || r.text === undefined) return r;
+  return { ...defined({ ...r, text: undefined, cut: undefined }), withheld: why };
+}
+
 /** An agent's `AGENT_ACTIVITY {json}` line. Undefined when it is not version 1 or not readable. */
 export function parseActivityLine(line: string): StepFields | undefined {
   if (line.length > MAX_LINE || !line.startsWith(ACTIVITY_PREFIX)) return undefined;
@@ -120,14 +134,15 @@ export function readRecord(line: string): ActivityRecord | undefined {
   const cards = Array.isArray(o.cards) ? o.cards.map(count) : undefined;
   if (!session || !seq || !phase || !repo || !cards || cards.length > 200 || cards.includes(undefined)) return undefined;
   const owner: LineOwner = defined({ instance, session, seq, time: at, phase, repo, cards: cards as number[], pr: count(o.pr) });
-  if (o.kind === "start") return { kind: "start", ...owner };
+  const text = textFields(o);
+  if (o.kind === "start") return { kind: "start", ...owner, ...text };
   if (o.kind === "step") {
     const s = stepFields(o);
-    return s && { kind: "step", ...owner, ...s };
+    return s && { kind: "step", ...owner, ...s, ...text };
   }
   const steps = count(o.steps), missed = count(o.missed), ms = count(o.ms), covered = bool(o.covered);
   if (o.kind !== "end" || steps === undefined || missed === undefined || ms === undefined || covered === undefined) return undefined;
-  return defined({ kind: "end" as const, ...owner, steps, covered, missed, ms, exit: code(o.exit), timedOut: bool(o.timedOut) });
+  return defined({ kind: "end" as const, ...owner, ...text, steps, covered, missed, ms, exit: code(o.exit), timedOut: bool(o.timedOut) });
 }
 
 /**

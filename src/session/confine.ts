@@ -101,6 +101,9 @@ function which(bin: string): string | null {
   return null;
 }
 
+/** The CLI's own sign-in: the one file of the host home a fenced session can read. */
+export const cliCredentialsPath = (hostHome: string = homedir()): string => join(hostHome, ".claude", ".credentials.json");
+
 /**
  * The bubblewrap command that starts `bin args` fenced. Throws when `home` is not a plain folder (missing,
  * a file, or a link): a session that could point its home elsewhere would be handed that place, writable. Also
@@ -138,7 +141,7 @@ export function confineCommand(bin: string, args: string[], opts: ConfineOptions
   // The scratch home at the host home's path; the sign-in carried in read-only, so a session can use it and
   // cannot change or truncate the file every session shares.
   out.push("--bind", real(home), hostHome, "--dir", join(hostHome, ".claude"));
-  const credentials = join(hostHome, ".claude", ".credentials.json");
+  const credentials = cliCredentialsPath(hostHome);
   if (existsSync(credentials)) out.push("--ro-bind", credentials, credentials);
 
   // The agent binary at the path it is started by and at its real path (a versioned install is a link into
