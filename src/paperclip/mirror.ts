@@ -262,6 +262,9 @@ export class PaperclipMirror implements WorkObserver {
     const step = PAPERCLIP_STEPS.claim;
     const id = await this.resolve(item, step.stage);
     if (!id) return;
+    // On the lease before it is in progress, so another computer never takes it (Foreman #586).
+    await this.lease.recovery;
+    await this.lease.claim(id);
     await this.move(id, step.stage);
     // A second claim before any state change is the same work, retried after a
     // failed attempt: say so once, rather than "picked up" twice.

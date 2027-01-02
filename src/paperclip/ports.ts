@@ -84,6 +84,8 @@ export interface LeasePort {
   readonly recovery: Promise<void>;
   trackSession(event: SessionEvent): void;
   writeLease(): Promise<boolean>;
+  /** Drop a claim once its session starts or ends; true when there was one. */
+  unclaim(id: string): boolean;
   syncAgentStatus(): Promise<void>;
   /** True when a run of the card's assignee is in flight and this move would cut across it. */
   runInFlight(id: string, target: PaperclipBucket | "done"): Promise<boolean>;

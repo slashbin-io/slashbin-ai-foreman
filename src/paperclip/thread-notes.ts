@@ -67,7 +67,7 @@ export class ThreadNotes {
     private readonly env: PaperclipEnv,
     private readonly index: Pick<IndexPort, "resolve" | "rowState" | "write">,
     private readonly placement: Pick<PlacementPort, "move" | "clearBlock" | "rowStage">,
-    private readonly lease: Pick<LeasePort, "recovery" | "trackSession" | "writeLease" | "syncAgentStatus">,
+    private readonly lease: Pick<LeasePort, "recovery" | "trackSession" | "writeLease" | "unclaim" | "syncAgentStatus">,
     private readonly holds: Holds,
     /** Identity keys whose current claim repeats one that did not finish (the mirror's claims). */
     private readonly retrying: ReadonlySet<string>,
@@ -94,6 +94,8 @@ export class ThreadNotes {
       if (event.cardHeld?.includes(item.issueNumber)) continue;
       const id = await this.index.resolve(item, false);
       if (!id) continue;
+      // The session takes over from the claim; one that never started ends the claim.
+      if (this.lease.unclaim(id)) leaseChanged = true;
       if (phase === "qa") {
         // The QA gate runs inside the verify session that holds the card: its start re-places that hold at
         // `qaReviewing` (the seat the board gives QA); its end changes nothing, the verify session's end

@@ -1,4 +1,4 @@
-// The session lease: which cards a live session holds, and the proof of it on
+// The session lease: which cards a live session holds or the build has claimed, and the proof of it on
 // the Foreman agent's metadata. While any session runs the agent's metadata
 // carries a lease naming the cards it holds, renewed every few minutes; a sync
 // reading the board defers to it, and on start the lease returns any card a dead
@@ -18,6 +18,11 @@ import type { Holds, PaperclipStepMove } from "./steps.js";
 export class SessionLease {
   /** Task id → the live sessions holding it: how many, the phase of the first, and the stage a state reported meanwhile asks for. */
   readonly holds: Holds = new Map();
+  /**
+   * Cards the build claimed whose session has not started: the claim puts a card
+   * in progress first, so its row is on the lease from the claim on.
+   */
+  private readonly claims = new Set<string>();
   /** Running sessions, by repo + phase + items. */
   private readonly sessions = new Map<string, { event: SessionEvent; since: Date }>();
   /** The agent status last written, so an unchanged one is never re-sent. */
@@ -50,6 +55,22 @@ export class SessionLease {
       .map((row) => ({ row, live: liveRows({ [LIVE_LEASE_KEY]: { leaseAt, rows: [row] } }, Date.now(), this.env.cfg.liveLeaseMinutes).size > 0 }));
   }
 
+  /** Put a claimed card on the lease; call it before the card is moved. */
+  claim(id: string): Promise<boolean> {
+    this.claims.add(id);
+    return this.writeLease();
+  }
+
+  /** A claim's session started or ended; true when the card was still only claimed. */
+  unclaim(id: string): boolean {
+    return this.claims.delete(id);
+  }
+
+  /** Whether this process holds or has claimed the card. */
+  private mine(id: string): boolean {
+    return this.holds.has(id) || this.claims.has(id);
+  }
+
   /**
    * True when writing `status` on card `id` would take it from another
    * computer's session: this process does not hold it, the status takes it out
@@ -58,7 +79,7 @@ export class SessionLease {
    * not asked: another Foreman can have taken it since.
    */
   async refusesStatus(id: string, status: unknown): Promise<boolean> {
-    if (!this.env.cfg.agentId || this.holds.has(id) || typeof status !== "string") return false;
+    if (!this.env.cfg.agentId || this.mine(id) || typeof status !== "string") return false;
     if ((["in_progress", "done", "cancelled"] as const).some((b) => this.env.statusName(b) === status)) return false;
     const agent = await this.env.safeCall("read agent", () => this.env.client.getAgent(this.env.cfg.agentId!));
     if (!agent.ok) return true;
@@ -80,7 +101,7 @@ export class SessionLease {
 
   /** Renew the lease while any session holds a card. */
   renew(): void {
-    if (this.holds.size) void this.writeLease();
+    if (this.holds.size || this.claims.size) void this.writeLease();
   }
 
   /** Record a session start, hand-off or end for the agent's status. */
@@ -118,15 +139,15 @@ export class SessionLease {
 
   /** Put a gone session's card back in its stage; false when that could not be done and is to be tried again. */
   private async returnCard(r: LiveLease["rows"][number]): Promise<boolean> {
-    if (this.holds.has(r.id) || !(r.phase in SESSION_FALLBACK_STAGE)) return true;
+    if (this.mine(r.id) || !(r.phase in SESSION_FALLBACK_STAGE)) return true;
     const row = await this.env.safeCall("read task", () => this.env.client.getIssue(r.id), r.id);
     if (!row.ok) return false;
-    if (row.value?.status !== this.env.statusName("in_progress") || this.holds.has(r.id)) return true;
+    if (row.value?.status !== this.env.statusName("in_progress") || this.mine(r.id)) return true;
     return this.move(r.id, r.fallback ?? SESSION_FALLBACK_STAGE[r.phase]);
   }
 
   /**
-   * The lease: the cards held right now, stamped now, and other computers' rows
+   * The lease: the cards held or claimed right now, stamped now, and other computers' rows
    * as they are, `at` included. This process's row replaces any other for its
    * card. A row for a `handled` card is dropped if it is still lapsed at this
    * write: one renewed since it was read stays. Paperclip replaces the whole
@@ -143,9 +164,14 @@ export class SessionLease {
     const config = this.agentMetadata?.[CONFIG_KEY];
     this.agentMetadata = config === undefined ? rest : { ...rest, [CONFIG_KEY]: config };
     const now = new Date().toISOString();
+    type Row = LiveLease["rows"][number];
+    const mine: Array<[string, Pick<Row, "phase" | "fallback">]> = [
+      ...this.holds,
+      ...[...this.claims].filter((id) => !this.holds.has(id)).map((id): [string, Pick<Row, "phase">] => [id, { phase: "implement" }]),
+    ];
     const rows: LiveLease["rows"] = [
-      ...this.others(old).filter((o) => !this.holds.has(o.row.id) && (o.live || !handled.has(o.row.id))).map((o) => o.row),
-      ...[...this.holds].map(([id, h]) => ({ id, phase: h.phase, ...(h.fallback ? { fallback: h.fallback } : {}), computer: this.computer, at: now })),
+      ...this.others(old).filter((o) => !this.mine(o.row.id) && (o.live || !handled.has(o.row.id))).map((o) => o.row),
+      ...mine.map(([id, h]) => ({ id, phase: h.phase, ...(h.fallback ? { fallback: h.fallback } : {}), computer: this.computer, at: now })),
     ];
     const lease: LiveLease = { leaseAt: rows.map((r) => r.at ?? "").sort().at(-1) || now, rows };
     const r = await this.env.safeCall("update agent", () =>

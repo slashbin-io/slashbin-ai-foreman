@@ -532,7 +532,8 @@ While any session runs, the Foreman's agent carries a lease in its metadata
 (\`foremanLive\`: \`leaseAt\` and one row per held task, each with the \`computer\` (host name)
 of the Foreman holding it and \`at\`, when that Foreman last renewed it; renewed every few
 minutes). A row is void \`liveLeaseMinutes\` after its \`at\`. Foremen on several computers share
-the one lease, and each writes its own rows and keeps the others' as they are:
+the one lease, and each writes its own rows and keeps the others' as they are. A task the
+build claims gets its row before it is moved, so the row covers it until its session starts:
 
 - A Foreman that starts returns the tasks its own computer's rows name to their stages (a
   process that died mid-session left them). A row with no \`computer\` counts as its own.

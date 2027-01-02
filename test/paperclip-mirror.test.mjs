@@ -248,7 +248,7 @@ test("a row the sync gave a board user: the claim takes it, clearing the user", 
 
 test("a rejected update is logged once with Paperclip's reason, the note still posts, and it is not an outage", async () => {
   const fake = fakePaperclip([{ id: "synced", title: "t", status: "todo", description: "source: example/r#7" }]);
-  const reject = { fetch: async (url, init = {}) => (init.method === "PATCH"
+  const reject = { fetch: async (url, init = {}) => (init.method === "PATCH" && url.includes("/api/issues/")
     ? new Response(JSON.stringify({ error: "nope" }), { status: 422 }) : fake.fetch(url, init)) };
   const { mirror, log } = mirrorOn(reject);
   await mirror.onClaim(item, repoConfig, logger());
@@ -685,6 +685,37 @@ test("a session's card is on the lease before it is moved into the session's sta
   assert.deepEqual(seen[0], ["r7"]);
 });
 
+test("a claimed card is on the lease before it is in progress, and another computer leaves it until its session starts", async () => {
+  const base = fakePaperclip([row("r7", 7, { status: "todo" })]);
+  const seen = [];
+  const fake = { ...base, fetch: async (url, init = {}) => {
+    if (init.method === "PATCH" && new URL(url).pathname === "/api/issues/r7") seen.push((base.agent.metadata?.foremanLive?.rows ?? []).map((r) => r.id));
+    return base.fetch(url, init);
+  } };
+  const { mirror } = mirrorOn(fake, TEAM);
+  const { mirror: other } = mirrorOn(fake, TEAM);
+  other.lease.computer = "other-computer";
+  await mirror.onClaim(item, repoConfig, logger());
+  assert.deepEqual(seen[0], ["r7"], "the row is written first");
+  await other.onState(item, "new", "queued", repoConfig, logger());
+  assert.equal(base.rows[0].status, "in_progress", "claimed, not yet started");
+  await mirror.onSession({ phase: "implement", status: "started", repo: "example/r", items: [item] }, logger());
+  await other.onState(item, "new", "queued", repoConfig, logger());
+  assert.equal(base.rows[0].status, "in_progress", "running");
+  assert.deepEqual(leased(base), ["r7"]);
+  await mirror.onSession({ phase: "implement", status: "failed", repo: "example/r", items: [item] }, logger());
+  assert.deepEqual(leased(base), []);
+});
+
+test("a claim whose session never started leaves the lease when it ends", async () => {
+  const fake = fakePaperclip([row("r7", 7, { status: "todo" })]);
+  const { mirror } = mirrorOn(fake, TEAM);
+  await mirror.onClaim(item, repoConfig, logger());
+  assert.deepEqual(leased(fake), ["r7"]);
+  await mirror.onSession({ phase: "implement", status: "failed", repo: "example/r", items: [item] }, logger());
+  assert.deepEqual(leased(fake), []);
+});
+
 test("no labels endpoint: the status still moves, and the failure is logged once", async () => {
   const base = fakePaperclip([row("r7", 7, { status: "todo" })]);
   const fake = { ...base, fetch: async (url, init) => (new URL(url).pathname.endsWith("/labels")
@@ -1001,7 +1032,7 @@ test("unblock: leaves a card that is not Blocked alone", async () => {
 test("a 401 that echoes the Paperclip key is logged with the key redacted (EM#512)", async () => {
   const KEY = "pcak_test_0123456789";
   const fake = fakePaperclip([{ id: "synced", title: "t", status: "todo", description: "source: example/r#7" }]);
-  const refuse = async (url, init = {}) => (init.method === "PATCH"
+  const refuse = async (url, init = {}) => (init.method === "PATCH" && url.includes("/api/issues/")
     ? new Response(JSON.stringify({ error: `key ${KEY} is not valid` }), { status: 401 }) : fake.fetch(url, init));
   const cfg = { enabled: true, url: "http://pc.test", companyId: CID, agentId: AGENT, agentName: "Foreman",
     identityKeyFormat: "source: {repo}#{N}", comments: { enabled: false }, apiKey: KEY };
