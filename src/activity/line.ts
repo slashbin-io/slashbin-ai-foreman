@@ -1,3 +1,5 @@
+import type { LogLevel } from "../logger.js";
+
 /**
  * The one definition of an activity line (docs/activity.md): what an agent prints, what the Foreman queues, and the
  * only fields that may leave the machine. Every reader rebuilds a line from these fields, so text that is not one of
@@ -26,7 +28,7 @@ export type StepState = "started" | "finished";
 /** Why a line carries no text. */
 export const WITHHELD = [
   "off", "not-a-build-session", "not-fenced", "repo-not-marked", "secrets-unknown", "secret-shape", "too-large", "daily-limit",
-  "not-command-output", "no-output-yet",
+  "not-command-output", "no-output-yet", "unknown-wording",
 ] as const;
 export type Withheld = (typeof WITHHELD)[number];
 /** What a step printed, after src/activity/secrets.ts let it go (`cut` = characters left off its start), or why it is not here. */
@@ -68,6 +70,9 @@ export type ActivityRecord =
       readonly steps: number; readonly covered: boolean; readonly missed: number; readonly ms: number;
       readonly exit?: number; readonly timedOut?: boolean;
     })
+  | ({ readonly kind: "log"; readonly instance: string; readonly time: string; readonly level: LogLevel; readonly cards: readonly number[] } & LineText & {
+      readonly repo?: string; readonly phase?: string; readonly lane?: string;
+    })
   | { readonly kind: "lost"; readonly instance: string; readonly time: string; readonly lines: number; readonly reason: LostReason };
 
 type Raw = Record<string, unknown>;
@@ -77,6 +82,8 @@ const bool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : 
 const time = (v: unknown): string | undefined =>
   typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/.test(v) && !Number.isNaN(Date.parse(v)) ? new Date(v).toISOString() : undefined;
 const match = (v: unknown, re: RegExp): string | undefined => (typeof v === "string" && re.test(v) ? v : undefined);
+const LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
+const PHASE = /^[\w:.-]{1,64}$/, REPO = /^[\w.-]{1,64}\/[\w.-]{1,100}$/;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 /** Drops the undefined fields, so an unknown value is absent and never a null. */
@@ -107,9 +114,9 @@ function textFields(o: Raw): LineText {
   return { withheld: WITHHELD.find((w) => w === o.withheld) ?? "off" };
 }
 
-/** The same line without its text. */
+/** The same line without its text. The service log's wording is not session text, so turning that off keeps it. */
 export function withoutText<T extends ActivityRecord>(r: T, why: Withheld): T {
-  if (!("text" in r) || r.text === undefined) return r;
+  if (!("text" in r) || r.text === undefined || (r.kind === "log" && why === "off")) return r;
   return { ...defined({ ...r, text: undefined, cut: undefined }), withheld: why };
 }
 
@@ -130,11 +137,16 @@ export function readRecord(line: string): ActivityRecord | undefined {
     const lines = count(o.lines);
     return lines !== undefined && (o.reason === "queue-full" || o.reason === "write-failed") ? { kind: "lost", instance, time: at, lines, reason: o.reason } : undefined;
   }
-  const session = match(o.session, UUID), seq = count(o.seq), phase = match(o.phase, /^[\w:.-]{1,64}$/), repo = match(o.repo, /^[\w.-]{1,64}\/[\w.-]{1,100}$/);
+  const session = match(o.session, UUID), seq = count(o.seq), phase = match(o.phase, PHASE), repo = match(o.repo, REPO);
   const cards = Array.isArray(o.cards) ? o.cards.map(count) : undefined;
-  if (!session || !seq || !phase || !repo || !cards || cards.length > 200 || cards.includes(undefined)) return undefined;
-  const owner: LineOwner = defined({ instance, session, seq, time: at, phase, repo, cards: cards as number[], pr: count(o.pr) });
+  if (!cards || cards.length > 200 || cards.includes(undefined)) return undefined;
   const text = textFields(o);
+  if (o.kind === "log") {
+    const level = LEVELS.find((l) => l === o.level);
+    return level && defined({ kind: "log" as const, instance, time: at, level, cards: cards as number[], repo, phase, lane: match(o.lane, PHASE), ...text });
+  }
+  if (!session || !seq || !phase || !repo) return undefined;
+  const owner: LineOwner = defined({ instance, session, seq, time: at, phase, repo, cards: cards as number[], pr: count(o.pr) });
   if (o.kind === "start") return { kind: "start", ...owner, ...text };
   if (o.kind === "step") {
     const s = stepFields(o);

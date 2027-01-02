@@ -43,11 +43,11 @@ the output the Foreman reads results from.
 ## What is sent
 
 Each line is one log record with a fixed body and these attributes. Nothing else is sent: no prompt, command,
-path, output or message text, unless you turn on [text](#text).
+path, output or message text, unless you turn on [text](#text). The Foreman's own log is a [separate switch](#service-log).
 
 | Attribute | On | Meaning |
 |---|---|---|
-| `foreman.activity` | all | `start`, `step`, `end`, `lost`, `report` |
+| `foreman.activity` | all | `start`, `step`, `end`, `lost`, `report`, and `log` with the [service log](#service-log) on |
 | `foreman.instance` | all | One run of the Foreman; it changes on a restart. On a `report`, the run whose sender wrote it |
 | `foreman.session`, `foreman.seq` | `start`, `step`, `end` | The session, and the line's number in it. A missing number is a missing line; a repeated one is a duplicate |
 | `foreman.phase`, `foreman.repo`, `foreman.items`, `foreman.pr` | `start`, `step`, `end` | What the session is about. On `implement`, the items are the candidates it was given, and there is no PR yet |
@@ -126,6 +126,27 @@ other way). Mark only repos whose output you would let everyone who can read the
 
 **Turning text off** (`otel.text` or `otel.activity`, by a reload or a restart) ends the sender at once, so no request
 begun after it carries text. Steps already queued go out without theirs, and the batch under way may be sent twice.
+
+## Service log
+
+Off by default. With `otel.serviceLog` on, each line the Foreman prints to its own log is sent too, as the wording in its
+source code:
+
+```json
+{ "otel": { "enabled": true, "activity": true, "serviceLog": true } }
+```
+
+`could not read /srv/app/x.json` goes out as `could not read …`. The build lists every wording in the source, and a line is
+sent as the one it matches. Each part that varied becomes `…`, unless it is a number of up to seven digits or the name of a
+repo in `repos`. So nothing a line quotes, such as an error, a path, a branch or a title, can be in it. It does not need
+`otel.text`. Turned off by a reload, no later line is queued; those already queued still go out.
+
+| Attribute | Meaning |
+|---|---|
+| `foreman.activity` | `log` |
+| `foreman.level` | `debug`, `info`, `warn` or `error`; also the record's severity. What `logLevel` leaves out of the log is not sent |
+| `foreman.repo`, `foreman.phase`, `foreman.lane`, `foreman.items` | What the line is about, when it says |
+| `foreman.text`, `foreman.text.withheld` | `sent`, or `withheld` with `unknown-wording`: the line matched no wording, for example one a command printed. The full line is in the daemon log |
 
 ## How it is sent
 

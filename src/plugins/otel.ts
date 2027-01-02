@@ -9,10 +9,12 @@ import { endpointProblem, logsEndpoint } from "../activity/otlp.js";
 import { SenderProcess, type SenderOptions } from "../activity/process.js";
 import { ActivityQueue, setActivityQueue } from "../activity/queue.js";
 import { INSTANCE } from "../activity/session.js";
+import { serviceLogTap } from "../activity/service-log.js";
 import { setTextOn } from "../activity/text.js";
+import { builtWording } from "../activity/wording.js";
 import { stateDir } from "../state-dir.js";
 import { prNumberFromUrl } from "../pr-url.js";
-import type { Logger } from "../logger.js";
+import { setLogTap, type Logger } from "../logger.js";
 import type { ForemanPlugin, PluginContext, PluginCatalogEntry } from "./contract.js";
 
 const ENDPOINT_VARS = ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT"] as const;
@@ -144,7 +146,7 @@ export class OtelPlugin implements ForemanPlugin {
     name: "OpenTelemetry",
     purpose: "Exports one trace per agent session, and optionally one line per step, to an OpenTelemetry-compatible tool you choose.",
     onWhen: "`otel.enabled`",
-    requires: { config: ["otel.enabled", "otel.serviceName", "otel.activity", "otel.text"], env: ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"] },
+    requires: { config: ["otel.enabled", "otel.serviceName", "otel.activity", "otel.text", "otel.serviceLog"], env: ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"] },
     whenOff: "Nothing is exported and no OTEL_* variable is read; the lifecycle is unchanged.",
   };
   private provider: BasicTracerProvider | null = null;
@@ -152,6 +154,7 @@ export class OtelPlugin implements ForemanPlugin {
   private name: string | null = null;
   private activity = false;
   private text = false;
+  private logged = false;
   private sender: SenderProcess | null = null;
 
   /** `senderLimits` shortens the sender's waits in tests. */
@@ -165,7 +168,7 @@ export class OtelPlugin implements ForemanPlugin {
     this.name = config.otel.serviceName;
     this.activity = config.otel.activity === true;
     this.text = config.otel.text === true;
-    if (this.activity) this.startActivity(this.name, ctx);
+    if (this.activity) this.startActivity(config, ctx);
     if (!otelEndpointSet()) {
       // Sending only the step lines is a whole setup of its own, not a missing address.
       if (this.sender) return;
@@ -187,7 +190,8 @@ export class OtelPlugin implements ForemanPlugin {
   }
 
   /** Queue the sessions' step lines and start the process that sends them. With no usable address, neither. */
-  private startActivity(serviceName: string, ctx: PluginContext): void {
+  private startActivity(config: AgentConfig, ctx: PluginContext): void {
+    const serviceName = config.otel.serviceName;
     const url = logsEndpoint();
     const problem = url ? endpointProblem(url) : "no OTEL_EXPORTER_OTLP_LOGS_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT is set";
     if (problem) { ctx.logger.warn(`otel: activity is on but the logs address cannot be used: ${problem}; no step is recorded`); return; }
@@ -196,7 +200,21 @@ export class OtelPlugin implements ForemanPlugin {
     this.sender = new SenderProcess({ dir, serviceName, instance: INSTANCE, text: this.text, ...(this.senderLimits ? { limits: this.senderLimits } : {}) }, ctx.logger);
     this.sender.start();
     setTextOn(this.text);
+    this.tapLog(config, ctx);
     ctx.logger.info(`Session activity on: one line per step, as ${serviceName}${this.text ? ", with what commands print in the repos marked activityText" : ""}`);
+  }
+
+  /** Send the Foreman's own log too, or stop. Only while the queue is on. */
+  private tapLog(config: AgentConfig, ctx: PluginContext): void {
+    const on = config.otel.serviceLog === true && this.sender !== null;
+    try {
+      setLogTap(on ? serviceLogTap(builtWording(), config.repos) : null);
+      if (on && !this.logged) ctx.logger.info("Service log on: each line is sent as its own wording, without what it quotes");
+      this.logged = on;
+    } catch (err) {
+      setLogTap(null);
+      ctx.logger.warn(`otel: the service log is not sent: ${redact(err instanceof Error ? err.message : String(err))}`);
+    }
   }
 
   reconfigure(config: AgentConfig, ctx: PluginContext): void {
@@ -205,11 +223,11 @@ export class OtelPlugin implements ForemanPlugin {
     if (config.otel.serviceName !== this.name || (config.otel.activity === true) !== this.activity || (config.otel.text === true) !== this.text || retry) {
       this.stop();
       this.start(config, ctx);
-    }
+    } else this.tapLog(config, ctx); // the repos, whose names it may show, can have changed
   }
 
   stop(): void {
-    setTextOn(false);
+    setTextOn(false); setLogTap(null); this.logged = false;
     if (this.sender) { setActivityQueue(null); this.sender.stop(); this.sender = null; }
     const p = this.provider;
     this.provider = null; this.obs = null; this.name = null;
