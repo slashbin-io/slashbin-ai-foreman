@@ -322,16 +322,19 @@ export async function runHold(run: StageRun, repoConfig: RepoConfig, logger: Log
 export interface StartedRun {
   /** Why the work source stopped it, or null. A shutdown's abort is not one. */
   readonly stopped: string | null;
+  /** From here on the run is never cut short: a later stop does nothing. */
+  keep(): void;
   /** To be called when the run ends, with the items it worked when that is known. */
   end(worked?: readonly number[]): void;
 }
 
-/** Tell the work source a run started, and let it stop that run alone. Without `abort` the run cannot be stopped. */
-export function runStarted(run: StageRun, repoConfig: RepoConfig, abort: AbortController | null, logger: Logger): StartedRun {
+/** Tell the work source a run started, and let it stop that run alone. */
+export function runStarted(run: StageRun, repoConfig: RepoConfig, abort: AbortController, logger: Logger): StartedRun {
   let stopped: string | null = null;
   let isOver = false;
+  let isKept = false;
   const stop = (reason: string): void => {
-    if (!abort || isOver || abort.signal.aborted) return;
+    if (isOver || isKept || abort.signal.aborted) return;
     stopped = reason;
     logger.warn(`${repoConfig.githubRepo}: ${run.phase} stopped: ${reason}`);
     abort.abort(new Error(reason));
@@ -342,6 +345,7 @@ export function runStarted(run: StageRun, repoConfig: RepoConfig, abort: AbortCo
   const ended = told(() => activeWorkSource()?.runStarted?.(run, repoConfig, stop, logger));
   return {
     get stopped() { return stopped; },
+    keep() { isKept = true; },
     end(worked) {
       if (isOver) return;
       isOver = true;

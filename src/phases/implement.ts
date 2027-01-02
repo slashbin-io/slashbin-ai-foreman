@@ -825,25 +825,27 @@ async function buildPass(
     return null;
   }
 
-  // An item the work source holds leaves the batch, and the batch is cut again from the rest, so that it starves nothing
-  // behind it. A held fix is not replaced: what it corrects still holds the repo.
-  const asked = new Set<number>();
+  // An item the work source holds leaves the batch. Each candidate is asked about at most once, and the batch is cut again
+  // once from all that are free, so a held item starves nothing behind it however many are held.
+  // A held fix is not replaced: what it corrects still holds the repo.
   const sourceHeld = new Set<number>();
-  for (let isCutAgain = true; isCutAgain;) {
-    isCutAgain = false;
-    for (const n of actionableIssues.filter((i) => !asked.has(i))) {
-      asked.add(n);
+  const askHold = async (issues: readonly number[]): Promise<void> => {
+    for (const n of issues) {
       const why = await runHold({ phase: "implement", items: [n] }, repoConfig, repoLogger);
       if (why === null) continue;
       sourceHeld.add(n);
       ownWait.set(n, `Not built: ${why}`);
-      isCutAgain = true;
     }
-    if (!isCutAgain) break;
-    const rest = fixes.length > 0
-      ? actionableIssues.filter((n) => !sourceHeld.has(n))
-      : await codeHost().discoveryBatch(repoConfig, handOff.filter((n) => !sourceHeld.has(n) && !stoppedCorrectives.has(n)), repoLogger, config.buildBatchSize, (n) => labels.get(n) ?? []);
-    actionableIssues.splice(0, actionableIssues.length, ...rest);
+  };
+  await askHold(actionableIssues);
+  if (sourceHeld.size > 0) {
+    let free = actionableIssues.filter((n) => !sourceHeld.has(n));
+    if (fixes.length === 0) {
+      const asked = new Set(actionableIssues);
+      await askHold(handOff.filter((n) => !asked.has(n) && !stoppedCorrectives.has(n)));
+      free = await codeHost().discoveryBatch(repoConfig, handOff.filter((n) => !sourceHeld.has(n) && !stoppedCorrectives.has(n)), repoLogger, config.buildBatchSize, (n) => labels.get(n) ?? []);
+    }
+    actionableIssues.splice(0, actionableIssues.length, ...free);
   }
 
   // Every candidate was a stopped chain's corrective, or is held by the work source: nothing to build.

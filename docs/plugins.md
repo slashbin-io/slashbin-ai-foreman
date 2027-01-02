@@ -78,7 +78,8 @@ blocked for a held run, and it is asked about again on the next pass. An error h
 `runStarted` is told of each run that starts, and returns what to call when it ends, with the issues a build
 worked when that is known. `stop(reason)` ends that run alone: its session is aborted, no failure is charged and
 no card is blocked. QA before the merge is not cut short: a stop keeps it from merging, and a FAIL it gives stands.
-A deploy is never stopped.
+A release is one run, from the approval to the end of the deploy: a stop during the approval deploys nothing, and
+a deploy that has begun is never stopped.
 
 ## The change signal
 

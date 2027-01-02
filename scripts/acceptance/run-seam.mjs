@@ -57,7 +57,7 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
 
   const w = {
     logs: [], ran: [], said: [], told: [], moves: [], sessions: [], blocked: [], notes: [], hold: null,
-    approved: [1, 2], labels: {}, merged: [], release: null, signals: {}, letGo: false, atOnce: [], answer: {},
+    approved: [1, 2], labels: {}, merged: [], release: null, signals: {}, offered: [], letGo: false, atOnce: [], answer: {},
   };
   const config0 = {
     codeHost: "stand-in", workSource: "stand-in", techLeadPath: tmp, srePath: tmp, qaPath: tmp, emRepoPath: join(tmp, "em"),
@@ -68,7 +68,7 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
   const config = loadConfig(join(tmp, "config.json"));
   const repo = config.repos[0];
 
-  const issues = () => [1, 2, 3].map((number) => ({ number, title: `issue ${number}`, state: "OPEN", body: "", labels: (w.labels[number] ?? []).map((name) => ({ name })) }));
+  const issues = () => [...new Set([1, 2, 3, ...w.approved])].map((number) => ({ number, title: `issue ${number}`, state: "OPEN", body: "", labels: (w.labels[number] ?? []).map((name) => ({ name })) }));
   const pr = { number: 7, url: "https://github.com/example/t/pull/7", headRefName: "foreman/1-x", baseRefName: "develop", headRefOid: SHA, title: "x", body: "Closes #1" };
   const answers = {
     RELEASE_STOP_MARK: "<!-- stand-in-stop -->",
@@ -85,7 +85,7 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
     prChangedFiles: async () => ["a.ts"],
     hasCommentContaining: async () => false,
     readRulingState: async () => ({ rulingAt: null, latestReviewAt: null }),
-    discoveryBatch: async (_r, offered, _l, size) => offered.slice(0, size),
+    discoveryBatch: async (_r, offered, _l, size) => { w.offered.push([...offered]); return offered.slice(0, size); },
     relationsOf: async () => new Map(),
     darkIssues: async () => new Map(),
     canonicalRepoOf: async () => "example/t",
@@ -109,7 +109,7 @@ async function world(methods = {}, { isQaOn = false, batch = 1 } = {}) {
     w.ran.push(pr === undefined ? name : `${name} ${pr}`);
     w.signals[name] = signal;
     while (!w.letGo && !w.atOnce.includes(name) && !signal?.aborted) await new Promise((r) => setTimeout(r, 10));
-    return signal?.aborted ? aborted : (w.answer[name] ?? done);
+    return signal?.aborted ? (w.late ?? aborted) : (w.answer[name] ?? done);
   };
   const review = session("review", { success: true, trailers: [], summary: "reviewed" }, { success: false, trailers: [], summary: "", error: "the session was aborted" });
   const merge = session("merge", { success: true, trailers: [], summary: "merged" }, { success: false, trailers: [], summary: "", error: "the session was aborted" });
@@ -185,7 +185,7 @@ const seam = (w) => ({
   runStarted: (run, _repo, stop) => {
     const told = { ...run, stop, ended: [] };
     w.told.push(told);
-    return (worked) => { told.ended.push(worked === undefined ? "all" : [...worked]); };
+    return (worked) => { told.blockedAtEnd = w.blocked.length; told.ended.push(worked === undefined ? "all" : [...worked]); };
   },
 });
 /** The first run the work source was told of. */
@@ -277,6 +277,33 @@ const CASES = {
     assert.deepEqual(asked(w, "implement"), [{ items: [1] }, { items: [2] }], "each is asked about once in a pass");
     assert.equal(w.claudes(), 0);
     assert.deepEqual(w.blocked, []);
+  },
+  "many held items are each asked about once, and the free one behind them is built": async () => {
+    for (const free of [true, false]) {
+      const cost = [];
+      for (const many of [400, 800]) {
+        const w = await world(seam);
+        w.approved = Array.from({ length: many }, (_, i) => i + 1);
+        w.hold = (run) => (free && run.items.includes(many) ? null : HELD);
+        w.finish();
+        await w.run("implement");
+        assert.deepEqual(asked(w, "implement").map((a) => a.items[0]), w.approved, "each is asked about once, oldest first");
+        assert.deepEqual(w.told.map((t) => [...t.items]), free ? [[many]] : []);
+        assert.equal(w.claudes(), free ? 1 : 0);
+        cost.push(w.said.length + w.offered.flat().length);
+        assert.ok(cost.at(-1) <= 4 * many, `${many} items were looked at ${cost.at(-1)} times`);
+      }
+      assert.ok(cost[1] <= 2.1 * cost[0], `twice the items cost ${cost[0]} and then ${cost[1]}`);
+    }
+  },
+  "the batch is filled again in the order of the work source": async () => {
+    const w = await world(seam, { batch: 2 });
+    w.approved = [5, 3, 9, 4, 8];
+    w.hold = (run) => (run.items.includes(5) || run.items.includes(9) ? HELD : null);
+    w.finish();
+    await w.run("implement");
+    assert.deepEqual(w.offered.at(-1), [3, 4, 8], "the free items were not offered in their order");
+    assert.deepEqual(w.told.map((t) => [...t.items]), [[3, 4]]);
   },
   "a held pull request leaves the next one to be verified": async () => {
     const w = await world(seam);
@@ -376,6 +403,41 @@ const CASES = {
     await w.run("custom");
     assert.equal(w.claudes(), 2, "the stage does not run again");
   },
+  "a stopped approval deploys nothing and is not charged": async () => {
+    for (const late of [null, { kind: "approved" }, { kind: "refused", reason: "too late" }]) {
+      const w = await world(seam);
+      release(w);
+      // An approval that had already answered when it was stopped.
+      w.late = late;
+      const going = w.run("release");
+      await w.until("the approval starts", () => w.ran.includes("approve 90"));
+      assert.deepEqual(w.told.map((t) => ({ phase: t.phase, items: [...t.items], pr: t.pr })), [{ phase: "release", items: [1, 2], pr: 90 }]);
+      assert.deepEqual(first(w).ended, []);
+      first(w).stop(STOPPED);
+      first(w).stop("a second reason");
+      await going;
+      assert.equal(w.signals.approve.aborted, true, "the approval was not cut short");
+      assert.deepEqual(w.ran, ["approve 90"], "a stopped release was deployed");
+      assert.deepEqual(first(w).ended, ["all"], "the end was not told once");
+      assert.deepEqual(w.blocked, [], "a stopped release blocked its cards");
+      assert.deepEqual(w.moves, []);
+      assert.ok(!w.logs.some((l) => l.includes("a second reason") || l.includes("retry in")), "a stopped approval was charged");
+      w.late = null;
+      w.finish();
+      await w.run("release");
+      assert.deepEqual(w.ran, ["approve 90", "approve 90", "deploy 90"], "it does not run again once it may");
+    }
+  },
+  "a refused approval ends its run": async () => {
+    const w = await world(seam);
+    release(w);
+    w.answer.approve = { kind: "refused", reason: "not this one" };
+    w.finish();
+    await w.run("release");
+    assert.equal(w.blocked.length, 2);
+    assert.equal(first(w).blockedAtEnd, 2, "the run was ended before what came of it was recorded");
+    assert.deepEqual(first(w).ended, ["all"]);
+  },
   "a deploy under way is not stopped": async () => {
     const w = await world(seam);
     release(w);
@@ -384,11 +446,14 @@ const CASES = {
     await w.until("the deploy starts", () => w.ran.includes("deploy 90"));
     const told = first(w);
     assert.deepEqual([...told.items], [1, 2]);
+    assert.deepEqual(told.ended, [], "the run was ended before its deploy");
     told.stop(STOPPED);
     assert.equal(w.signals.deploy.aborted, false, "the deploy was cut short");
     w.finish();
     await going;
+    assert.equal(w.told.length, 1, "the approval and the deploy are one run");
     assert.deepEqual(told.ended, ["all"]);
+    assert.ok(!w.logs.some((l) => l.includes(STOPPED)), "the log says a deploy was stopped");
   },
   "stopping one run leaves the others running": async () => {
     const w = await world(seam);
