@@ -116,6 +116,13 @@ test("an issue its release's sign-off already names gets no request of its own; 
   assert.equal(svc.all().length, 5, "the hold is gone and the cards are not: each asks again");
 });
 
+test("with no agent named for sign-offs, an issue a held release lists still asks", async () => {
+  start(cfg({ awaitingRelease: "EM" }));
+  const signoff = { pr: 50, url: `https://github.com/${R}/pull/50`, unsigned: [1] };
+  await send(snap(card(1, "awaitingRelease"), card(3, "awaitingSignoff", { signoff })));
+  assert.deepEqual(svc.all().map((r) => r.work.split(":")[0]), ["o/r#1"]);
+});
+
 test("a returned request is accepted when the card moves on", async () => {
   start();
   await send(snap(card(1, "pendingVerification")));
@@ -291,6 +298,21 @@ test("a release's request is written out once per snapshot, however many of its 
     await send(snap(...signoff.unsigned.map((i) => card(i, "awaitingSignoff", { signoff }))));
     assert.equal(built, 1, `${n} issues`);
   }
+  assert.deepEqual(states(), ["cancelled", "cancelled", "requested"]);
+});
+
+test("a release's unsigned list is read a fixed number of times, however many of its cards carry it", async () => {
+  start();
+  const perIssue = [];
+  for (const n of [50, 100, 200]) {
+    let reads = 0;
+    const unsigned = new Proxy(Array.from({ length: n }, (_, i) => i + 1), { get(t, k, r) { if (typeof k === "string" && /^\d+$/.test(k)) reads++; return Reflect.get(t, k, r); } });
+    const signoff = { pr: n, url: `https://github.com/${R}/pull/${n}`, unsigned };
+    await send(snap(...Array.from({ length: n }, (_, i) => card(1000 + i, "awaitingSignoff", { signoff })), ...Array.from({ length: n }, (_, i) => card(i + 1, "awaitingRelease"))));
+    perIssue.push(reads / n);
+  }
+  assert.ok(perIssue[0] >= 1, "the list was read through the counter");
+  assert.deepEqual(perIssue, [perIssue[0], perIssue[0], perIssue[0]]);
   assert.deepEqual(states(), ["cancelled", "cancelled", "requested"]);
 });
 

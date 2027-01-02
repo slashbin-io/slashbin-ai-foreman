@@ -109,8 +109,15 @@ class WorkRequestsObserver extends CardFollower implements WorkObserver {
     const busy = new Set<string>();
     const stages = new Map<string, StageOrDone>();
     const cards = [...(this.source.get(repo)?.values() ?? [])];
-    // A release the Foreman opened also lists issues it has not labelled, which read as `awaitingRelease`. The sign-off names them.
-    const inSignoff = new Map(cards.flatMap((c) => (c.signoff?.unsigned ?? []).map((n): [string, number] => [`${repo}#${n}`, c.signoff!.pr])));
+    // A release the Foreman opened also lists issues it has not labelled, which read as `awaitingRelease`. Its sign-off
+    // request names them. Every card of a release carries the same list, so each release's is read once.
+    const inSignoff = new Map<string, number>();
+    const releases = new Set<number>();
+    for (const { signoff } of this.config.workRequests.to.awaitingSignoff ? cards : []) {
+      if (!signoff || releases.has(signoff.pr)) continue;
+      releases.add(signoff.pr);
+      for (const n of signoff.unsigned) inSignoff.set(`${repo}#${n}`, signoff.pr);
+    }
     for (const card of cards) {
       const { stage, agent } = this.standing(repo, card);
       const subject = `${repo}#${card.number}`;

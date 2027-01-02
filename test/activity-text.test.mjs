@@ -14,7 +14,14 @@ import { ActivitySession, INSTANCE } from "../dist/activity/session.js";
 import { StreamOutput } from "../dist/activity/stream.js";
 import { sessionText, setTextOn } from "../dist/activity/text.js";
 
-const scratch = (t) => { const d = mkdtempSync(join(tmpdir(), "activity-text-")); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
+/** The sender may still be writing its last file: each try looks at the folder anew, after giving it time to finish. */
+const removeFolder = async (d) => {
+  for (let left = 20; ; left--) {
+    try { return rmSync(d, { recursive: true, force: true }); } catch (err) { if (err.code !== "ENOTEMPTY" || left === 0) throw err; }
+    await new Promise((done) => setTimeout(done, 50));
+  }
+};
+const scratch = (t) => { const d = mkdtempSync(join(tmpdir(), "activity-text-")); t.after(() => removeFolder(d)); return d; };
 
 const LOWER = "abcdefghijklmnopqrstuvwxyz";
 
