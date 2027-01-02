@@ -7,7 +7,7 @@ import type { Logger } from "../logger.js";
 import type { Relation, SessionEvent } from "../adapters.js";
 import type { DeploymentView, IssueSnapshot, IssueTextRow, MergedIssueRef } from "../code-host.js";
 import type { BlockKind } from "../unblock.js";
-import { emit, advance } from "../work-source.js";
+import { emit, advance, runHold, runStarted } from "../work-source.js";
 import { roleFor } from "../plugins/registry.js";
 import type { VerifyResult } from "../plugins/contract.js";
 import { applyQaGate, isDeliveredVerdict, postMergeQaNeeded, postMergeQaState, qaApplies, qaBeforeMergeApplies, realQaDeps } from "../qa-report.js";
@@ -562,13 +562,21 @@ export async function tryVerify(
   if (unmatched.length > 0) await persist();
 
   const settling = (pr: number): boolean => Date.now() - (rt.memory.verifyPassedAt.get(`${repoName}#${pr}`) ?? 0) < VERIFY_PASS_SETTLE_MS;
-  const target = pickVerifyTarget(refs.filter((r) => !passedBySre.has(r.issueNumber) && !settling(r.prNumber)), held, Date.now(), verifyRetry, stalls);
+  const ready = refs.filter((r) => !passedBySre.has(r.issueNumber) && !settling(r.prNumber));
+  // A pull request the work source holds is left out, so that another is verified.
+  const sourceHeld = new Set<number>();
+  for (const pr of new Set(ready.map((r) => r.prNumber))) {
+    const items = ready.filter((r) => r.prNumber === pr).map((r) => r.issueNumber);
+    if ((await runHold({ phase: "verify", items, pr }, repoConfig, vlog)) !== null) sourceHeld.add(pr);
+  }
+  const target = pickVerifyTarget(ready.filter((r) => !sourceHeld.has(r.prNumber)), held, Date.now(), verifyRetry, stalls);
   if (!target) return false;
 
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   const transcriptPath = resolve(process.cwd(), "logs", "verify", `${repoName}-cycle${cycleNumber}-${ts}.log`);
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoName);
+  const run = runStarted({ phase: "verify", items: target.issueNumbers, pr: target.prNumber }, repoConfig, runAbort, vlog);
   const items = target.issueNumbers.map((n) => itemOf(repoConfig, n));
   // An escalated `verify-deferred` stall is Blocked on the board (the sweep's raise published it): its re-ask is still a
   // run (the metrics ledger records it), but its card stays where it is (`cardHeld`), since a session start would move it
@@ -650,6 +658,11 @@ export async function tryVerify(
       return true;
     }
 
+    // Stopped by the work source: no attempt is charged and no hold is recorded.
+    if (run.stopped !== null && r.kind !== "verdict") {
+      ended = { status: "finished", outcome: "noWork", detail: `stopped: ${run.stopped}` };
+      return false;
+    }
     const reason = r.kind === "verdict" ? (r.reason ?? "held") : r.error;
     const plan = r.kind === "verdict" ? verifyHoldPlan(reason) : { kind: "charge" as const };
     if (plan.kind === "defer") {
@@ -740,6 +753,7 @@ export async function tryVerify(
     return false;
   } finally {
     activeRuns.delete(runAbort);
+    run.end();
     await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems: items, ...(scheduled ?? {}) } }, null, vlog);
   }
 }

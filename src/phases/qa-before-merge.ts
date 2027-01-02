@@ -8,7 +8,7 @@ import { withActivity } from "../activity/session.js";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { SessionEvent } from "../adapters.js";
-import { emit, advance } from "../work-source.js";
+import { emit, advance, runStarted } from "../work-source.js";
 import { HEAD_MOVED_HOLD, NOT_APPROVED_HOLD } from "../session/protocol.js";
 import { roleFor } from "../plugins/registry.js";
 import { qaBeforeMergeApplies, qaFailStandsBody, realQaLocalDeps, runQaBeforeMerge, SHUTDOWN_HOLD, type QaDeps, type QaPreMergeDecision } from "../qa-report.js";
@@ -51,7 +51,7 @@ export async function tryQaBeforeMerge(
   if (!target) return "none";
   const { prNumber, issueNumbers, headSha } = target;
   // The EM's `blocked` label on the PR's issue pauses QA, and the Tech Lead is not offered the PR either.
-  if (await pausedByBlockedLabel(rt, repoConfig, "QA before the merge", prNumber, issueNumbers, qlog)) return "waiting";
+  if (await pausedByBlockedLabel(rt, repoConfig, "qa", prNumber, issueNumbers, qlog)) return "waiting";
   const { repoFailure, agentUnavailable, maxCiBounces } = config.backoff;
 
   if (rt.memory.qaDefer.waiting(repoName)) return "waiting";
@@ -90,17 +90,26 @@ export async function tryQaBeforeMerge(
   let workedItems = items;
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoName);
+  const run = runStarted({ phase: "qa", items: issueNumbers, pr: prNumber }, repoConfig, runAbort, qlog);
   qlog.info(`QA before merge: ${repoName} PR #${prNumber} at ${headSha.slice(0, 7)}`);
   events?.push({ message: `QA checking ${repoConfig.githubRepo} PR #${prNumber} locally before the merge`, level: "info" });
+  /** Stopped by the work source: nothing merges, nothing is charged, and QA is asked again once the hold lifts. */
+  const giveBack = (): QaPhaseResult => {
+    ended = { status: "finished", outcome: "noWork", detail: `stopped: ${run.stopped}` };
+    workedItems = [];
+    return "waiting";
+  };
   try {
     await emit(rt, { kind: "session", session: { ...session, status: "started", at: stamp() } }, null, qlog);
     await emit(rt, { kind: "session", session: { ...qaSession, status: "started", at: stamp() } }, null, qlog);
     const qaDeps = deps ?? realQaLocalDeps(repoConfig, config, qlog);
-    const decision: QaPreMergeDecision = await withActivity(qaSession, () => runQaBeforeMerge(repoConfig.githubRepo, prNumber, headSha, { ...qaDeps, shutdownRequested: qaDeps.shutdownRequested ?? isShutdownRequested }, qlog));
+    const decision: QaPreMergeDecision = await withActivity(qaSession, () => runQaBeforeMerge(repoConfig.githubRepo, prNumber, headSha, { ...qaDeps, shutdownRequested: () => run.stopped !== null || (qaDeps.shutdownRequested ?? isShutdownRequested)() }, qlog));
     // A verdict read back off the PR launched no agent: no fresh run, so nothing to bill.
     const reused = decision.kind !== "hold" && decision.reused;
     await emit(rt, { kind: "session", session: { ...qaSession, status: decision.kind === "pass" ? "finished" : "failed", outcome: decision.kind === "hold" ? "failed" : reused ? "noWork" : "completed", workedItems: reused ? [] : items, at: stamp(), detail: decision.kind } }, null, qlog);
 
+    // A FAIL stands: it is a verdict. A PASS is on the PR and is read back when QA is asked again.
+    if (run.stopped !== null && decision.kind !== "fail") return giveBack();
     if (decision.kind === "hold" && decision.reason === SHUTDOWN_HOLD) {
       // Draining: no QA ran, nothing is blamed or posted; the next daemon asks again.
       ended = { status: "finished", outcome: "noWork", detail: `QA for PR #${prNumber} left for the next daemon (shutdown)` };
@@ -152,6 +161,7 @@ export async function tryQaBeforeMerge(
       ? withActivity(session, () => reviewer.reviewPr(repoConfig, config, prNumber, qlog, runAbort.signal, transcriptPath, undefined, false, headSha))
       : Promise.resolve({ fallback: true as const, reason: "no reviewer is enabled" }))
       .catch((e: unknown): { fallback: true; reason: string } => ({ fallback: true, reason: `Tech Lead launch threw: ${String(e)}` }));
+    if (run.stopped !== null && ("fallback" in result || !result.success)) return giveBack();
     if ("fallback" in result) {
       const wait = formatWait(rt.memory.qaDefer.start(repoName, agentUnavailable));
       ended = { status: "failed", outcome: "failed", detail: `QA passed PR #${prNumber}; the Tech Lead could not take the merge (${result.reason}) — retried in ${wait}` };
@@ -203,6 +213,7 @@ export async function tryQaBeforeMerge(
     return "handled";
   } finally {
     activeRuns.delete(runAbort);
+    run.end();
     await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems } }, null, qlog);
   }
 }

@@ -93,6 +93,18 @@ export interface WorkSourceAdapter {
   selectEligible?(repoConfig: RepoConfig, logger: Logger): Promise<WorkItem[]>;
 
   /**
+   * Why no run of `run.phase` may start on these items now, or null. Asked before anything is charged or launched.
+   * Optional: without it a run starts as before. An error holds the run: an unknown hold is not a lifted one.
+   */
+  runHold?(run: StageRun, repoConfig: RepoConfig, logger: Logger): Promise<string | null>;
+
+  /**
+   * A run on these items has started. `stop` ends that run alone; it is ignored once the run has ended, and for a deploy.
+   * Returns what to call when it ends, with the items it worked when that is known. Optional. Must not throw.
+   */
+  runStarted?(run: StageRun, repoConfig: RepoConfig, stop: (reason: string) => void, logger: Logger): (worked?: readonly number[]) => void;
+
+  /**
    * Record `event` on the source. Resolves `true` when the source recorded a
    * change, `false` when it wrote nothing (already there, no longer open, a
    * failed write, or an event this source keeps no record of). Never throws.
@@ -200,6 +212,13 @@ export interface SignoffHold {
   readonly pr: number;
   readonly url: string;
   readonly unsigned: readonly number[];
+}
+
+/** One agent run on work items. `items` are issue numbers; `phase` is the stage's id. */
+export interface StageRun {
+  readonly phase: string;
+  readonly items: readonly number[];
+  readonly pr?: number;
 }
 
 /** One item as the work source shows it at the end of a cycle. */

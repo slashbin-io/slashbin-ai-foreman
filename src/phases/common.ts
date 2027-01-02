@@ -6,7 +6,7 @@ import { gitResult } from "../git-exec.js";
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { SessionPr, SessionReport, WorkItem } from "../adapters.js";
-import { emit, advance, wantsSessionReports, writeProgress } from "../work-source.js";
+import { emit, advance, runHold, wantsSessionReports, writeProgress } from "../work-source.js";
 import { reviewMove } from "../lifecycle.js";
 import { parseReviewBody } from "../review-report.js";
 import type { ReviewTrailer, UpstreamLimit } from "../session/protocol.js";
@@ -270,13 +270,16 @@ export function workStateOf(outcome: ReviewOutcome): "approved" | "merged" | "ch
   return outcome === "prApproved" ? "approved" : outcome === "prMerged" ? "merged" : "changesRequested";
 }
 
+const PHASE_WORDS = { review: "review", qa: "QA before the merge", revise: "revise" } as const;
+
 /**
- * Whether the EM holds PR `pr`: one of its issues carries `github.blockedLabel`, so `phase` (review, QA
- * before the merge, revise) does not act on it until the label is lifted. console PR #1597 ran
+ * Whether PR `pr` is held: the work source lets no such run start (`runHold`), or one of its issues carries
+ * `github.blockedLabel`, so `stage` does not act on it until the label is lifted. console PR #1597 ran
  * three more QA FAILs and revises after its issue was labelled (foreman#167). Issues that cannot be read
  * pause it for this pass: an unknown hold is not a lifted one.
  */
-export async function pausedByBlockedLabel(rt: ForemanRuntime, repoConfig: RepoConfig, phase: string, pr: number, issueNumbers: ReadonlyArray<number>, logger: Logger): Promise<boolean> {
+export async function pausedByBlockedLabel(rt: ForemanRuntime, repoConfig: RepoConfig, stage: keyof typeof PHASE_WORDS, pr: number, issueNumbers: ReadonlyArray<number>, logger: Logger): Promise<boolean> {
+  const phase = PHASE_WORDS[stage];
   const key = `${phase}:${repoConfig.githubRepo}#${pr}`;
   let held: number[];
   try {
@@ -287,7 +290,7 @@ export async function pausedByBlockedLabel(rt: ForemanRuntime, repoConfig: RepoC
   }
   if (held.length === 0) {
     rt.memory.blockedPauseNoted.delete(key);
-    return false;
+    return (await runHold({ phase: stage, items: issueNumbers, pr }, repoConfig, logger)) !== null;
   }
   if (!rt.memory.blockedPauseNoted.has(key)) {
     rt.memory.blockedPauseNoted.add(key);

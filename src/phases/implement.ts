@@ -6,7 +6,7 @@ import type { AgentConfig, RepoConfig } from "../config.js";
 import { roleFor } from "../plugins/registry.js";
 import type { Logger } from "../logger.js";
 import { HUMAN_LANE_LABEL, type Relation, type SessionEvent, type SessionReport } from "../adapters.js";
-import { selectWork, heldWork, emit, advance, wantsSessionReports, workSourceFor, writeProgress } from "../work-source.js";
+import { selectWork, heldWork, emit, advance, runHold, runStarted, wantsSessionReports, workSourceFor, writeProgress } from "../work-source.js";
 import { isApprovedUnbuilt } from "../lifecycle.js";
 import { implementApprovedIssues } from "./implement-workflow.js";
 import { preflightBeforeReview } from "./preflight-gate.js";
@@ -825,7 +825,28 @@ async function buildPass(
     return null;
   }
 
-  // Every candidate was a stopped chain's corrective: nothing to build.
+  // An item the work source holds leaves the batch, and the batch is cut again from the rest, so that it starves nothing
+  // behind it. A held fix is not replaced: what it corrects still holds the repo.
+  const asked = new Set<number>();
+  const sourceHeld = new Set<number>();
+  for (let isCutAgain = true; isCutAgain;) {
+    isCutAgain = false;
+    for (const n of actionableIssues.filter((i) => !asked.has(i))) {
+      asked.add(n);
+      const why = await runHold({ phase: "implement", items: [n] }, repoConfig, repoLogger);
+      if (why === null) continue;
+      sourceHeld.add(n);
+      ownWait.set(n, `Not built: ${why}`);
+      isCutAgain = true;
+    }
+    if (!isCutAgain) break;
+    const rest = fixes.length > 0
+      ? actionableIssues.filter((n) => !sourceHeld.has(n))
+      : await codeHost().discoveryBatch(repoConfig, handOff.filter((n) => !sourceHeld.has(n) && !stoppedCorrectives.has(n)), repoLogger, config.buildBatchSize, (n) => labels.get(n) ?? []);
+    actionableIssues.splice(0, actionableIssues.length, ...rest);
+  }
+
+  // Every candidate was a stopped chain's corrective, or is held by the work source: nothing to build.
   if (actionableIssues.length === 0) {
     boardWait(null);
     return null;
@@ -842,6 +863,7 @@ async function buildPass(
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoName);
   rt.builds.started(repoName);
+  const run = runStarted({ phase: "implement", items: actionableIssues }, repoConfig, runAbort, repoLogger);
   repoLogger.info(`Triggering batch implementation for ${repoName}`);
   const session: Omit<SessionEvent, "status" | "at"> = {
     phase: "implement", repo: repoConfig.githubRepo, items: actionableIssues.map((n) => itemOf(repoConfig, n)), runId: newRunId(),
@@ -1123,6 +1145,11 @@ async function buildPass(
       repoLogger.info(`Batch implementation skipped by agent: ${blockedReason} (issues: ${skippedSet.map(n => `#${n}`).join(", ")})`);
       events?.push({ message: `Implementation skipped on ${repoConfig.githubRepo}: ${reason}`, level: "info" });
     } else {
+      // Stopped by the work source: no retry is charged and no card is blocked.
+      if (run.stopped !== null) {
+        ended = { status: "finished", outcome: "noWork", detail: `stopped: ${run.stopped}` };
+        return null;
+      }
       // An upstream limit refused the run (or a swallowed GitHub back-off made
       // it look failed) — not a defect, so it charges no retry. The card still
       // goes to Blocked: the work has stopped, and the board says why.
@@ -1156,6 +1183,7 @@ async function buildPass(
   } finally {
     activeRuns.delete(runAbort);
     rt.builds.ended(repoName);
+    run.end(worked);
     if (skillSync) await settleSkillSync(repoConfig, skillSync, repoLogger);
     await emit(rt, { kind: "session", session: { ...session, ...ended, at: stamp(), workedItems: (worked ?? []).map((n) => itemOf(repoConfig, n)), ...(worked ? { worked } : {}), ...(report ? { report } : {}) } }, null, repoLogger);
   }

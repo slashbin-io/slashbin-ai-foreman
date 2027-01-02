@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import type { AgentConfig, RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { SessionEvent, SessionReport } from "../adapters.js";
-import { emit, advance, wantsSessionReports, workSourceFor } from "../work-source.js";
+import { emit, advance, runStarted, wantsSessionReports, workSourceFor } from "../work-source.js";
 import type { ReviewTrailer } from "../session/protocol.js";
 import { roleFor } from "../plugins/registry.js";
 import { REVIEW_MILESTONES, ReviewProgressRelay } from "../review-progress.js";
@@ -221,6 +221,7 @@ async function reviewPass(
 
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoName);
+  const run = runStarted({ phase: "review", items: candidate.issueNumbers, pr: candidate.prNumber }, repoConfig, runAbort, reviewLogger);
   reviewLogger.info(`Triggering review for ${repoName} — PR #${candidate.prNumber} (issues: ${candidate.issueNumbers.map(n => `#${n}`).join(", ")}), transcript: ${transcriptPath}`);
   events?.push({ message: `Reviewing ${repoConfig.githubRepo} PR #${candidate.prNumber} (issues: ${candidate.issueNumbers.map(n => `#${n}`).join(", ")})`, level: "info" });
   const session: Omit<SessionEvent, "status" | "at"> = {
@@ -249,6 +250,13 @@ async function reviewPass(
     // never a hand-off: no failure is charged and the repo asks again after a backoff.agentUnavailable wait.
     let result = await withActivity(session, () => agent.reviewPr(repoConfig, config, candidate.prNumber, reviewLogger, runAbort.signal, transcriptPath, onProgress, noMerge, undefined, candidate.rejudge === true))
       .catch((e: unknown): ReviewFallback => ({ fallback: true, reason: `Tech Lead launch threw: ${String(e)}` }));
+    // Stopped by the work source: nobody failed, so nothing is charged and no card is blocked.
+    const giveBack = async (): Promise<false> => {
+      await refund();
+      ended = { status: "finished", outcome: "noWork", detail: `stopped: ${run.stopped}` };
+      return false;
+    };
+    if ("fallback" in result && run.stopped !== null) return await giveBack();
     // The empty-POST defer is bounded: once it has spent repoFailure.maxFailures waits in a row, the review fails as
     // any other (charged, the existing failure handling) instead of deferring forever.
     if ("fallback" in result && result.ambiguousPost && rt.memory.reviewDefer.count(repoName) >= repoFailure.maxFailures) {
@@ -341,6 +349,7 @@ async function reviewPass(
       return true;
     }
 
+    if (run.stopped !== null) return await giveBack();
     // An upstream limit refused the run — not a defect, so it charges no retry.
     // After the reconciliation above, so a review that merged and then hit the
     // limit still settles its labels. The card still goes to Blocked.
@@ -366,6 +375,7 @@ async function reviewPass(
     return false;
   } finally {
     activeRuns.delete(runAbort);
+    run.end();
     // The end comment carries the whole checklist, so a stage post still
     // settling is dropped rather than sent after it.
     progress.close();

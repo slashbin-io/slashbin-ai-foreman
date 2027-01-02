@@ -2,7 +2,7 @@
 
 import type { RepoConfig } from "../config.js";
 import type { Logger } from "../logger.js";
-import { emit } from "../work-source.js";
+import { emit, runHold, runStarted } from "../work-source.js";
 import { runCustomStage } from "./custom-workflow.js";
 import { type CustomStage, type StageResult } from "../stages.js";
 import { isUpstreamBlocked, tryAcquire, reportRefusal } from "../upstream-backoff.js";
@@ -67,9 +67,12 @@ export async function tryCustomStage(
     } catch { /* unreadable: the stage runs as it did */ }
   }
 
+  const hold = await runHold({ phase: stage.id, items: pr.issueNumbers, pr: pr.number }, repoConfig, stageLogger);
+  if (hold !== null) return { outcome: "blocked", reason: `held: ${hold}`, ran: false };
   if (!tryAcquire(runnerName())) return { outcome: "blocked", reason: "upstream back-off", ran: false };
   const runAbort = new AbortController();
   activeRuns.set(runAbort, repoConfig.name);
+  const run = runStarted({ phase: stage.id, items: pr.issueNumbers, pr: pr.number }, repoConfig, runAbort, stageLogger);
   try {
     const result = await runCustomStage(
       rt.trust, repoConfig, stage,
@@ -77,6 +80,8 @@ export async function tryCustomStage(
       stageLogger, runAbort.signal,
     ).catch(reportLaunchThrew);
     reportRefusal(runnerName(), result.upstreamLimit);
+    // Stopped by the work source: no verdict is remembered, so the stage runs again once the hold lifts.
+    if (run.stopped !== null && result.verdict !== "pass") return { outcome: "blocked", reason: `stopped: ${run.stopped}`, ran: false };
     if (result.upstreamLimit?.kind === "policy_block") {
       const policyHeld = await holdPolicyBlocked(repoConfig, pr.issueNumbers, result.upstreamLimit, stageLogger);
       const reason = `policy block: ${result.upstreamLimit.reason}`;
@@ -121,6 +126,7 @@ export async function tryCustomStage(
     return { outcome, reason: result.reason, ran: true };
   } finally {
     activeRuns.delete(runAbort);
+    run.end();
   }
 }
 
